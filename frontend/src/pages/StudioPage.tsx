@@ -1393,25 +1393,62 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         {(controlsOpen || !activeSession) && (
           <div className="border-t border-slate-100 bg-slate-50/50 px-4 py-4 sm:px-5">
             {showNewMat && (
-              <form onSubmit={handleCreateMaterial} className="mb-4 rounded-xl border border-sky-200 bg-white p-4 shadow-sm">
-                <div className="mb-2.5 flex items-center justify-between">
-                  <span className="text-xs font-semibold text-sky-700">
-                    导入参考音频（确保与英文原稿 1:1 单遍对应）
-                  </span>
-                  {detectingRef && (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                      <Loader2 className="h-3 w-3 animate-spin" /> 正在静音切分检测...
+              <form
+                onSubmit={handleCreateMaterial}
+                className={`${materials.length > 0 ? "mb-4" : ""} rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm`}
+              >
+                {materials.length === 0 ? (
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">导入你的第一段参考材料</h3>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        支持课程原声、播客或视频，导入后自动生成美式音标与意群预习总谱
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] font-medium text-slate-500">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-1 text-sky-700 ring-1 ring-sky-200">
+                        <span className="flex h-4 w-4 items-center justify-center rounded-full bg-sky-600 text-[9.5px] font-bold text-white">1</span>
+                        上传原声
+                      </span>
+                      <span className="text-slate-300">→</span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1">
+                        2 预习总谱
+                      </span>
+                      <span className="text-slate-300">→</span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1">
+                        3 跟读纠音
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mb-3 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-sky-700">
+                      导入参考音频（确保与英文原稿 1:1 单遍对应）
                     </span>
-                  )}
-                </div>
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                  <div className="min-w-0 space-y-2.5">
+                    {detectingRef && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                        <Loader2 className="h-3 w-3 animate-spin" /> 正在静音切分检测...
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
+                  <div className="flex min-w-0 flex-col gap-2">
+                    <div className="flex h-7 items-center justify-between">
+                      <span className="text-[11.5px] font-semibold text-slate-700">音频 / 视频文件</span>
+                      {detectingRef && (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] text-sky-600">
+                          <Loader2 className="h-3 w-3 animate-spin" /> 检测中...
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="text"
                       placeholder="材料标题（例如：Day 83 美音模仿 · 单遍）"
                       value={newTitle}
                       onChange={(e) => setNewTitle(e.target.value)}
-                      className="studio-input w-full px-3 py-2 text-sm"
+                      className="studio-input h-9 w-full px-3 text-sm"
                     />
                     <label
                       onDragOver={(e) => {
@@ -1425,19 +1462,19 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         const f = e.dataTransfer.files?.[0];
                         if (f) handleSelectNewRefFile(f);
                       }}
-                      className={`flex cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed px-3 py-3 text-center text-xs transition ${
+                      className={`flex min-h-[132px] flex-1 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed px-4 py-4 text-center text-xs transition ${
                         dragRefActive
                           ? "border-sky-500 bg-sky-50 text-sky-700"
-                          : "border-slate-300 bg-slate-50 text-slate-600 hover:border-sky-400 hover:bg-sky-50/40 hover:text-sky-700"
+                          : "border-slate-300 bg-slate-50/80 text-slate-600 hover:border-sky-400 hover:bg-sky-50/40 hover:text-sky-700"
                       }`}
                     >
                       <div className="flex items-center gap-1.5">
-                        <Upload className="h-4 w-4" />
+                        <Upload className="h-4 w-4 text-sky-600" />
                         <span className="font-medium">
                           {newRefFile ? newRefFile.name : "拖拽或点击上传音频 / 视频"}
                         </span>
                       </div>
-                      <span className="inline-flex items-center gap-1 text-[10px] text-slate-400">
+                      <span className="inline-flex items-center gap-1 text-[10.5px] text-slate-400">
                         <Film className="h-3 w-3" /> 支持 mp3 / wav / m4a / mp4 / mov / mkv（视频自动提取音轨）
                       </span>
                       <input
@@ -1580,9 +1617,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       </div>
                     )}
                   </div>
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-medium text-slate-600">英文原稿</span>
+                  <div className="flex min-w-0 flex-col gap-2">
+                    <div className="flex h-7 items-center justify-between">
+                      <span className="text-[11.5px] font-semibold text-slate-700">英文原稿</span>
                       {groqReady ? (
                         <button
                           type="button"
@@ -1758,17 +1795,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         setNewTranscript(e.target.value);
                         setRefTranscriptEdited(true);
                       }}
-                      rows={refAsrWords.length > 0 ? 3 : 5}
-                      className="studio-input w-full flex-1 px-3 py-2 text-sm"
+                      rows={refAsrWords.length > 0 ? 3 : 6}
+                      className="studio-input min-h-[176px] w-full flex-1 resize-y px-3 py-2.5 text-sm leading-relaxed"
                     />
-                    <p className="text-[11px] text-amber-700">
-                      提示：口语缩读请按实际发音填写（如写 <code className="rounded bg-slate-100 px-1 text-sky-700">gonna</code> 而不是{" "}
-                      <code className="rounded bg-slate-100 px-1 text-slate-600">going to</code>），避免词级对齐错位。
-                    </p>
                   </div>
                 </div>
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                  <div>
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3.5">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <p className="text-[11px] text-slate-500">
+                      口语缩读按实际发音填写（如 <code className="rounded bg-slate-100 px-1 text-sky-700">gonna</code> 而非{" "}
+                      <code className="rounded bg-slate-100 px-1 text-slate-600">going to</code>），对齐更准。
+                    </p>
                     {refDetect && refDetect.total_duration >= 35 && (
                       <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600">
                         <input
@@ -1777,22 +1814,24 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           onChange={(e) => setKeepCuttingAfterSave(e.target.checked)}
                           className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600"
                         />
-                        保存后保留当前长音频，继续切下一段
+                        保存后继续切下一段
                       </label>
                     )}
                   </div>
                   <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowNewMat(false)}
-                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
-                    >
-                      取消
-                    </button>
+                    {materials.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowNewMat(false)}
+                        className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-600 hover:bg-slate-50"
+                      >
+                        取消
+                      </button>
+                    )}
                     <button
                       type="submit"
                       disabled={creatingMat || transcribingRef || Boolean(refDetect?.audio_file && refCropEnd <= refCropStart)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
                     >
                       {creatingMat || transcribingRef ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1810,10 +1849,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               </form>
             )}
 
-            <div className="grid gap-3.5 lg:grid-cols-12">
+            {materials.length > 0 && (
+            <>
+            <div className="grid items-stretch gap-3.5 lg:grid-cols-12">
               {/* Step 1: Reference well */}
-              <div className="flex flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-4">
-                <div className="mb-2.5 flex items-center justify-between">
+              <div className="flex h-full flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-4">
+                <div className="mb-2.5 flex min-h-[28px] items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-sky-100 text-[10px] font-bold text-sky-700">
                       1
@@ -1890,7 +1931,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     : "border-slate-200/80 bg-white"
                 }`}
               >
-                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="mb-2.5 flex min-h-[28px] flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-100 text-[10px] font-bold text-amber-700">
                       2
@@ -2167,21 +2208,41 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 </button>
               </div>
             </div>
+            </>
+            )}
           </div>
         )}
       </div>
 
       {/* Main Studio Stage */}
       {!activeSession ? (
-        <div className="studio-card flex flex-col items-center justify-center px-6 py-20 text-center">
-          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-50 text-sky-600 ring-1 ring-sky-200">
-            <FileAudio className="h-6 w-6" />
+        materials.length === 0 ? null : (
+          <div className="studio-card flex flex-col items-center justify-center px-6 py-14 text-center">
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-sky-50 text-sky-600 ring-1 ring-sky-200">
+              <FileAudio className="h-5 w-5" />
+            </div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              {selectedMaterial ? `已选中「${selectedMaterial.title}」` : "选择一段参考材料开始练习"}
+            </h3>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
+              先听一遍参考原声，再在上方点击「开始录音」或拖入你的跟读音频/视频，完成后自动给出逐词美式音标、失爆标注与 4 字段教练卡。
+            </p>
+            {selectedMaterial && (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    previewDetectedSegment(selectedMaterial.ref_audio_url, 0, selectedMaterial.duration, "empty-ref-play")
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {playingPreviewKey === "empty-ref-play" ? "停止试听" : "先听参考原声"}
+                </button>
+              </div>
+            )}
           </div>
-          <h3 className="text-base font-semibold text-slate-900">准备好开始 V1.1 单遍精准对比</h3>
-          <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500">
-            导入单遍参考原声并录制/上传模仿录音。系统会自动拆遍、执行词级韵律与 IPA NBest 音素诊断，并支持 ±0.4s 上下文精准 A/B 点读。
-          </p>
-        </div>
+        )
       ) : (
         <div className="grid items-start gap-4 lg:grid-cols-12">
           {/* LEFT MAIN STAGE */}
