@@ -91,11 +91,14 @@ export interface NBestPhoneme {
 export interface AzurePhoneme {
   phoneme: string;
   accuracy_score: number | null;
+  ref_score?: number | null;
   nbest_phonemes?: NBestPhoneme[];
 }
 
 export interface AzureWord {
   word: string;
+  canonical_ipa?: string;
+  ref_word_score?: number | null;
   offset_ms?: number;
   duration_ms?: number;
   offset_sec: number;

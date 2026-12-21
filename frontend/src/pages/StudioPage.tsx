@@ -991,7 +991,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const wordIpaByIdx = (uIdx: number | null | undefined): string => {
     if (uIdx === null || uIdx === undefined || !activeSession?.azure?.words) return "";
     const w = activeSession.azure.words[uIdx];
-    if (!w?.phonemes?.length) return "";
+    if (!w) return "";
+    if (w.canonical_ipa) return w.canonical_ipa;
+    if (!w.phonemes?.length) return "";
     return w.phonemes.map((p) => p.phoneme).join("");
   };
 
@@ -1944,22 +1946,37 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                 )}
                               </span>
                               {showTileIpa && (
-                                <span className="font-ipa mt-0.5 text-[10.5px] leading-tight tracking-[0.01em] text-slate-400">
+                                <span
+                                  className={`font-ipa mt-0.5 text-[10.5px] leading-tight tracking-[0.01em] ${
+                                    isBad || hasPronIssue
+                                      ? "font-medium text-rose-600/90"
+                                      : isMid || hasPhonemeMicro
+                                      ? "font-medium text-amber-700/90"
+                                      : "text-slate-400"
+                                  }`}
+                                >
                                   <span className="opacity-50">/</span>
-                                  {w.phonemes.map((p, pi) => {
-                                    const psc = p.accuracy_score;
-                                    const pCls =
-                                      psc !== null && psc !== undefined && psc < 60
+                                  {w.canonical_ipa ? (
+                                    <span>{w.canonical_ipa}</span>
+                                  ) : (
+                                    w.phonemes.map((p, pi) => {
+                                      const psc = p.accuracy_score;
+                                      const refLow =
+                                        p.ref_score !== null && p.ref_score !== undefined && p.ref_score < 65;
+                                      const pCls = refLow
+                                        ? "text-slate-400"
+                                        : psc !== null && psc !== undefined && psc < 60
                                         ? "font-semibold text-rose-600"
                                         : psc !== null && psc !== undefined && psc < 74
                                         ? "font-semibold text-amber-600"
                                         : "text-slate-400";
-                                    return (
-                                      <span key={`${p.phoneme}-${pi}`} className={pCls}>
-                                        {p.phoneme}
-                                      </span>
-                                    );
-                                  })}
+                                      return (
+                                        <span key={`${p.phoneme}-${pi}`} className={pCls}>
+                                          {p.phoneme}
+                                        </span>
+                                      );
+                                    })
+                                  )}
                                   <span className="opacity-50">/</span>
                                 </span>
                               )}
@@ -2049,9 +2066,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-[15px] font-bold text-slate-900">{inspectedWord.word}</span>
-                              {inspectedWord.phonemes?.length > 0 && (
-                                <span className="font-ipa rounded-md bg-sky-50 px-2 py-0.5 text-[12.5px] font-medium text-sky-800 ring-1 ring-sky-200/70">
-                                  /{inspectedWord.phonemes.map((p) => p.phoneme).join("")}/
+                              {(inspectedWord.canonical_ipa || inspectedWord.phonemes?.length > 0) && (
+                                <span
+                                  title="权威词典美式音标（CMUdict → Cambridge IPA）"
+                                  className="font-ipa rounded-md bg-sky-50 px-2 py-0.5 text-[12.5px] font-medium text-sky-800 ring-1 ring-sky-200/70"
+                                >
+                                  /{inspectedWord.canonical_ipa || inspectedWord.phonemes.map((p) => p.phoneme).join("")}/
                                 </span>
                               )}
                               <span
@@ -2139,53 +2159,73 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           </div>
 
                           {inspectedWord.phonemes?.length > 0 && (
-                            <div className="mt-2.5 flex flex-wrap gap-1.5">
-                              {inspectedWord.phonemes.map((p, i) => {
-                                const sc = p.accuracy_score;
-                                const topAltItem = p.nbest_phonemes?.[0];
-                                const tgtNb = p.nbest_phonemes?.find((n) => n.phoneme === p.phoneme);
-                                const altSignificant =
-                                  topAltItem &&
-                                  topAltItem.phoneme !== p.phoneme &&
-                                  tgtNb &&
-                                  topAltItem.score - tgtNb.score >= 0;
-                                const topAlt = altSignificant ? topAltItem.phoneme : null;
-                                const tileCls =
-                                  sc === null || sc === undefined
+                            <div className="mt-2.5">
+                              <div className="mb-1.5 flex items-center gap-2 text-[10px] text-slate-400">
+                                <span>Azure 音素检测（对照原声）</span>
+                                {inspectedWord.phonemes.some(
+                                  (p) => p.ref_score !== null && p.ref_score !== undefined && p.ref_score < 65
+                                ) && (
+                                  <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-slate-600">
+                                    含「原声亦低」音素（Azure 词典偏差，已忽略标红）
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {inspectedWord.phonemes.map((p, i) => {
+                                  const sc = p.accuracy_score;
+                                  const refLow =
+                                    p.ref_score !== null && p.ref_score !== undefined && p.ref_score < 65;
+                                  const topAltItem = p.nbest_phonemes?.[0];
+                                  const tgtNb = p.nbest_phonemes?.find((n) => n.phoneme === p.phoneme);
+                                  const altSignificant =
+                                    !refLow &&
+                                    topAltItem &&
+                                    topAltItem.phoneme !== p.phoneme &&
+                                    tgtNb &&
+                                    topAltItem.score - tgtNb.score >= 0;
+                                  const topAlt = altSignificant ? topAltItem.phoneme : null;
+                                  const tileCls = refLow
+                                    ? "border-slate-200 border-dashed bg-slate-100/70 text-slate-500"
+                                    : sc === null || sc === undefined
                                     ? "border-slate-200 bg-white text-slate-500"
                                     : sc < 60
                                     ? "border-rose-200 bg-rose-50/90 text-rose-700"
                                     : sc < 74
                                     ? "border-amber-200 bg-amber-50/90 text-amber-800"
                                     : "border-slate-200 bg-white text-slate-700";
-                                const barCls =
-                                  sc === null || sc === undefined
+                                  const barCls = refLow
+                                    ? "bg-slate-300"
+                                    : sc === null || sc === undefined
                                     ? "bg-slate-200"
                                     : sc < 60
                                     ? "bg-rose-400"
                                     : sc < 74
                                     ? "bg-amber-400"
                                     : "bg-emerald-400";
-                                return (
-                                  <div
-                                    key={`${p.phoneme}-${i}`}
-                                    className={`relative overflow-hidden rounded-lg border px-2 py-1 text-center ${tileCls}`}
-                                  >
-                                    <div className="flex items-baseline gap-1">
-                                      <span className="font-ipa text-[12px] font-semibold">/{p.phoneme}/</span>
-                                      <span className="font-mono text-[10px] tabular-nums opacity-80">
-                                        {sc === null || sc === undefined ? "—" : Math.round(sc)}
-                                      </span>
-                                    </div>
-                                    {topAlt && (
-                                      <div className="font-ipa mt-0.5 text-[9.5px] leading-none text-rose-600/90">
-                                        近 /{topAlt}/
+                                  return (
+                                    <div
+                                      key={`${p.phoneme}-${i}`}
+                                      title={refLow ? `原声在此音素仅 ${Math.round(p.ref_score!)} 分，属 Azure 词典偏差` : undefined}
+                                      className={`relative overflow-hidden rounded-lg border px-2 py-1 text-center ${tileCls}`}
+                                    >
+                                      <div className="flex items-baseline gap-1">
+                                        <span className="font-ipa text-[12px] font-semibold">/{p.phoneme}/</span>
+                                        <span className="font-mono text-[10px] tabular-nums opacity-80">
+                                          {sc === null || sc === undefined ? "—" : Math.round(sc)}
+                                        </span>
                                       </div>
-                                    )}
-                                    <span className={`absolute inset-x-0 bottom-0 h-[2px] ${barCls}`} />
-                                  </div>
-                                );
-                              })}
+                                      {refLow ? (
+                                        <div className="mt-0.5 text-[9px] leading-none text-slate-500">原声亦低</div>
+                                      ) : topAlt ? (
+                                        <div className="font-ipa mt-0.5 text-[9.5px] leading-none text-rose-600/90">
+                                          近 /{topAlt}/
+                                        </div>
+                                      ) : null}
+                                      <span className={`absolute inset-x-0 bottom-0 h-[2px] ${barCls}`} />
+                                    </div>
+                                  );
+                                })}
+                              </div>
                             </div>
                           )}
                         </div>

@@ -391,7 +391,8 @@ def get_session(session_id: int) -> dict[str, Any] | None:
         row = conn.execute(
             """
             SELECT s.*, m.title AS material_title, m.transcript AS material_transcript,
-                   m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration
+                   m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration,
+                   m.ref_azure_json AS ref_azure_json
             FROM sessions s
             JOIN materials m ON m.id = s.material_id
             WHERE s.id=?
@@ -410,7 +411,8 @@ def list_sessions(material_id: int | None = None, limit: int = 50) -> list[dict[
             rows = conn.execute(
                 """
                 SELECT s.*, m.title AS material_title, m.transcript AS material_transcript,
-                       m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration
+                       m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration,
+                       m.ref_azure_json AS ref_azure_json
                 FROM sessions s
                 JOIN materials m ON m.id = s.material_id
                 WHERE s.material_id=?
@@ -423,7 +425,8 @@ def list_sessions(material_id: int | None = None, limit: int = 50) -> list[dict[
             rows = conn.execute(
                 """
                 SELECT s.*, m.title AS material_title, m.transcript AS material_transcript,
-                       m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration
+                       m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration,
+                       m.ref_azure_json AS ref_azure_json
                 FROM sessions s
                 JOIN materials m ON m.id = s.material_id
                 ORDER BY s.created_at DESC, s.id DESC
@@ -735,7 +738,19 @@ def get_phoneme_habit_stats(limit: int = 16) -> dict[str, Any]:
 
 
 def _session_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    verdicts_raw = row["issue_verdicts_json"] if "issue_verdicts_json" in row.keys() else None
+    from backend.core.ipa_dict import enrich_azure_words_with_ipa
+
+    keys = row.keys()
+    verdicts_raw = row["issue_verdicts_json"] if "issue_verdicts_json" in keys else None
+    azure_data = json.loads(row["azure_json"]) if row["azure_json"] else None
+    ref_azure_data = (
+        json.loads(row["ref_azure_json"])
+        if ("ref_azure_json" in keys and row["ref_azure_json"])
+        else None
+    )
+    word_alignment = json.loads(row["word_alignment_json"]) if row["word_alignment_json"] else []
+    azure_data = enrich_azure_words_with_ipa(azure_data, ref_azure=ref_azure_data, word_alignment=word_alignment)
+
     return {
         "id": row["id"],
         "material_id": row["material_id"],
@@ -746,8 +761,8 @@ def _session_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "user_audio_url": f"/api/audio/{row['user_audio_file']}",
         "user_duration": row["user_duration"],
         "prosody": json.loads(row["prosody_json"]),
-        "azure": json.loads(row["azure_json"]) if row["azure_json"] else None,
-        "word_alignment": json.loads(row["word_alignment_json"]) if row["word_alignment_json"] else [],
+        "azure": azure_data,
+        "word_alignment": word_alignment,
         "top_issues": json.loads(row["top_issues_json"]),
         "issue_verdicts": json.loads(verdicts_raw) if verdicts_raw else {},
         "feedback_md": row["feedback_md"],
