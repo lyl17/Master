@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import time
@@ -34,6 +35,7 @@ from backend.core.prosody_analyzer import (
     analyze_dual_tracks,
     extract_word_prosody_features,
 )
+from backend.core.study_guide import build_deterministic_guide, generate_ai_reading_guide
 from backend.db import storage
 from backend.plugins import azure_eval, azure_tts, groq_asr, llm_client, siyuan_exporter
 
@@ -162,6 +164,10 @@ class SessionTextUpdate(BaseModel):
 class IssueVerdictUpdate(BaseModel):
     issue_id: str
     verdict: str | None = None  # improved | retry | false_positive | null
+
+
+class GuideRefreshRequest(BaseModel):
+    with_ai: bool = False
 
 
 class ReanalyzeRequest(BaseModel):
@@ -302,6 +308,8 @@ def create_material(
     start_sec: float = Form(-1.0),
     end_sec: float = Form(-1.0),
     audio_file: str = Form(""),
+    asr_raw_json: str = Form(""),
+    keep_temp: bool = Form(False),
     audio: UploadFile | None = File(None),
 ) -> dict[str, Any]:
     if not title.strip():
@@ -347,11 +355,72 @@ def create_material(
         duration=duration,
         tags=tags.strip(),
     )
-    if src_tmp_to_clean is not None and src_tmp_to_clean.exists():
+    if src_tmp_to_clean is not None and src_tmp_to_clean.exists() and not keep_temp:
         src_tmp_to_clean.unlink(missing_ok=True)
+
+    # Persist cropped raw Groq ASR payload (words/segments timestamps relative to clip start)
+    if asr_raw_json.strip():
+        try:
+            asr_obj = json.loads(asr_raw_json)
+            if isinstance(asr_obj, dict):
+                crop_s = start_sec if (start_sec >= 0 and end_sec > start_sec) else 0.0
+                crop_e = end_sec if (start_sec >= 0 and end_sec > start_sec) else duration + crop_s
+                raw_words = []
+                for w in (asr_obj.get("words") or []):
+                    ws = float(w.get("start", 0.0))
+                    we = float(w.get("end", ws))
+                    mid = 0.5 * (ws + we)
+                    if mid >= crop_s - 0.06 and mid <= crop_e + 0.06:
+                        raw_words.append(
+                            {
+                                "word": w.get("word", ""),
+                                "start": round(max(0.0, ws - crop_s), 3),
+                                "end": round(max(0.0, we - crop_s), 3),
+                            }
+                        )
+                raw_segs = []
+                for seg in (asr_obj.get("segments") or []):
+                    ss = float(seg.get("start", 0.0))
+                    se = float(seg.get("end", ss))
+                    if se >= crop_s and ss <= crop_e:
+                        raw_segs.append(
+                            {
+                                "text": seg.get("text", ""),
+                                "start": round(max(0.0, ss - crop_s), 3),
+                                "end": round(max(0.0, min(se, crop_e) - crop_s), 3),
+                            }
+                        )
+                storage.save_material_asr_raw(
+                    mat["id"],
+                    {
+                        "text": transcript.strip() or asr_obj.get("text", ""),
+                        "model": asr_obj.get("model", ""),
+                        "words": raw_words,
+                        "segments": raw_segs,
+                        "source_crop": {"start_sec": round(crop_s, 3), "end_sec": round(crop_e, 3)},
+                    },
+                )
+        except Exception:
+            pass
 
     try:
         mat = _analyze_and_cache_reference(mat["id"])
+    except Exception:
+        pass
+
+    # Build Layer 1 deterministic study guide (0 API cost) immediately upon import
+    try:
+        fresh = storage.get_material(mat["id"])
+        if fresh:
+            ref_p = storage.AUDIO_DIR / fresh["ref_audio_file"]
+            guide = build_deterministic_guide(
+                wav_path=ref_p if ref_p.exists() else None,
+                transcript=fresh.get("transcript", ""),
+                ref_words=fresh.get("ref_words"),
+                ref_azure=fresh.get("ref_azure"),
+                ref_asr_raw=fresh.get("ref_asr_raw"),
+            )
+            mat = storage.save_material_guide(mat["id"], guide) or fresh
     except Exception:
         pass
     return mat
@@ -363,6 +432,58 @@ def get_material(material_id: int) -> dict[str, Any]:
     if not mat:
         raise HTTPException(status_code=404, detail="材料不存在")
     return mat
+
+
+@app.get("/api/materials/{material_id}/guide")
+def get_material_guide(material_id: int) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="材料不存在")
+    if mat.get("ref_guide"):
+        return mat["ref_guide"]
+    ref_p = storage.AUDIO_DIR / mat["ref_audio_file"]
+    guide = build_deterministic_guide(
+        wav_path=ref_p if ref_p.exists() else None,
+        transcript=mat.get("transcript", ""),
+        ref_words=mat.get("ref_words"),
+        ref_azure=mat.get("ref_azure"),
+        ref_asr_raw=mat.get("ref_asr_raw"),
+    )
+    storage.save_material_guide(material_id, guide)
+    return guide
+
+
+@app.post("/api/materials/{material_id}/guide/refresh")
+def refresh_material_guide(material_id: int, body: GuideRefreshRequest | None = None) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="材料不存在")
+    with_ai = bool(body.with_ai) if body else False
+    prev_ai = (mat.get("ref_guide") or {}).get("ai_guide")
+    ref_p = storage.AUDIO_DIR / mat["ref_audio_file"]
+    guide = build_deterministic_guide(
+        wav_path=ref_p if ref_p.exists() else None,
+        transcript=mat.get("transcript", ""),
+        ref_words=mat.get("ref_words"),
+        ref_azure=mat.get("ref_azure"),
+        ref_asr_raw=mat.get("ref_asr_raw"),
+    )
+    if with_ai:
+        settings = storage.get_all_settings()
+        ai_res = generate_ai_reading_guide(
+            wav_path=ref_p,
+            title=mat["title"],
+            transcript=mat.get("transcript", ""),
+            guide=guide,
+            settings=settings,
+        )
+        if not ai_res.get("ok"):
+            raise HTTPException(status_code=400, detail=ai_res.get("message", "生成原声导读失败"))
+        guide["ai_guide"] = ai_res
+    elif prev_ai:
+        guide["ai_guide"] = prev_ai
+    storage.save_material_guide(material_id, guide)
+    return guide
 
 
 @app.patch("/api/materials/{material_id}")
@@ -990,6 +1111,12 @@ def get_settings() -> dict[str, Any]:
 @app.put("/api/settings")
 def update_settings(body: SettingsUpdate) -> dict[str, Any]:
     return storage.save_settings(body.values)
+
+
+@app.get("/api/settings/gemini-models")
+def get_gemini_models() -> dict[str, Any]:
+    settings = storage.get_all_settings()
+    return llm_client.list_gemini_models(settings.get("gemini_api_key", ""))
 
 
 @app.post("/api/settings/test")

@@ -127,7 +127,7 @@ cd frontend && npm run dev
 4. 在本系统 **「插件设置」** → 填入 Key 与 Region → 点击 **「测试连通性」**。
 
 ### 3. Google Gemini / OpenAI 兼容接口（可选）
-- 在 **「插件设置」** 填入 `GEMINI_API_KEY`（默认 `gemini-2.5-flash`）或任意 OpenAI 兼容 `Base URL / API Key / Model`，即可解锁 **「AI 一键生成点评」** 与 **「AI 生成下期练习稿」**。
+- 在 **「插件设置」** 填入 `GEMINI_API_KEY`（默认 `gemini-3.5-flash-lite`）或任意 OpenAI 兼容 `Base URL / API Key / Model`，即可解锁 **「AI 一键生成点评」** 与 **「AI 生成下期练习稿」**。
 
 ### 4. 思源笔记 (SiYuan Note) 本地 API（可选）
 - 确保思源桌面客户端已打开，在思源 **设置 → 关于** 复制 **API token**。

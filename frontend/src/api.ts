@@ -6,6 +6,7 @@ import type {
   PracticeSession,
   PublicSettings,
   SegmentInfo,
+  StudyGuide,
   TranscribeResponse,
 } from "./types";
 
@@ -45,6 +46,13 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ start_sec, end_sec }),
+    }),
+  getMaterialGuide: (id: number) => req<StudyGuide>(`/api/materials/${id}/guide`),
+  refreshMaterialGuide: (id: number, withAi = false) =>
+    req<StudyGuide>(`/api/materials/${id}/guide/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ with_ai: withAi }),
     }),
   updateMaterial: (id: number, body: { title?: string; transcript?: string; tags?: string }) =>
     req<Material>(`/api/materials/${id}`, {
@@ -121,6 +129,19 @@ export const api = {
 
   // Settings
   getSettings: () => req<PublicSettings>("/api/settings"),
+  listGeminiModels: () =>
+    req<{
+      ok: boolean;
+      message: string;
+      models: {
+        id: string;
+        display_name: string;
+        audio_native: boolean;
+        recommended: boolean;
+        legacy: boolean;
+        note: string;
+      }[];
+    }>("/api/settings/gemini-models"),
   saveSettings: (values: Record<string, string>) =>
     req<PublicSettings>("/api/settings", {
       method: "PUT",

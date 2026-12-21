@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
 import RegionsPlugin from "wavesurfer.js/dist/plugins/regions.esm.js";
-import { Play, Square } from "lucide-react";
+import TimelinePlugin from "wavesurfer.js/dist/plugins/timeline.esm.js";
+import { Play, Square, ZoomIn, ZoomOut } from "lucide-react";
 
 interface MiniCropWaveformProps {
   audioUrl: string;
@@ -10,6 +11,8 @@ interface MiniCropWaveformProps {
   onRangeChange: (start: number, end: number) => void;
   onPlayheadChange?: (sec: number | null) => void;
 }
+
+const ZOOM_LEVELS = [0, 30, 60, 110, 180]; // pxPerSec (0 = fit container)
 
 export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
   audioUrl,
@@ -22,36 +25,56 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
   const wsRef = useRef<WaveSurfer | null>(null);
   const regionsRef = useRef<RegionsPlugin | null>(null);
   const stopTimerRef = useRef<number | null>(null);
+  const internalUpdateRef = useRef<boolean>(false);
   const [playing, setPlaying] = useState(false);
+  const [zoomIdx, setZoomIdx] = useState(0);
+  const [duration, setDuration] = useState(0);
 
   useEffect(() => {
     if (!containerRef.current) return;
     const rPlugin = RegionsPlugin.create();
     regionsRef.current = rPlugin;
 
+    const timeline = TimelinePlugin.create({
+      height: 18,
+      timeInterval: 5,
+      primaryLabelInterval: 10,
+      style: {
+        fontSize: "10px",
+        color: "#64748b",
+        fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+      },
+    });
+
     const ws = WaveSurfer.create({
       container: containerRef.current,
       waveColor: "rgba(217, 119, 6, 0.30)",
       progressColor: "#d97706",
       cursorColor: "#b45309",
-      height: 54,
+      cursorWidth: 2,
+      height: 76,
       barWidth: 2,
-      barGap: 2,
+      barGap: 1.5,
       barRadius: 2,
       normalize: true,
+      autoScroll: true,
       url: audioUrl,
-      plugins: [rPlugin],
+      plugins: [rPlugin, timeline],
     });
 
-    rPlugin.enableDragSelection({ color: "rgba(251, 191, 36, 0.18)" });
+    rPlugin.enableDragSelection({ color: "rgba(251, 191, 36, 0.22)" });
     rPlugin.on("region-created", (region) => {
       rPlugin.getRegions().forEach((r) => {
         if (r.id !== region.id) r.remove();
       });
-      onRangeChange(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
+      if (!internalUpdateRef.current) {
+        onRangeChange(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
+      }
     });
     rPlugin.on("region-updated", (region) => {
-      onRangeChange(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
+      if (!internalUpdateRef.current) {
+        onRangeChange(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
+      }
     });
     ws.on("timeupdate", (t) => {
       onPlayheadChange?.(Number(t.toFixed(2)));
@@ -62,13 +85,25 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
     });
     ws.on("ready", () => {
       const dur = ws.getDuration();
+      setDuration(dur);
+      // Auto-zoom slightly on long recordings (> 90s) so sentences are legible
+      if (dur > 90) {
+        setZoomIdx(1);
+        try {
+          ws.zoom(ZOOM_LEVELS[1]);
+        } catch {
+          // ignore
+        }
+      }
       if (endSec > startSec && endSec <= dur + 0.5) {
+        internalUpdateRef.current = true;
         rPlugin.clearRegions();
         rPlugin.addRegion({
           start: Math.max(0, startSec),
           end: Math.min(dur, endSec),
-          color: "rgba(251, 191, 36, 0.2)",
+          color: "rgba(251, 191, 36, 0.22)",
         });
+        internalUpdateRef.current = false;
       }
     });
 
@@ -79,20 +114,44 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
     };
   }, [audioUrl]);
 
-  // Reflect external start/end changes (e.g. clicking detected segment pills)
+  // Reflect external start/end changes (e.g. clicking sentence cards or word boundaries)
   useEffect(() => {
     const ws = wsRef.current;
     const rPlugin = regionsRef.current;
     if (!ws || !rPlugin || endSec <= startSec) return;
     const dur = ws.getDuration();
     if (!dur) return;
+    const s = Math.max(0, startSec);
+    const e = Math.min(dur, endSec);
+    const existing = rPlugin.getRegions()[0];
+    if (existing && Math.abs(existing.start - s) < 0.03 && Math.abs(existing.end - e) < 0.03) {
+      return;
+    }
+    internalUpdateRef.current = true;
     rPlugin.clearRegions();
     rPlugin.addRegion({
-      start: Math.max(0, startSec),
-      end: Math.min(dur, endSec),
-      color: "rgba(251, 191, 36, 0.2)",
+      start: s,
+      end: e,
+      color: "rgba(251, 191, 36, 0.22)",
     });
+    internalUpdateRef.current = false;
+    // Scroll selection into view when zoomed
+    if (zoomIdx > 0 && dur > 0) {
+      ws.seekTo(Math.max(0, Math.min(1, s / dur)));
+    }
   }, [startSec, endSec]);
+
+  const applyZoom = (nextIdx: number) => {
+    const clamped = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, nextIdx));
+    setZoomIdx(clamped);
+    const ws = wsRef.current;
+    if (!ws) return;
+    try {
+      ws.zoom(ZOOM_LEVELS[clamped]);
+    } catch {
+      // ignore if audio not ready
+    }
+  };
 
   const previewSelection = () => {
     const ws = wsRef.current;
@@ -118,20 +177,57 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
     }, Math.max(200, (e - s) * 1000 + 80));
   };
 
+  const fmtTime = (sec: number) => {
+    const s = Math.max(0, Math.floor(sec));
+    return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  };
+
   return (
-    <div className="mb-2.5 rounded-lg border border-slate-200 bg-white p-2.5">
-      <div className="mb-1.5 flex items-center justify-between text-[10px] text-slate-500">
-        <span>在波形上拖拽选区即可精准定位裁剪范围</span>
-        <button
-          type="button"
-          onClick={previewSelection}
-          className="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 font-medium text-amber-700 ring-1 ring-amber-200 hover:bg-amber-100"
-        >
-          {playing ? <Square className="h-2.5 w-2.5 fill-current" /> : <Play className="h-2.5 w-2.5" />}
-          {playing ? "停止" : "试听选区"}
-        </button>
+    <div className="mb-2.5 rounded-xl border border-slate-200 bg-white p-2.5 shadow-xs">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-slate-500">
+        <span className="flex items-center gap-1.5">
+          <span>拖拽波形或点右侧句子/单词即可精准定位</span>
+          {duration > 0 && (
+            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 tabular-nums">
+              {fmtTime(startSec)}–{fmtTime(endSec)}
+            </span>
+          )}
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => applyZoom(zoomIdx - 1)}
+            disabled={zoomIdx <= 0}
+            title="缩小波形"
+            className="rounded border border-slate-200 bg-slate-50 p-1 text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-35"
+          >
+            <ZoomOut className="h-3 w-3" />
+          </button>
+          <span className="min-w-[28px] text-center font-mono text-[10px] text-slate-500 tabular-nums">
+            {zoomIdx === 0 ? "全览" : `${ZOOM_LEVELS[zoomIdx]}`}
+          </span>
+          <button
+            type="button"
+            onClick={() => applyZoom(zoomIdx + 1)}
+            disabled={zoomIdx >= ZOOM_LEVELS.length - 1}
+            title="放大波形（长音频精修）"
+            className="rounded border border-slate-200 bg-slate-50 p-1 text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-35"
+          >
+            <ZoomIn className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={previewSelection}
+            className="ml-1 inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-1 font-medium text-amber-700 ring-1 ring-amber-200 transition hover:bg-amber-100"
+          >
+            {playing ? <Square className="h-2.5 w-2.5 fill-current" /> : <Play className="h-2.5 w-2.5" />}
+            {playing ? "停止" : "试听选区"}
+          </button>
+        </div>
       </div>
-      <div ref={containerRef} className="w-full" />
+      <div className="overflow-x-auto rounded-lg border border-slate-100 bg-slate-50/40 px-1 py-1">
+        <div ref={containerRef} className="w-full min-w-[240px]" />
+      </div>
     </div>
   );
 };

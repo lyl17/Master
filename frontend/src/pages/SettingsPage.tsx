@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Save, CheckCircle2, XCircle, Loader2, PlugZap, Sparkles, Mic2, BookText, FileText } from "lucide-react";
+import { Save, CheckCircle2, XCircle, Loader2, PlugZap, Sparkles, Mic2, BookText, FileText, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import type { PublicSettings } from "../types";
 
@@ -14,13 +14,43 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
   const [testing, setTesting] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
   const [notebooks, setNotebooks] = useState<{ id: string; name: string; closed: boolean }[]>([]);
+  const [geminiModels, setGeminiModels] = useState<
+    { id: string; display_name: string; audio_native: boolean; recommended: boolean; legacy: boolean; note: string }[]
+  >([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsMsg, setModelsMsg] = useState<string | null>(null);
+  const [customModelMode, setCustomModelMode] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  const fetchGeminiModels = async () => {
+    setLoadingModels(true);
+    setModelsMsg(null);
+    try {
+      const res = await api.listGeminiModels();
+      if (res.ok) {
+        setGeminiModels(res.models);
+        setModelsMsg(`已加载 ${res.models.length} 个模型`);
+      } else {
+        setModelsMsg(res.message);
+      }
+    } catch (err) {
+      setModelsMsg(err instanceof Error ? err.message : "加载模型列表失败");
+    } finally {
+      setLoadingModels(false);
+    }
+  };
 
   useEffect(() => {
     if (settings?.values) {
       setForm({ ...settings.values });
     }
   }, [settings]);
+
+  useEffect(() => {
+    if (settings?.configured.gemini) {
+      fetchGeminiModels();
+    }
+  }, [settings?.configured.gemini]);
 
   const setField = (k: string, v: string) => setForm((prev) => ({ ...prev, [k]: v }));
 
@@ -252,13 +282,55 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
               placeholder="GEMINI_API_KEY"
               className="studio-input mb-2 w-full px-3 py-2 text-xs"
             />
-            <input
-              type="text"
-              value={form.gemini_model ?? "gemini-2.5-flash"}
-              onChange={(e) => setField("gemini_model", e.target.value)}
-              placeholder="gemini-2.5-flash"
-              className="studio-input w-full px-3 py-2 text-xs"
-            />
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="text-[10.5px] font-medium text-slate-500">选择模型（🎙 = 原生支持音频切片）</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loadingModels}
+                  onClick={fetchGeminiModels}
+                  className="inline-flex items-center gap-1 text-[10.5px] font-medium text-sky-600 hover:text-sky-700 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingModels ? "animate-spin" : ""}`} />
+                  {loadingModels ? "刷新中..." : "刷新列表"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCustomModelMode((v) => !v)}
+                  className="text-[10.5px] text-slate-500 underline hover:text-slate-700"
+                >
+                  {customModelMode ? "用下拉选择" : "手动输入"}
+                </button>
+              </div>
+            </div>
+            {!customModelMode && geminiModels.length > 0 ? (
+              <select
+                value={form.gemini_model ?? "gemini-3.5-flash-lite"}
+                onChange={(e) => setField("gemini_model", e.target.value)}
+                className="studio-input w-full px-3 py-2 text-xs"
+              >
+                {!geminiModels.some((m) => m.id === (form.gemini_model ?? "gemini-3.5-flash-lite")) && (
+                  <option value={form.gemini_model ?? "gemini-3.5-flash-lite"}>
+                    {form.gemini_model ?? "gemini-3.5-flash-lite"}（当前值）
+                  </option>
+                )}
+                {geminiModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.audio_native ? "🎙 " : ""}
+                    {m.id} — {m.note}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={form.gemini_model ?? "gemini-3.5-flash-lite"}
+                onChange={(e) => setField("gemini_model", e.target.value)}
+                placeholder="gemini-3.5-flash-lite"
+                className="studio-input w-full px-3 py-2 text-xs"
+              />
+            )}
+            {modelsMsg && <p className="mt-1 text-[10px] text-slate-400">{modelsMsg}</p>}
             {renderTestMsg("gemini")}
           </div>
 

@@ -82,6 +82,7 @@ def transcribe_audio(
             "model": model or "whisper-large-v3-turbo",
             "words": words,
             "segments": segments,
+            "raw_payload": payload,
         }
     except Exception as exc:
         return {"ok": False, "message": f"调用 Groq Whisper API 失败：{exc}"}

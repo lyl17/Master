@@ -16,6 +16,7 @@ export interface TranscribeResponse {
   model: string;
   words?: AsrWordTimestamp[];
   segments?: AsrSegmentTimestamp[];
+  raw_payload?: Record<string, unknown>;
 }
 
 export interface SegmentInfo {
@@ -35,6 +36,78 @@ export interface DetectSegmentsResponse {
   extracted_from_video?: boolean;
 }
 
+export interface GuideLinkHint {
+  kind: "flap_t" | "stop_unreleased" | "cv_link";
+  badge: string;
+  label: string;
+}
+
+export interface GuideWord {
+  idx: number;
+  word: string;
+  punct: string;
+  ipa: string | null;
+  is_function_word: boolean;
+  start_sec: number;
+  end_sec: number;
+  gap_after_ms: number | null;
+  rel_db: number | null;
+  rel_st: number | null;
+  stress_level: "primary" | "secondary" | "weak" | "neutral";
+  is_nucleus: boolean;
+  link_after: GuideLinkHint | null;
+}
+
+export interface GuideSparkPoint {
+  t: number;
+  y: number | null;
+  st: number | null;
+}
+
+export interface GuideGroup {
+  index: number;
+  word_indices: number[];
+  text: string;
+  start_sec: number;
+  end_sec: number;
+  pause_after_ms: number | null;
+  nucleus_word_idx: number;
+  nucleus_word: string;
+  intonation: {
+    tone: "rise" | "fall" | "level" | "unknown";
+    arrow: string;
+    delta_st: number | null;
+    confidence: "high" | "medium" | "low";
+    sparkline: GuideSparkPoint[];
+  };
+  tone_label: string;
+  links: GuideLinkHint[];
+}
+
+export interface AiReadingGuideParsed {
+  overall_feel?: string;
+  group_notes?: { group: number; tip: string; source?: string }[];
+  key_traps?: { phrase: string; type: string; tip: string }[];
+  focus_words?: { word: string; ipa?: string; drill: string }[];
+}
+
+export interface StudyGuide {
+  version: number;
+  source_mode: string;
+  has_timing: boolean;
+  total_duration: number;
+  words: GuideWord[];
+  groups: GuideGroup[];
+  ai_guide?: {
+    ok: boolean;
+    provider?: string;
+    model?: string;
+    audio_attached?: boolean;
+    raw_text?: string;
+    parsed?: AiReadingGuideParsed | null;
+  } | null;
+}
+
 export interface Material {
   id: number;
   title: string;
@@ -45,6 +118,8 @@ export interface Material {
   tags: string;
   session_count?: number;
   ref_prosody_cached?: boolean;
+  has_guide?: boolean;
+  ref_guide?: StudyGuide | null;
   forked_from_id?: number;
   created_at: string;
 }

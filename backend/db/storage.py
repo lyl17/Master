@@ -66,12 +66,16 @@ def init_db() -> None:
             );
             """
         )
-        # Non-destructive V1.1 column migrations for existing databases
+        # Non-destructive column migrations for existing databases
         mat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(materials)").fetchall()}
         if "ref_words_json" not in mat_cols:
             conn.execute("ALTER TABLE materials ADD COLUMN ref_words_json TEXT")
         if "ref_azure_json" not in mat_cols:
             conn.execute("ALTER TABLE materials ADD COLUMN ref_azure_json TEXT")
+        if "ref_guide_json" not in mat_cols:
+            conn.execute("ALTER TABLE materials ADD COLUMN ref_guide_json TEXT")
+        if "ref_asr_raw_json" not in mat_cols:
+            conn.execute("ALTER TABLE materials ADD COLUMN ref_asr_raw_json TEXT")
 
         sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
         if "word_alignment_json" not in sess_cols:
@@ -107,7 +111,7 @@ SETTING_ENV_MAP = {
 
 SETTING_DEFAULTS = {
     "llm_provider": "gemini",
-    "gemini_model": "gemini-2.5-flash",
+    "gemini_model": "gemini-3.5-flash-lite",
     "openai_base_url": "https://api.openai.com/v1",
     "openai_model": "gpt-4o-mini",
     "azure_speech_region": "eastus",
@@ -336,14 +340,47 @@ def delete_material(material_id: int) -> bool:
         conn.close()
 
 
+def save_material_guide(material_id: int, guide: dict[str, Any] | None) -> dict[str, Any] | None:
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE materials SET ref_guide_json=? WHERE id=?",
+            (json.dumps(guide, ensure_ascii=False) if guide is not None else None, material_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM materials WHERE id=?", (material_id,)).fetchone()
+        return _material_to_dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def save_material_asr_raw(material_id: int, asr_raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE materials SET ref_asr_raw_json=? WHERE id=?",
+            (json.dumps(asr_raw, ensure_ascii=False) if asr_raw is not None else None, material_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM materials WHERE id=?", (material_id,)).fetchone()
+        return _material_to_dict(row) if row else None
+    finally:
+        conn.close()
+
+
 def _material_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["ref_audio_url"] = f"/api/audio/{d['ref_audio_file']}"
     ref_words_raw = d.pop("ref_words_json", None)
     ref_azure_raw = d.pop("ref_azure_json", None)
+    ref_guide_raw = d.pop("ref_guide_json", None)
+    ref_asr_raw = d.pop("ref_asr_raw_json", None)
     d["ref_words"] = json.loads(ref_words_raw) if ref_words_raw else None
     d["ref_azure"] = json.loads(ref_azure_raw) if ref_azure_raw else None
+    d["ref_guide"] = json.loads(ref_guide_raw) if ref_guide_raw else None
+    d["ref_asr_raw"] = json.loads(ref_asr_raw) if ref_asr_raw else None
     d["ref_prosody_cached"] = bool(d["ref_words"])
+    d["has_guide"] = bool(d["ref_guide"])
     return d
 
 
