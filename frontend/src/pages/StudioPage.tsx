@@ -149,6 +149,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   // V1.2 convenience states
   const [autoCompare, setAutoCompare] = useState(true);
+  const [autoAiFeedback, setAutoAiFeedback] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("studio_auto_ai_feedback") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const activeSessionIdRef = useRef<number | null>(activeSession?.id ?? null);
+  useEffect(() => {
+    activeSessionIdRef.current = activeSession?.id ?? null;
+  }, [activeSession?.id]);
   const [fadeLevel, setFadeLevel] = useState<FadeLevel>("full");
   const [showIpa, setShowIpa] = useState<boolean>(() => {
     try {
@@ -844,6 +855,32 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     }
   };
 
+  const maybeAutoGenerateCoaching = (session: PracticeSession) => {
+    if (!autoAiFeedback || !settings?.configured.gemini) return;
+    if (session.prosody.summary.duration_mismatch || !session.prosody.summary.can_compare_global) return;
+    if ((session.feedback_md || "").trim()) return;
+    if (!session.top_issues || session.top_issues.length === 0) return;
+
+    const targetSid = session.id;
+    setAiLoading("coaching_audio");
+    api
+      .aiGenerate(targetSid, "coaching", { attachAudio: true })
+      .then((res) => {
+        onUpdateSessionCache(res.session);
+        if (activeSessionIdRef.current === targetSid) {
+          setFeedbackDraft(res.text);
+          setPreviewMode(true);
+        }
+        showToast("Gemini 已自动生成 4 字段教练卡，切到「AI 点评」查看");
+      })
+      .catch(() => {
+        // Silent background fail — user can still trigger manually from AI 点评 tab
+      })
+      .finally(() => {
+        setAiLoading((cur) => (cur === "coaching_audio" ? null : cur));
+      });
+  };
+
   const runCompareWithDetect = async (
     detectRes: DetectSegmentsResponse,
     takeIdx: number,
@@ -878,6 +915,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           ? "已保存记录，但检测到时长不匹配（已熔断 DTW 曲线）"
           : "单遍对齐对比完成！"
       );
+      maybeAutoGenerateCoaching(session);
     } catch (err) {
       setError(err instanceof Error ? err.message : "对比失败");
     } finally {
@@ -958,6 +996,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           ? "已保存记录，但检测到时长不匹配（已熔断 DTW 曲线）"
           : "单遍对齐对比完成！"
       );
+      maybeAutoGenerateCoaching(session);
     } catch (err) {
       setError(err instanceof Error ? err.message : "对比失败");
     } finally {
@@ -1794,15 +1833,39 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     </span>
                     我的模仿（录音或拖入音频 / 视频）
                   </span>
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70">
-                    <input
-                      type="checkbox"
-                      checked={autoCompare}
-                      onChange={(e) => setAutoCompare(e.target.checked)}
-                      className="rounded border-slate-300 accent-sky-600"
-                    />
-                    停录自动对比
-                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70">
+                      <input
+                        type="checkbox"
+                        checked={autoCompare}
+                        onChange={(e) => setAutoCompare(e.target.checked)}
+                        className="rounded border-slate-300 accent-sky-600"
+                      />
+                      停录自动对比
+                    </label>
+                    {geminiReady && (
+                      <label
+                        title="对比完成后自动让 Gemini 听 Top 2 错词切片生成 4 字段教练卡"
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-violet-50 px-2.5 py-1 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200/70 hover:bg-violet-100/70"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={autoAiFeedback}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setAutoAiFeedback(next);
+                            try {
+                              window.localStorage.setItem("studio_auto_ai_feedback", next ? "1" : "0");
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          className="rounded border-violet-300 accent-violet-600"
+                        />
+                        自动生成点评
+                      </label>
+                    )}
+                  </div>
                 </div>
 
                 {/* Clean horizontal action row */}
@@ -2660,8 +2723,15 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       : "text-slate-500 hover:text-slate-900"
                   }`}
                 >
-                  <MessageSquareText className="h-3.5 w-3.5 text-violet-600" />
+                  {aiLoading === "coaching_audio" || aiLoading === "coaching" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600" />
+                  ) : (
+                    <MessageSquareText className="h-3.5 w-3.5 text-violet-600" />
+                  )}
                   AI 点评
+                  {!aiLoading && (feedbackDraft || "").trim() && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-violet-500" aria-hidden="true" />
+                  )}
                 </button>
                 <button
                   type="button"
