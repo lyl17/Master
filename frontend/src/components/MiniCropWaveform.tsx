@@ -26,6 +26,10 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
   const regionsRef = useRef<RegionsPlugin | null>(null);
   const stopTimerRef = useRef<number | null>(null);
   const internalUpdateRef = useRef<boolean>(false);
+  const onRangeChangeRef = useRef(onRangeChange);
+  const onPlayheadChangeRef = useRef(onPlayheadChange);
+  onRangeChangeRef.current = onRangeChange;
+  onPlayheadChangeRef.current = onPlayheadChange;
   const [playing, setPlaying] = useState(false);
   const [zoomIdx, setZoomIdx] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -68,20 +72,20 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
         if (r.id !== region.id) r.remove();
       });
       if (!internalUpdateRef.current) {
-        onRangeChange(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
+        onRangeChangeRef.current(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
       }
     });
     rPlugin.on("region-updated", (region) => {
       if (!internalUpdateRef.current) {
-        onRangeChange(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
+        onRangeChangeRef.current(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
       }
     });
     ws.on("timeupdate", (t) => {
-      onPlayheadChange?.(Number(t.toFixed(2)));
+      onPlayheadChangeRef.current?.(Number(t.toFixed(2)));
     });
     ws.on("finish", () => {
       setPlaying(false);
-      onPlayheadChange?.(null);
+      onPlayheadChangeRef.current?.(null);
     });
     ws.on("ready", () => {
       const dur = ws.getDuration();
@@ -203,8 +207,8 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
           >
             <ZoomOut className="h-3 w-3" />
           </button>
-          <span className="min-w-[28px] text-center font-mono text-[10px] text-slate-500 tabular-nums">
-            {zoomIdx === 0 ? "全览" : `${ZOOM_LEVELS[zoomIdx]}`}
+          <span className="min-w-[44px] text-center font-mono text-[10px] text-slate-500 tabular-nums">
+            {zoomIdx === 0 ? "全览" : `${ZOOM_LEVELS[zoomIdx]}px/s`}
           </span>
           <button
             type="button"

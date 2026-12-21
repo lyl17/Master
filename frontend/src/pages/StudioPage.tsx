@@ -160,6 +160,38 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   useEffect(() => {
     activeSessionIdRef.current = activeSession?.id ?? null;
   }, [activeSession?.id]);
+
+  // Stop any active playback immediately when recording starts (audio mutex)
+  useEffect(() => {
+    if (isRecording) {
+      waveformRef.current?.stopAll();
+      if (ttsAudioRef.current) {
+        ttsAudioRef.current.pause();
+      }
+      if (segPreviewAudioRef.current) {
+        segPreviewAudioRef.current.pause();
+      }
+      if (segPreviewTimerRef.current) {
+        window.clearTimeout(segPreviewTimerRef.current);
+        segPreviewTimerRef.current = null;
+      }
+      setPlayingPreviewKey(null);
+    }
+  }, [isRecording]);
+
+  // Auto-display 4-field coach cards when opening a session with valid coaching JSON
+  useEffect(() => {
+    if (!activeSession) return;
+    const raw = (activeSession.feedback_md || "").trim();
+    if (!raw) {
+      setPreviewMode(false);
+      return;
+    }
+    const isJsonCards = Boolean(parseCoachingReport(raw));
+    if (isJsonCards) {
+      setPreviewMode(true);
+    }
+  }, [activeSession?.id]);
   const [fadeLevel, setFadeLevel] = useState<FadeLevel>("full");
   const [showIpa, setShowIpa] = useState<boolean>(() => {
     try {
@@ -168,7 +200,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       return true;
     }
   });
-  const [issueScope, setIssueScope] = useState<"focus" | "all">("all");
+  const [issueScope, setIssueScope] = useState<"focus" | "all">("focus");
   const [issueCategory, setIssueCategory] = useState<"all" | "epenthesis" | "phoneme" | "pronunciation" | "prosody">("all");
   const [tightLoopActive, setTightLoopActive] = useState(false);
   const [ttsBusyKey, setTtsBusyKey] = useState<string | null>(null);
@@ -456,12 +488,18 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (["1", "2", "3", "4", "5"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (rightTab !== "issues") return;
         const idx = Number(e.key) - 1;
-        const item = focusIssues[idx] ?? activeSession.top_issues[idx];
+        const item = filteredIssues[idx];
         if (item) {
           e.preventDefault();
           activateIssue(item);
         }
+      } else if (e.key === "Escape") {
+        waveformRef.current?.stopAll();
+        if (ttsAudioRef.current) ttsAudioRef.current.pause();
+        if (segPreviewAudioRef.current) segPreviewAudioRef.current.pause();
+        setPlayingPreviewKey(null);
       } else if (e.key === "ArrowLeft" && thoughtGroups.length > 0) {
         e.preventDefault();
         playThoughtGroup(Math.max(0, activeGroupIdx - 1));
@@ -555,15 +593,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     return `${String(m).padStart(2, "0")}:${r < 10 ? "0" : ""}${r.toFixed(1)}`;
   };
 
-  const applyCropFromRange = (startSec: number, endSec: number) => {
+  const applyCropFromRange = (startSec: number, endSec: number, respectManual = true) => {
     const maxDur = refDetect?.total_duration ?? endSec;
     const s = Number(Math.max(0, startSec).toFixed(2));
-    const e = Number(Math.min(maxDur, Math.max(s + 0.2, endSec)).toFixed(2));
+    const e = Number(Math.min(maxDur, Math.max(s + 0.05, endSec)).toFixed(2));
     setRefCropStart(s);
     setRefCropEnd(e);
-    setRefTranscriptEdited(false);
-    if (refAsrWords.length > 0) {
-      syncTranscriptToCrop(refAsrWords, s, e);
+    if (!respectManual || !refTranscriptEdited) {
+      if (refAsrWords.length > 0) {
+        syncTranscriptToCrop(refAsrWords, s, e);
+      }
+      if (!respectManual) setRefTranscriptEdited(false);
     }
   };
 
@@ -795,6 +835,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       setError("请填写材料标题并上传参考音频或视频。");
       return;
     }
+    if (refDetect?.audio_file && refCropEnd <= refCropStart) {
+      setError("截取结束时间必须大于开始时间。");
+      return;
+    }
     setError(null);
     setCreatingMat(true);
     try {
@@ -909,6 +953,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       setUserFile(null);
       setUserDetect(null);
       setControlsOpen(false);
+      setTranscriptView("compare");
+      setIssueScope("focus");
+      setIssueCategory("all");
       setRightTab("issues");
       showToast(
         session.prosody.summary.duration_mismatch
@@ -990,6 +1037,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       setUserFile(null);
       setUserDetect(null);
       setControlsOpen(false);
+      setTranscriptView("compare");
+      setIssueScope("focus");
+      setIssueCategory("all");
       setRightTab("issues");
       showToast(
         session.prosody.summary.duration_mismatch
@@ -1050,6 +1100,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const handlePlayMinimalPair = async (a: string, b?: string) => {
     const key = `${a}|${b ?? ""}`;
     if (ttsBusyKey) return;
+    waveformRef.current?.stopAll();
     setTtsBusyKey(key);
     try {
       const res = await api.synthesizePair(a, b);
@@ -1057,7 +1108,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const audio = new Audio(res.audio_url);
       ttsAudioRef.current = audio;
       await audio.play();
-      showToast(res.cached ? `播放词对：${a}${b ? ` ↔ ${b}` : ""}（本地缓存）` : `已合成并缓存词对：${a}${b ? ` ↔ ${b}` : ""}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "合成最小对立词失败");
     } finally {
@@ -1327,11 +1377,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             {activeSession && (
               <button
                 type="button"
+                disabled={isRecording}
+                title={isRecording ? "录音中，请先停止或放弃录音" : undefined}
                 onClick={() => setControlsOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                {controlsOpen ? "收起录音栏" : "重录 / 新对比"}
+                {isRecording ? "录音中…" : controlsOpen ? "收起录音栏" : "重录 / 新对比"}
                 {controlsOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
               </button>
             )}
@@ -1352,8 +1404,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="grid gap-3 md:grid-cols-2">
-                  <div className="space-y-2.5">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="min-w-0 space-y-2.5">
                     <input
                       type="text"
                       placeholder="材料标题（例如：Day 83 美音模仿 · 单遍）"
@@ -1481,42 +1533,54 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           </div>
                         )}
 
-                        {/* Exact numeric seconds fine-tune */}
+                        {/* Exact numeric seconds fine-tune (0.01s precision matching click-to-crop!) */}
                         <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-900">
                           <span>截取区间：</span>
                           <input
                             type="number"
-                            step="0.1"
+                            step="0.01"
                             min="0"
                             max={refDetect.total_duration}
                             value={refCropStart}
                             onChange={(e) => {
                               setSelectedRefSegIdx(-1);
-                              setRefCropStart(Math.max(0, parseFloat(e.target.value) || 0));
+                              const nextS = Math.max(0, parseFloat(e.target.value) || 0);
+                              setRefCropStart(nextS);
+                              if (!refTranscriptEdited && refAsrWords.length > 0 && refCropEnd > nextS) {
+                                syncTranscriptToCrop(refAsrWords, nextS, refCropEnd);
+                              }
                             }}
                             className="studio-input w-20 px-2 py-1 font-mono text-xs tabular-nums"
                           />
                           <span>s —</span>
                           <input
                             type="number"
-                            step="0.1"
+                            step="0.01"
                             min="0"
                             max={refDetect.total_duration}
                             value={refCropEnd}
                             onChange={(e) => {
                               setSelectedRefSegIdx(-1);
-                              setRefCropEnd(Math.min(refDetect.total_duration, parseFloat(e.target.value) || 0));
+                              const nextE = Math.min(refDetect.total_duration, parseFloat(e.target.value) || 0);
+                              setRefCropEnd(nextE);
+                              if (!refTranscriptEdited && refAsrWords.length > 0 && nextE > refCropStart) {
+                                syncTranscriptToCrop(refAsrWords, refCropStart, nextE);
+                              }
                             }}
                             className="studio-input w-20 px-2 py-1 font-mono text-xs tabular-nums"
                           />
-                          <span className="font-mono text-amber-800 tabular-nums">
-                            s（共 {Math.max(0, refCropEnd - refCropStart).toFixed(1)}s）
-                          </span>
+                          {refCropEnd > refCropStart ? (
+                            <span className="font-mono text-amber-800 tabular-nums">
+                              s（共 {(refCropEnd - refCropStart).toFixed(2)}s）
+                            </span>
+                          ) : (
+                            <span className="font-semibold text-rose-600">结束时间需大于开始时间</span>
+                          )}
                         </div>
                       </div>
                     )}
                   </div>
-                  <div className="flex flex-col gap-1.5">
+                  <div className="flex min-w-0 flex-col gap-1.5">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-medium text-slate-600">英文原稿</span>
                       {groqReady ? (
@@ -1727,7 +1791,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     </button>
                     <button
                       type="submit"
-                      disabled={creatingMat || transcribingRef}
+                      disabled={creatingMat || transcribingRef || Boolean(refDetect?.audio_file && refCropEnd <= refCropStart)}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
                     >
                       {creatingMat || transcribingRef ? (
@@ -2510,12 +2574,18 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                 <button
                                   type="button"
                                   disabled={!!aiLoading}
-                                  onClick={() =>
+                                  onClick={() => {
+                                    if (
+                                      (feedbackDraft || "").trim() &&
+                                      !window.confirm("当前练习已有 AI 点评，单词听诊会用新结果替换它。是否继续？")
+                                    ) {
+                                      return;
+                                    }
                                     handleAiGenerate("coaching", {
                                       attachAudio: true,
                                       focusUserIndices: [inspectedWordIdx],
-                                    })
-                                  }
+                                    });
+                                  }}
                                   title="把当前词的原声+你的录音 1–2s 切片与 Azure 线索一起发给 Gemini 听诊"
                                   className="inline-flex items-center gap-1 rounded-lg bg-violet-50 px-2.5 py-1 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200 transition hover:bg-violet-100 disabled:opacity-50"
                                 >
@@ -2660,7 +2730,19 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 <div className="flex flex-wrap items-center gap-3 text-[11.5px]">
                   <span className="text-xs font-semibold text-slate-800">韵律速览</span>
                   <span className="font-mono text-slate-600 tabular-nums">
-                    语速 <strong className="text-slate-900">{activeSession.prosody.summary.duration_ratio?.toFixed(2) ?? "-"}x</strong>
+                    时长{" "}
+                    <strong className="text-slate-900">
+                      {activeSession.prosody.summary.duration_ratio?.toFixed(2) ?? "-"}×
+                    </strong>
+                    {activeSession.prosody.summary.ref_duration > 0 && (
+                      <span className="ml-1 font-sans text-[10.5px] text-slate-400">
+                        （
+                        {activeSession.prosody.summary.user_duration >= activeSession.prosody.summary.ref_duration
+                          ? `长 ${(activeSession.prosody.summary.user_duration - activeSession.prosody.summary.ref_duration).toFixed(1)}s`
+                          : `短 ${(activeSession.prosody.summary.ref_duration - activeSession.prosody.summary.user_duration).toFixed(1)}s`}
+                        ）
+                      </span>
+                    )}
                   </span>
                   <span className="inline-flex items-center gap-1 font-mono text-slate-600 tabular-nums">
                     起伏{" "}
@@ -2682,7 +2764,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   )}
                 </div>
                 <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
-                  {showProsodyCurve ? "收起音高曲线" : "展开音高曲线（调试参考）"}
+                  {showProsodyCurve ? "收起曲线" : "查看曲线"}
                   {showProsodyCurve ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                 </span>
               </button>
@@ -2691,7 +2773,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   <ProsodyChart
                     prosody={activeSession.prosody}
                     playheadSec={playheadSec}
-                    onSelectTime={(t) => waveformRef.current?.seekBoth(t)}
+                    onSelectTime={(refT, userT) => waveformRef.current?.seekBoth(refT, userT)}
                   />
                 </div>
               )}

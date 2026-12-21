@@ -20,7 +20,7 @@ export interface DualWaveformHandle {
     contextPad?: number
   ) => void;
   stopAll: () => void;
-  seekBoth: (timeSec: number) => void;
+  seekBoth: (refTimeSec: number, userTimeSec?: number) => void;
 }
 
 interface DualWaveformProps {
@@ -389,11 +389,12 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
         );
       },
       stopAll,
-      seekBoth: (timeSec: number) => {
+      seekBoth: (refTimeSec: number, userTimeSec?: number) => {
         const d1 = refWs.current?.getDuration() || refDuration || 1;
         const d2 = userWs.current?.getDuration() || userDuration || 1;
-        refWs.current?.seekTo(Math.max(0, Math.min(1, timeSec / d1)));
-        userWs.current?.seekTo(Math.max(0, Math.min(1, timeSec / d2)));
+        const targetU = userTimeSec !== undefined ? userTimeSec : refTimeSec;
+        refWs.current?.seekTo(Math.max(0, Math.min(1, refTimeSec / d1)));
+        userWs.current?.seekTo(Math.max(0, Math.min(1, targetU / d2)));
       },
     }));
 

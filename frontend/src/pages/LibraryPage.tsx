@@ -289,13 +289,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         {materials.length === 0 ? (
           <p className="text-xs text-slate-500">还没有参考材料，去「对比工作台」导入你的第一段音频吧。</p>
         ) : (
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {materials.map((m) => (
-              <div key={m.id} className="studio-subcard p-4 transition hover:border-slate-300">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
+              <div key={m.id} className="studio-subcard min-w-0 p-4 transition hover:border-slate-300">
+                <div className="flex min-w-0 items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold text-slate-900">{m.title}</span>
+                      <span className="break-words text-sm font-semibold text-slate-900">{m.title}</span>
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                           m.ref_prosody_cached
@@ -311,7 +311,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                       <span>练习 {m.session_count ?? 0} 次</span>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
                       disabled={busyId === m.id}

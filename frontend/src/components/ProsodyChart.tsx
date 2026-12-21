@@ -15,7 +15,7 @@ import { Activity, AlignHorizontalSpaceAround, ShieldAlert } from "lucide-react"
 interface ProsodyChartProps {
   prosody: ProsodyData;
   playheadSec?: number | null;
-  onSelectTime?: (timeSec: number) => void;
+  onSelectTime?: (refTimeSec: number, userTimeSec?: number) => void;
 }
 
 export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec, onSelectTime }) => {
@@ -162,7 +162,12 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec
                 data={data}
                 margin={{ top: 8, right: 12, left: -14, bottom: 2 }}
                 onClick={(state) => {
-                  if (state?.activeLabel !== undefined && onSelectTime) {
+                  const payload = (state as { activePayload?: { payload?: { t?: number; user_t?: number } }[] } | null)
+                    ?.activePayload?.[0]?.payload;
+                  if (payload && typeof payload.t === "number" && onSelectTime) {
+                    const uT = useDtw && typeof payload.user_t === "number" ? payload.user_t : payload.t;
+                    onSelectTime(payload.t, uT);
+                  } else if (state?.activeLabel !== undefined && onSelectTime) {
                     onSelectTime(Number(state.activeLabel));
                   }
                 }}

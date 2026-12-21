@@ -24,6 +24,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const discardedRef = useRef<boolean>(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
 
@@ -41,12 +42,25 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
 
   useEffect(() => {
     return () => {
-      if (timerRef.current) window.clearInterval(timerRef.current);
-      cleanupMeter();
-      if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
       if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
   }, [previewUrl]);
+
+  useEffect(() => {
+    return () => {
+      discardedRef.current = true;
+      if (timerRef.current) window.clearInterval(timerRef.current);
+      cleanupMeter();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
 
   const startLevelMeter = (stream: MediaStream) => {
     try {
@@ -100,10 +114,19 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
         : new MediaRecorder(stream);
 
       chunksRef.current = [];
+      discardedRef.current = false;
       recorder.ondataavailable = (evt) => {
         if (evt.data.size > 0) chunksRef.current.push(evt.data);
       };
       recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+        cleanupMeter();
+        // Guard: if unmounted/cancelled while recording, never emit a bogus file!
+        if (discardedRef.current) {
+          chunksRef.current = [];
+          return;
+        }
         const finalMime = recorder.mimeType || "audio/webm";
         const ext = finalMime.includes("mp4") ? "m4a" : "webm";
         const blob = new Blob(chunksRef.current, { type: finalMime });
@@ -111,9 +134,6 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
         if (previewUrl) URL.revokeObjectURL(previewUrl);
         setPreviewUrl(URL.createObjectURL(blob));
         onRecorded(file);
-        stream.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-        cleanupMeter();
       };
 
       mediaRecorderRef.current = recorder;
