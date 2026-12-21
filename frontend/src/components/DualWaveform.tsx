@@ -12,6 +12,14 @@ export interface DualWaveformHandle {
     userEnd: number,
     contextPad?: number
   ) => void;
+  loopUserThenRefPair: (
+    refStart: number,
+    refEnd: number,
+    userStart: number,
+    userEnd: number,
+    contextPad?: number
+  ) => void;
+  stopAll: () => void;
   seekBoth: (timeSec: number) => void;
 }
 
@@ -22,10 +30,11 @@ interface DualWaveformProps {
   userDuration: number;
   shortcutsDisabled?: boolean;
   onTimeUpdate?: (track: "ref" | "user", time: number) => void;
+  onTightLoopChange?: (active: boolean) => void;
 }
 
 export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformProps>(
-  ({ refUrl, userUrl, refDuration, userDuration, shortcutsDisabled = false, onTimeUpdate }, ref) => {
+  ({ refUrl, userUrl, refDuration, userDuration, shortcutsDisabled = false, onTimeUpdate, onTightLoopChange }, ref) => {
     const refContainer = useRef<HTMLDivElement | null>(null);
     const userContainer = useRef<HTMLDivElement | null>(null);
     const refWs = useRef<WaveSurfer | null>(null);
@@ -37,6 +46,7 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
     const [playbackRate, setPlaybackRate] = useState<number>(1.0);
     const [loopAb, setLoopAb] = useState<boolean>(false);
     const loopAbRef = useRef<boolean>(false);
+    const tightLoopActiveRef = useRef<boolean>(false);
     const [refTime, setRefTime] = useState(0);
     const [userTime, setUserTime] = useState(0);
     const [abRange, setAbRange] = useState<{ start: number; end: number } | null>(null);
@@ -58,6 +68,10 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
     const stopAll = () => {
       playSeqRef.current += 1;
       clearAbTimer();
+      if (tightLoopActiveRef.current) {
+        tightLoopActiveRef.current = false;
+        onTightLoopChange?.(false);
+      }
       refWs.current?.pause();
       userWs.current?.pause();
       setPlayingTrack(null);
@@ -151,6 +165,8 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
       return () => {
         clearAbTimer();
+        tightLoopActiveRef.current = false;
+        onTightLoopChange?.(false);
         ws1.destroy();
         ws2.destroy();
       };
@@ -229,6 +245,51 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           }, ((ue - us) / playbackRate) * 1000 + 80);
         }, 260);
       }, ((re - rs) / playbackRate) * 1000 + 80);
+    };
+
+    const playTightLoopCycle = (rStart: number, rEnd: number, uStart: number, uEnd: number) => {
+      const ws1 = refWs.current;
+      const ws2 = userWs.current;
+      if (!ws1 || !ws2) return;
+
+      const d1 = ws1.getDuration() || refDuration || 1;
+      const d2 = ws2.getDuration() || userDuration || 1;
+      const rs = Math.max(0, Math.min(d1 - 0.1, rStart));
+      const re = Math.min(d1, Math.max(rs + 0.18, rEnd));
+      const us = Math.max(0, Math.min(d2 - 0.1, uStart));
+      const ue = Math.min(d2, Math.max(us + 0.18, uEnd));
+
+      const seq = playSeqRef.current;
+      isInternalRegionRef.current = true;
+      refRegions.current?.clearRegions();
+      userRegions.current?.clearRegions();
+      refRegions.current?.addRegion({ start: rs, end: re, color: "rgba(2, 132, 199, 0.22)" });
+      userRegions.current?.addRegion({ start: us, end: ue, color: "rgba(217, 119, 6, 0.22)" });
+      isInternalRegionRef.current = false;
+      lastExactPairRef.current = { rs, re, us, ue };
+      setAbRange({ start: rs, end: re });
+      setPlayingTrack("ab");
+
+      // Tight ear-contrast order: [MINE: word] -> 300ms pause -> [REF: word] -> repeat
+      ws2.seekTo(Math.max(0, Math.min(1, us / d2)));
+      ws2.play().catch(() => {});
+      abStopRef.current = window.setTimeout(() => {
+        if (playSeqRef.current !== seq || !tightLoopActiveRef.current) return;
+        ws2.pause();
+        abStopRef.current = window.setTimeout(() => {
+          if (playSeqRef.current !== seq || !tightLoopActiveRef.current) return;
+          ws1.seekTo(Math.max(0, Math.min(1, rs / d1)));
+          ws1.play().catch(() => {});
+          abStopRef.current = window.setTimeout(() => {
+            if (playSeqRef.current !== seq || !tightLoopActiveRef.current) return;
+            ws1.pause();
+            abStopRef.current = window.setTimeout(() => {
+              if (playSeqRef.current !== seq || !tightLoopActiveRef.current) return;
+              playTightLoopCycle(rs, re, us, ue);
+            }, 340);
+          }, ((re - rs) / playbackRate) * 1000 + 60);
+        }, 300);
+      }, ((ue - us) / playbackRate) * 1000 + 60);
     };
 
     const playABCompare = () => {
@@ -310,6 +371,24 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           true
         );
       },
+      loopUserThenRefPair: (
+        refStart: number,
+        refEnd: number,
+        userStart: number,
+        userEnd: number,
+        contextPad = 0.1
+      ) => {
+        stopAll();
+        tightLoopActiveRef.current = true;
+        onTightLoopChange?.(true);
+        playTightLoopCycle(
+          refStart - contextPad,
+          refEnd + contextPad,
+          userStart - contextPad,
+          userEnd + contextPad
+        );
+      },
+      stopAll,
       seekBoth: (timeSec: number) => {
         const d1 = refWs.current?.getDuration() || refDuration || 1;
         const d2 = userWs.current?.getDuration() || userDuration || 1;

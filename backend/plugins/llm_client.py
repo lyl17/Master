@@ -6,12 +6,14 @@ from typing import Any
 def generate_text(
     prompt: str,
     settings: dict[str, str],
-    system_instruction: str = "你是专业的美音纠音与口语模仿教练，回答简洁清晰、抓大放小，使用中文 Markdown 输出。",
+    system_instruction: str = "你是专业的美音纠音与口语模仿教练，回答简洁清晰、抓大放小，优先使用可直接执行的体感动作语言。",
     allow_fallback: bool = True,
+    audio_parts: list[tuple[bytes, str, str]] | None = None,
 ) -> dict[str, Any]:
     """
     Generate text using configured LLM provider (Gemini via google-genai or OpenAI-compatible).
     When allow_fallback=False (e.g. connectivity tests), strictly tests the requested provider.
+    Optional `audio_parts`: list of (wav_bytes, mime_type, label) tuples for Gemini native audio diagnosis.
     """
     provider = (settings.get("llm_provider") or "gemini").lower()
     gemini_key = settings.get("gemini_api_key") or ""
@@ -21,6 +23,9 @@ def generate_text(
         if provider == "gemini" and not gemini_key and openai_key:
             provider = "openai"
         elif provider == "openai" and not openai_key and gemini_key:
+            provider = "gemini"
+        # Prefer Gemini automatically when audio slices are attached and Gemini key exists
+        if audio_parts and gemini_key:
             provider = "gemini"
 
     if provider == "gemini":
@@ -32,18 +37,34 @@ def generate_text(
             from google.genai import types
 
             client = genai.Client(api_key=gemini_key)
+            contents: Any
+            if audio_parts:
+                parts: list[Any] = [prompt]
+                for data_bytes, mime_type, label in audio_parts:
+                    parts.append(f"\n[音频切片] {label}：")
+                    parts.append(types.Part.from_bytes(data=data_bytes, mime_type=mime_type))
+                contents = parts
+            else:
+                contents = prompt
+
             resp = client.models.generate_content(
                 model=model,
-                contents=prompt,
+                contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
-                    temperature=0.6,
+                    temperature=0.45,
                 ),
             )
             text = (resp.text or "").strip()
             if not text:
                 return {"ok": False, "message": "Gemini 返回内容为空。"}
-            return {"ok": True, "provider": "gemini", "model": model, "text": text}
+            return {
+                "ok": True,
+                "provider": "gemini",
+                "model": model,
+                "text": text,
+                "audio_attached": bool(audio_parts),
+            }
         except Exception as exc:
             return {"ok": False, "message": f"Gemini API 调用失败：{exc}"}
 

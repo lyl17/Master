@@ -25,18 +25,20 @@ def transcribe_audio(
 
     try:
         with wav_path.open("rb") as f:
+            # httpx requires repeated multipart fields as a dict with list value (not list of tuples)
             files = {"file": (wav_path.name, f, "audio/wav")}
             data = {
                 "model": model or "whisper-large-v3-turbo",
                 "language": language,
-                "response_format": "json",
+                "response_format": "verbose_json",
+                "timestamp_granularities[]": ["word", "segment"],
             }
             resp = httpx.post(
                 GROQ_TRANSCRIBE_URL,
                 headers={"Authorization": f"Bearer {api_key}"},
                 files=files,
                 data=data,
-                timeout=30.0,
+                timeout=35.0,
             )
 
         if resp.status_code != 200:
@@ -48,7 +50,39 @@ def transcribe_audio(
         if not text:
             return {"ok": False, "message": "Groq 未识别到有效英文内容。"}
 
-        return {"ok": True, "text": text, "model": model or "whisper-large-v3-turbo"}
+        words = []
+        for w in (payload.get("words") or []):
+            w_text = (w.get("word") or "").strip()
+            if not w_text:
+                continue
+            words.append(
+                {
+                    "word": w_text,
+                    "start": round(float(w.get("start", 0.0)), 2),
+                    "end": round(float(w.get("end", 0.0)), 2),
+                }
+            )
+
+        segments = []
+        for s in (payload.get("segments") or []):
+            s_text = (s.get("text") or "").strip()
+            if not s_text:
+                continue
+            segments.append(
+                {
+                    "text": s_text,
+                    "start": round(float(s.get("start", 0.0)), 2),
+                    "end": round(float(s.get("end", 0.0)), 2),
+                }
+            )
+
+        return {
+            "ok": True,
+            "text": text,
+            "model": model or "whisper-large-v3-turbo",
+            "words": words,
+            "segments": segments,
+        }
     except Exception as exc:
         return {"ok": False, "message": f"调用 Groq Whisper API 失败：{exc}"}
 

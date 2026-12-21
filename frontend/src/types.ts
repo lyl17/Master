@@ -1,3 +1,23 @@
+export interface AsrWordTimestamp {
+  word: string;
+  start: number;
+  end: number;
+}
+
+export interface AsrSegmentTimestamp {
+  text: string;
+  start: number;
+  end: number;
+}
+
+export interface TranscribeResponse {
+  ok: boolean;
+  text: string;
+  model: string;
+  words?: AsrWordTimestamp[];
+  segments?: AsrSegmentTimestamp[];
+}
+
 export interface SegmentInfo {
   index: number;
   start_sec: number;
@@ -120,6 +140,23 @@ export interface WordAlignmentPair {
   diagnosis: "over_stress" | "under_stress" | null;
 }
 
+export interface IssueOccurrence {
+  pair_id?: string;
+  ref_idx?: number | null;
+  user_idx?: number | null;
+  word: string;
+  next_word: string;
+  phrase: string;
+  start_sec: number;
+  end_sec: number;
+  user_start_sec: number;
+  user_end_sec: number;
+  stop_ipa: string;
+  vowel_ipa: string;
+  stop_score: number | null;
+  vowel_score: number;
+}
+
 export interface IssueItem {
   id: string;
   pair_id?: string;
@@ -139,6 +176,8 @@ export interface IssueItem {
   error_type: string | null;
   accuracy_score: number | null;
   is_reduction_hint?: boolean;
+  is_focus?: boolean;
+  occurrences?: IssueOccurrence[];
   metrics?: {
     delta_db?: number | null;
     delta_st?: number | null;
@@ -183,6 +222,63 @@ export interface MistakeStat {
   source: string;
   count: number;
   sample_detail: string;
+}
+
+export interface HabitItem {
+  kind: string;
+  label: string;
+  count: number;
+  sessions: number;
+  distinct_days: number;
+  examples: string[];
+  fossilized: boolean;
+  tip: string;
+}
+
+export interface PhonemeVectorStat {
+  target_ipa: string;
+  actual_ipa: string | null;
+  vector: string;
+  count: number;
+  distinct_days: number;
+  words: string[];
+  avg_score: number | null;
+  fossilized: boolean;
+}
+
+export interface RecurringWordStat {
+  word: string;
+  count: number;
+  distinct_days: number;
+  avg_score: number | null;
+  fossilized: boolean;
+}
+
+export interface HabitStatsResponse {
+  habits: HabitItem[];
+  phoneme_vectors: PhonemeVectorStat[];
+  recurring_words: RecurringWordStat[];
+}
+
+export interface CoachingMinimalPair {
+  a: string;
+  b: string;
+  tip?: string;
+}
+
+export interface CoachingCard {
+  word: string;
+  vector?: string;
+  perceived_error: string;
+  physical_anchor: string;
+  l1_trap: string;
+  minimal_pairs?: CoachingMinimalPair[];
+  disagreement?: string;
+}
+
+export interface CoachingReport {
+  summary: string;
+  cards: CoachingCard[];
 }
 
 export interface PublicSettings {

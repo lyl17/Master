@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronUp,
   RotateCcw,
+  RefreshCw,
   KeyRound,
   Scissors,
   ListChecks,
@@ -26,10 +27,16 @@ import {
   Headphones,
   ChevronLeft,
   ChevronRight,
+  Repeat,
+  Square,
+  Volume2,
+  AudioLines,
 } from "lucide-react";
 import { api } from "../api";
 import type {
+  AsrWordTimestamp,
   AzureWord,
+  CoachingReport,
   DetectSegmentsResponse,
   IssueItem,
   Material,
@@ -38,6 +45,7 @@ import type {
 } from "../types";
 import { AudioRecorder } from "../components/AudioRecorder";
 import { DualWaveform, type DualWaveformHandle } from "../components/DualWaveform";
+import { MiniCropWaveform } from "../components/MiniCropWaveform";
 import { ProsodyChart } from "../components/ProsodyChart";
 import { EchoTrainerModal } from "../components/EchoTrainerModal";
 import {
@@ -71,6 +79,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   onGoSettings,
 }) => {
   const waveformRef = useRef<DualWaveformHandle | null>(null);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const segPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
   const segPreviewTimerRef = useRef<number | null>(null);
   const lastPlayheadUpdateRef = useRef<number>(0);
@@ -84,14 +93,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [selectedMaterialId, setSelectedMaterialId] = useState<number | "">(
     activeSession?.material_id ?? materials[0]?.id ?? ""
   );
+  const [playingPreviewKey, setPlayingPreviewKey] = useState<string | null>(null);
   const [userFile, setUserFile] = useState<File | null>(null);
   const [userDetect, setUserDetect] = useState<DetectSegmentsResponse | null>(null);
-  const [selectedTakeIdx, setSelectedTakeIdx] = useState<number>(1);
+  const [selectedTakeIdx, setSelectedTakeIdx] = useState<number>(1); // 0 = full audio (all passes)
   const [detectingUser, setDetectingUser] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
 
   const [useAzure, setUseAzure] = useState(true);
   const [comparing, setComparing] = useState(false);
+  const [reanalyzing, setReanalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [controlsOpen, setControlsOpen] = useState(false);
@@ -101,6 +112,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [newRefFile, setNewRefFile] = useState<File | null>(null);
   const [refDetect, setRefDetect] = useState<DetectSegmentsResponse | null>(null);
   const [selectedRefSegIdx, setSelectedRefSegIdx] = useState<number>(1);
+  const [refCropStart, setRefCropStart] = useState<number>(0);
+  const [refCropEnd, setRefCropEnd] = useState<number>(0);
+  const [refAsrWords, setRefAsrWords] = useState<AsrWordTimestamp[]>([]);
+  const [refCropPlayhead, setRefCropPlayhead] = useState<number | null>(null);
+  const [refTranscriptEdited, setRefTranscriptEdited] = useState<boolean>(false);
   const [detectingRef, setDetectingRef] = useState(false);
   const [transcribingRef, setTranscribingRef] = useState(false);
   const [creatingMat, setCreatingMat] = useState(false);
@@ -119,6 +135,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   // V1.2 convenience states
   const [autoCompare, setAutoCompare] = useState(true);
   const [fadeLevel, setFadeLevel] = useState<FadeLevel>("full");
+  const [showIpa, setShowIpa] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("studio_show_ipa") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [issueScope, setIssueScope] = useState<"focus" | "all">("all");
+  const [issueCategory, setIssueCategory] = useState<"all" | "epenthesis" | "phoneme" | "pronunciation" | "prosody">("all");
+  const [tightLoopActive, setTightLoopActive] = useState(false);
+  const [ttsBusyKey, setTtsBusyKey] = useState<string | null>(null);
   const [activeGroupIdx, setActiveGroupIdx] = useState<number>(0);
   const [echoOpen, setEchoOpen] = useState(false);
   const [echoTarget, setEchoTarget] = useState<{
@@ -246,6 +273,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     return () => {
       if (segPreviewTimerRef.current) window.clearTimeout(segPreviewTimerRef.current);
       if (segPreviewAudioRef.current) segPreviewAudioRef.current.pause();
+      if (ttsAudioRef.current) ttsAudioRef.current.pause();
     };
   }, []);
 
@@ -254,15 +282,32 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     window.setTimeout(() => setStatusMsg(null), 3200);
   };
 
-  const previewDetectedSegment = (url: string, startSec: number, endSec: number) => {
-    if (segPreviewTimerRef.current) window.clearTimeout(segPreviewTimerRef.current);
-    if (segPreviewAudioRef.current) segPreviewAudioRef.current.pause();
+  const stopSegmentPreview = () => {
+    if (segPreviewTimerRef.current) {
+      window.clearTimeout(segPreviewTimerRef.current);
+      segPreviewTimerRef.current = null;
+    }
+    if (segPreviewAudioRef.current) {
+      segPreviewAudioRef.current.pause();
+      segPreviewAudioRef.current = null;
+    }
+    setPlayingPreviewKey(null);
+  };
+
+  const previewDetectedSegment = (url: string, startSec: number, endSec: number, key?: string) => {
+    if (key && playingPreviewKey === key) {
+      stopSegmentPreview();
+      return;
+    }
+    stopSegmentPreview();
     const audio = new Audio(url);
     segPreviewAudioRef.current = audio;
+    setPlayingPreviewKey(key ?? url);
     audio.currentTime = Math.max(0, startSec);
-    audio.play().catch(() => {});
+    audio.onended = () => setPlayingPreviewKey(null);
+    audio.play().catch(() => setPlayingPreviewKey(null));
     segPreviewTimerRef.current = window.setTimeout(() => {
-      audio.pause();
+      stopSegmentPreview();
     }, Math.max(300, (endSec - startSec) * 1000));
   };
 
@@ -386,7 +431,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (["1", "2", "3", "4", "5"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) {
         const idx = Number(e.key) - 1;
-        const item = activeSession.top_issues[idx];
+        const item = focusIssues[idx] ?? activeSession.top_issues[idx];
         if (item) {
           e.preventDefault();
           activateIssue(item);
@@ -405,18 +450,84 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const selectedMaterial = materials.find((m) => m.id === Number(selectedMaterialId));
 
+  const syncTranscriptToCrop = (words: AsrWordTimestamp[], startSec: number, endSec: number) => {
+    if (!words.length) return;
+    const inside = words.filter((w) => {
+      const mid = (w.start + w.end) / 2;
+      return mid >= startSec - 0.05 && mid <= endSec + 0.05;
+    });
+    if (inside.length > 0) {
+      setNewTranscript(inside.map((w) => w.word).join(" "));
+    }
+  };
+
+  const runTranscribeRefFull = async (
+    detectRes: DetectSegmentsResponse,
+    cropStart: number,
+    cropEnd: number,
+    silent = false
+  ) => {
+    setTranscribingRef(true);
+    try {
+      const form = new FormData();
+      form.append("audio_file", detectRes.audio_file);
+      // Transcribe FULL audio once so dragging the crop waveform dynamically filters exact words!
+      const res = await api.transcribeAudio(form);
+      const words = res.words || [];
+      setRefAsrWords(words);
+      setRefTranscriptEdited(false);
+      if (words.length > 0 && cropEnd > cropStart) {
+        syncTranscriptToCrop(words, cropStart, cropEnd);
+      } else {
+        setNewTranscript(res.text);
+      }
+      if (!silent) {
+        showToast(`已获取词级时间戳（${words.length} 词），拖动波形即可实时联动原稿`);
+      } else {
+        showToast(`已自动识别并对齐 ${words.length} 个单词的时间戳`);
+      }
+    } catch (err) {
+      if (!silent) {
+        setError(err instanceof Error ? err.message : "自动转写失败");
+      }
+    } finally {
+      setTranscribingRef(false);
+    }
+  };
+
   const handleSelectNewRefFile = async (file: File | null) => {
     setNewRefFile(file);
     setRefDetect(null);
+    setRefAsrWords([]);
+    setRefCropPlayhead(null);
+    setRefTranscriptEdited(false);
     setSelectedRefSegIdx(1);
+    setRefCropStart(0);
+    setRefCropEnd(0);
     if (!file) return;
+    if (!newTitle.trim()) {
+      const base = file.name.replace(/\.[^.]+$/, "").trim();
+      if (base) setNewTitle(base);
+    }
     setDetectingRef(true);
     try {
       const form = new FormData();
       form.append("audio", file);
       const res = await api.detectAudioSegments(form);
       setRefDetect(res);
-      setSelectedRefSegIdx(res.recommended_index || 1);
+      const longSegs = res.segments.filter((s) => s.duration >= 5.0);
+      const defaultSeg = longSegs.length > 0 ? longSegs[0] : res.segments[0];
+      const initIdx = defaultSeg ? defaultSeg.index : 0;
+      const initStart = defaultSeg ? defaultSeg.start_sec : 0;
+      const initEnd = defaultSeg ? defaultSeg.end_sec : res.total_duration;
+      setSelectedRefSegIdx(initIdx);
+      setRefCropStart(initStart);
+      setRefCropEnd(initEnd);
+
+      // Auto-transcribe FULL audio once with word timestamps when Groq is configured!
+      if (groqReady) {
+        runTranscribeRefFull(res, initStart, initEnd, true);
+      }
     } catch {
       // ignore fallback
     } finally {
@@ -448,11 +559,26 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       // Discard stale response if user cleared or recorded/uploaded a newer file
       if (userReqTokenRef.current !== token) return;
       setUserDetect(res);
-      setSelectedTakeIdx(res.recommended_index || 1);
+      const refD = selectedMaterial?.duration ?? 0;
+      const bestSegDiff =
+        res.segments.length > 0 && refD > 0
+          ? Math.min(...res.segments.map((s) => Math.abs(s.duration - refD)))
+          : 999;
+      const fullDiff = refD > 0 ? Math.abs(res.total_duration - refD) : 999;
+      const autoIdx = res.multi_take && refD > 0 && fullDiff + 2.0 < bestSegDiff ? 0 : res.recommended_index || 1;
+      setSelectedTakeIdx(autoIdx);
       if (res.extracted_from_video) {
-        showToast("已自动从视频中提取音轨！");
+        showToast(
+          res.multi_take
+            ? `已从视频提取音轨并拆出 ${res.segments.length} 段（也可直接选「整段全部」）`
+            : "已自动从视频中提取音轨！"
+        );
       } else if (res.multi_take) {
-        showToast(`检测到 ${res.segments.length} 遍复述，已默认选中第 ${res.recommended_index} 遍`);
+        showToast(
+          autoIdx === 0
+            ? `检测到多段，「整段 ${res.total_duration.toFixed(1)}s」最贴近参考时长，已默认选中`
+            : `检测到 ${res.segments.length} 遍复述，已默认选中第 ${autoIdx} 遍`
+        );
       }
       if (
         autoCompareRef.current &&
@@ -485,26 +611,19 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const handleAutoTranscribeRef = async () => {
-    if (!newRefFile && !refDetect?.audio_file) {
-      setError("请先选择参考音频文件。");
+    if (refDetect?.audio_file) {
+      await runTranscribeRefFull(refDetect, refCropStart, refCropEnd, false);
+      return;
+    }
+    if (!newRefFile) {
+      setError("请先选择参考音频或视频文件。");
       return;
     }
     setError(null);
     setTranscribingRef(true);
     try {
       const form = new FormData();
-      if (refDetect?.audio_file) {
-        form.append("audio_file", refDetect.audio_file);
-        if (refDetect.multi_take) {
-          const seg = refDetect.segments.find((s) => s.index === selectedRefSegIdx);
-          if (seg) {
-            form.append("start_sec", String(seg.start_sec));
-            form.append("end_sec", String(seg.end_sec));
-          }
-        }
-      } else if (newRefFile) {
-        form.append("audio", newRefFile);
-      }
+      form.append("audio", newRefFile);
       const res = await api.transcribeAudio(form);
       setNewTranscript(res.text);
       showToast(`已通过 Groq (${res.model}) 自动识别英文原稿`);
@@ -517,8 +636,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const handleCreateMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim() || !newRefFile) {
-      setError("请填写材料标题并上传参考音频。");
+    if (!newTitle.trim() || (!newRefFile && !refDetect?.audio_file)) {
+      setError("请填写材料标题并上传参考音频或视频。");
       return;
     }
     setError(null);
@@ -527,13 +646,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const form = new FormData();
       form.append("title", newTitle.trim());
       form.append("transcript", newTranscript.trim());
-      form.append("audio", newRefFile);
-      if (refDetect?.multi_take) {
-        const seg = refDetect.segments.find((s) => s.index === selectedRefSegIdx);
-        if (seg) {
-          form.append("start_sec", String(seg.start_sec));
-          form.append("end_sec", String(seg.end_sec));
+      if (refDetect?.audio_file) {
+        form.append("audio_file", refDetect.audio_file);
+        const isCropped =
+          refCropEnd > refCropStart &&
+          (refCropStart > 0.05 || refCropEnd < refDetect.total_duration - 0.05);
+        if (isCropped) {
+          form.append("start_sec", String(refCropStart));
+          form.append("end_sec", String(refCropEnd));
         }
+      } else if (newRefFile) {
+        form.append("audio", newRefFile);
       }
       const created = await api.createMaterial(form);
       onMaterialCreated(created);
@@ -542,6 +665,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       setNewTranscript("");
       setNewRefFile(null);
       setRefDetect(null);
+      setRefAsrWords([]);
+      setRefCropPlayhead(null);
+      setRefTranscriptEdited(false);
+      setRefCropStart(0);
+      setRefCropEnd(0);
       setShowNewMat(false);
       showToast(
         created.ref_prosody_cached
@@ -572,7 +700,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       form.append("use_azure", String(azureFlag));
       form.append("audio_file", detectRes.audio_file);
       const seg = detectRes.segments.find((s) => s.index === takeIdx);
-      if (seg && detectRes.multi_take) {
+      if (takeIdx > 0 && seg && detectRes.multi_take) {
         form.append("start_sec", String(seg.start_sec));
         form.append("end_sec", String(seg.end_sec));
       }
@@ -593,6 +721,25 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       setError(err instanceof Error ? err.message : "对比失败");
     } finally {
       setComparing(false);
+    }
+  };
+
+  const handleReanalyze = async () => {
+    if (!activeSession || reanalyzing) return;
+    setReanalyzing(true);
+    setError(null);
+    const targetId = activeSession.id;
+    try {
+      const updated = await api.reanalyzeSession(targetId, false);
+      onUpdateSessionCache(updated);
+      if (activeIssueId && !updated.top_issues.some((i) => i.id === activeIssueId)) {
+        setActiveIssueId(null);
+      }
+      showToast(`已重跑诊断（复用缓存音频与 Azure 数据，零额外额度），当前 ${updated.top_issues.length} 个核心问题`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "重跑诊断失败");
+    } finally {
+      setReanalyzing(false);
     }
   };
 
@@ -629,7 +776,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       if (userDetect?.audio_file) {
         form.append("audio_file", userDetect.audio_file);
         const seg = userDetect.segments.find((s) => s.index === selectedTakeIdx);
-        if (seg && userDetect.multi_take) {
+        if (selectedTakeIdx > 0 && seg && userDetect.multi_take) {
           form.append("start_sec", String(seg.start_sec));
           form.append("end_sec", String(seg.end_sec));
         }
@@ -680,12 +827,53 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     }
   };
 
-  const handleAiGenerate = async (kind: "coaching" | "next_story") => {
+  const parseCoachingReport = (raw: string): CoachingReport | null => {
+    const trimmed = (raw || "").trim();
+    if (!trimmed) return null;
+    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const candidate = fenced ? fenced[1].trim() : trimmed.startsWith("{") ? trimmed : "";
+    if (!candidate) return null;
+    try {
+      const obj = JSON.parse(candidate);
+      if (obj && typeof obj === "object" && Array.isArray(obj.cards)) {
+        return {
+          summary: typeof obj.summary === "string" ? obj.summary : "",
+          cards: obj.cards,
+        };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const handlePlayMinimalPair = async (a: string, b?: string) => {
+    const key = `${a}|${b ?? ""}`;
+    if (ttsBusyKey) return;
+    setTtsBusyKey(key);
+    try {
+      const res = await api.synthesizePair(a, b);
+      if (ttsAudioRef.current) ttsAudioRef.current.pause();
+      const audio = new Audio(res.audio_url);
+      ttsAudioRef.current = audio;
+      await audio.play();
+      showToast(res.cached ? `播放词对：${a}${b ? ` ↔ ${b}` : ""}（本地缓存）` : `已合成并缓存词对：${a}${b ? ` ↔ ${b}` : ""}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "合成最小对立词失败");
+    } finally {
+      setTtsBusyKey(null);
+    }
+  };
+
+  const handleAiGenerate = async (
+    kind: "coaching" | "next_story",
+    options?: { attachAudio?: boolean; focusUserIndices?: number[] }
+  ) => {
     if (!activeSession) return;
     setError(null);
-    setAiLoading(kind);
+    setAiLoading(options?.attachAudio ? "coaching_audio" : kind);
     try {
-      const res = await api.aiGenerate(activeSession.id, kind);
+      const res = await api.aiGenerate(activeSession.id, kind, options);
       if (kind === "coaching") {
         setFeedbackDraft(res.text);
         setRightTab("feedback");
@@ -695,7 +883,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       }
       setPreviewMode(true);
       onUpdateSessionCache(res.session);
-      showToast(`已通过 ${res.provider} (${res.model}) 生成并保存`);
+      showToast(
+        res.audio_attached
+          ? `已用 ${res.model} 完成「音频双锚定」教练卡诊断`
+          : `已通过 ${res.provider} (${res.model}) 生成并保存`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "AI 生成失败");
     } finally {
@@ -740,6 +932,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const llmReady = settings?.configured.llm_any ?? false;
+  const geminiReady = settings?.configured.gemini ?? false;
   const azureReady = settings?.configured.azure ?? false;
   const groqReady = settings?.configured.groq ?? false;
   const siyuanReady = settings?.configured.siyuan ?? false;
@@ -751,6 +944,114 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     if (val >= 70) return "border-amber-200 bg-amber-50 text-amber-700";
     return "border-rose-200 bg-rose-50 text-rose-700";
   };
+
+  const fmtClock = (sec: number) => {
+    const s = Math.max(0, Math.round(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${String(r).padStart(2, "0")}`;
+  };
+
+  const selectedUserDuration = !userDetect
+    ? null
+    : !userDetect.multi_take || selectedTakeIdx === 0
+    ? userDetect.total_duration
+    : userDetect.segments.find((s) => s.index === selectedTakeIdx)?.duration ?? userDetect.total_duration;
+
+  const refDurForMatch = selectedMaterial?.duration ?? 0;
+  const previewRatio =
+    selectedUserDuration && refDurForMatch > 0 ? selectedUserDuration / refDurForMatch : null;
+  const previewRatioOk = previewRatio !== null && previewRatio >= 0.65 && previewRatio <= 1.5;
+
+  const fullTakeClosest =
+    Boolean(userDetect?.multi_take) &&
+    refDurForMatch > 0 &&
+    Math.abs((userDetect?.total_duration ?? 0) - refDurForMatch) <
+      Math.min(...(userDetect?.segments.map((s) => Math.abs(s.duration - refDurForMatch)) ?? [999]));
+
+  const toggleShowIpa = () => {
+    setShowIpa((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("studio_show_ipa", next ? "1" : "0");
+      } catch {
+        // ignore storage failures
+      }
+      return next;
+    });
+  };
+
+  const getIssueBucket = (item: IssueItem): "epenthesis" | "phoneme" | "pronunciation" | "prosody" => {
+    if (item.category === "epenthesis_stop") return "epenthesis";
+    if (item.source === "phoneme") return "phoneme";
+    if (item.source === "azure") return "pronunciation";
+    return "prosody";
+  };
+
+  const wordIpaByIdx = (uIdx: number | null | undefined): string => {
+    if (uIdx === null || uIdx === undefined || !activeSession?.azure?.words) return "";
+    const w = activeSession.azure.words[uIdx];
+    if (!w?.phonemes?.length) return "";
+    return w.phonemes.map((p) => p.phoneme).join("");
+  };
+
+  const focusIssues = React.useMemo(() => {
+    if (!activeSession) return [];
+    const flagged = activeSession.top_issues.filter((i) => i.is_focus);
+    return flagged.length > 0 ? flagged : activeSession.top_issues.slice(0, 5);
+  }, [activeSession?.id, activeSession?.top_issues]);
+
+  const epenthesisAfterUserIdx = React.useMemo(() => {
+    const map = new Map<number, NonNullable<IssueItem["occurrences"]>[number]>();
+    if (!activeSession) return map;
+    for (const item of activeSession.top_issues) {
+      if (item.category === "epenthesis_stop" && item.occurrences) {
+        for (const occ of item.occurrences) {
+          if (occ.user_idx !== null && occ.user_idx !== undefined) {
+            map.set(occ.user_idx, occ);
+          }
+        }
+      }
+    }
+    return map;
+  }, [activeSession?.id, activeSession?.top_issues]);
+
+  const wordIssueMap = React.useMemo(() => {
+    const map = new Map<number, IssueItem[]>();
+    if (!activeSession) return map;
+    for (const item of activeSession.top_issues) {
+      if (item.category === "epenthesis_stop") continue;
+      if (item.user_idx !== null && item.user_idx !== undefined) {
+        const list = map.get(item.user_idx) ?? [];
+        list.push(item);
+        map.set(item.user_idx, list);
+      }
+    }
+    return map;
+  }, [activeSession?.id, activeSession?.top_issues]);
+
+  const scopedIssues = React.useMemo(() => {
+    if (!activeSession) return [];
+    return issueScope === "focus" ? focusIssues : activeSession.top_issues;
+  }, [activeSession, issueScope, focusIssues]);
+
+  const issueCategoryCounts = React.useMemo(() => {
+    const counts = { all: scopedIssues.length, epenthesis: 0, phoneme: 0, pronunciation: 0, prosody: 0 };
+    for (const item of scopedIssues) {
+      counts[getIssueBucket(item)] += 1;
+    }
+    return counts;
+  }, [scopedIssues]);
+
+  const filteredIssues = React.useMemo(() => {
+    if (issueCategory === "all") return scopedIssues;
+    return scopedIssues.filter((i) => getIssueBucket(i) === issueCategory);
+  }, [scopedIssues, issueCategory]);
+
+  const parsedCoachingReport = React.useMemo(
+    () => parseCoachingReport(feedbackDraft),
+    [feedbackDraft]
+  );
 
   const inspectedWord =
     inspectedWordIdx !== null && activeSession?.azure?.words
@@ -898,39 +1199,117 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       </div>
                     )}
 
-                    {refDetect?.multi_take && (
-                      <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5">
-                        <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-amber-900">
-                          <Scissors className="h-3.5 w-3.5 text-amber-600" />
-                          检测到 {refDetect.segments.length} 段语音，勾选并试听要保存的单遍：
+                    {refDetect && (
+                      <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/70 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-amber-900">
+                            <Scissors className="h-3.5 w-3.5 text-amber-600" />
+                            自由截取参考范围（可点预设或直接拖拽波形）
+                          </span>
+                          <span className="font-mono text-[10px] text-amber-800 tabular-nums">
+                            总长 {refDetect.total_duration.toFixed(1)}s
+                          </span>
                         </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {refDetect.segments.map((seg) => (
-                            <div
-                              key={seg.index}
-                              className={`inline-flex items-center overflow-hidden rounded-md border text-[11px] tabular-nums transition ${
-                                selectedRefSegIdx === seg.index
-                                  ? "border-amber-400 bg-white font-semibold text-amber-800 shadow-sm"
-                                  : "border-amber-200 bg-amber-100/50 text-amber-900"
+
+                        {/* Interactive waveform drag-to-crop + preview */}
+                        <MiniCropWaveform
+                          audioUrl={refDetect.audio_url}
+                          startSec={refCropStart}
+                          endSec={refCropEnd}
+                          onPlayheadChange={setRefCropPlayhead}
+                          onRangeChange={(s, e) => {
+                            setSelectedRefSegIdx(-1);
+                            setRefCropStart(s);
+                            setRefCropEnd(e);
+                            if (refAsrWords.length > 0 && !refTranscriptEdited) {
+                              syncTranscriptToCrop(refAsrWords, s, e);
+                            }
+                          }}
+                        />
+
+                        {/* Quick detected pass presets + full audio */}
+                        {refDetect.multi_take && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {refDetect.segments.map((seg) => {
+                              const isShort = seg.duration < 5.0;
+                              const isActive = selectedRefSegIdx === seg.index;
+                              return (
+                                <button
+                                  key={seg.index}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedRefSegIdx(seg.index);
+                                    setRefCropStart(seg.start_sec);
+                                    setRefCropEnd(seg.end_sec);
+                                    if (refAsrWords.length > 0 && !refTranscriptEdited) {
+                                      syncTranscriptToCrop(refAsrWords, seg.start_sec, seg.end_sec);
+                                    }
+                                  }}
+                                  className={`rounded-md border px-2 py-1 text-[11px] tabular-nums transition ${
+                                    isActive
+                                      ? "border-amber-500 bg-white font-semibold text-amber-900 shadow-sm"
+                                      : isShort
+                                      ? "border-amber-200 bg-amber-50/60 text-amber-700/75 hover:bg-white"
+                                      : "border-amber-200 bg-amber-100/60 text-amber-900 hover:bg-white"
+                                  }`}
+                                >
+                                  第 {seg.index} 遍 ({seg.duration.toFixed(1)}s){isShort ? " · 短" : ""}
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const endD = Number(refDetect.total_duration.toFixed(2));
+                                setSelectedRefSegIdx(0);
+                                setRefCropStart(0);
+                                setRefCropEnd(endD);
+                                if (refAsrWords.length > 0 && !refTranscriptEdited) {
+                                  syncTranscriptToCrop(refAsrWords, 0, endD);
+                                }
+                              }}
+                              className={`rounded-md border px-2 py-1 text-[11px] tabular-nums transition ${
+                                selectedRefSegIdx === 0
+                                  ? "border-emerald-500 bg-white font-semibold text-emerald-800 shadow-sm"
+                                  : "border-dashed border-amber-300 bg-white/70 text-slate-600 hover:border-emerald-400"
                               }`}
                             >
-                              <button
-                                type="button"
-                                onClick={() => setSelectedRefSegIdx(seg.index)}
-                                className="px-2 py-1"
-                              >
-                                第 {seg.index} 遍 ({seg.duration.toFixed(1)}s)
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => previewDetectedSegment(refDetect.audio_url, seg.start_sec, seg.end_sec)}
-                                className="border-l border-amber-200 px-1.5 py-1 hover:bg-amber-200/60"
-                                title="试听这一遍"
-                              >
-                                <Play className="h-3 w-3" />
-                              </button>
-                            </div>
-                          ))}
+                              整段 ({refDetect.total_duration.toFixed(1)}s)
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Exact numeric seconds fine-tune */}
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-900">
+                          <span>截取区间：</span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="0"
+                            max={refDetect.total_duration}
+                            value={refCropStart}
+                            onChange={(e) => {
+                              setSelectedRefSegIdx(-1);
+                              setRefCropStart(Math.max(0, parseFloat(e.target.value) || 0));
+                            }}
+                            className="studio-input w-20 px-2 py-1 font-mono text-xs tabular-nums"
+                          />
+                          <span>s —</span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="0"
+                            max={refDetect.total_duration}
+                            value={refCropEnd}
+                            onChange={(e) => {
+                              setSelectedRefSegIdx(-1);
+                              setRefCropEnd(Math.min(refDetect.total_duration, parseFloat(e.target.value) || 0));
+                            }}
+                            className="studio-input w-20 px-2 py-1 font-mono text-xs tabular-nums"
+                          />
+                          <span className="font-mono text-amber-800 tabular-nums">
+                            s（共 {Math.max(0, refCropEnd - refCropStart).toFixed(1)}s）
+                          </span>
                         </div>
                       </div>
                     )}
@@ -950,7 +1329,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           ) : (
                             <Sparkles className="h-3 w-3" />
                           )}
-                          {transcribingRef ? "识别中..." : "Groq 自动识别原稿"}
+                          {transcribingRef ? "识别中..." : "识别当前选区原稿"}
                         </button>
                       ) : (
                         <button
@@ -962,11 +1341,63 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         </button>
                       )}
                     </div>
+                    {/* Live waveform-synced clickable word timeline */}
+                    {refAsrWords.length > 0 && refDetect && (
+                      <div className="max-h-36 overflow-y-auto rounded-xl border border-sky-100 bg-sky-50/40 p-2.5">
+                        <div className="mb-1.5 flex items-center justify-between text-[10px] text-slate-500">
+                          <span>已与波形逐词对齐 · 点击任意单词试听，拖动左侧波形实时筛选</span>
+                          {refTranscriptEdited && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRefTranscriptEdited(false);
+                                syncTranscriptToCrop(refAsrWords, refCropStart, refCropEnd);
+                              }}
+                              className="font-medium text-sky-600 hover:underline"
+                            >
+                              恢复按选区同步
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-1 text-xs leading-relaxed">
+                          {refAsrWords.map((w, idx) => {
+                            const mid = (w.start + w.end) / 2;
+                            const inCrop = mid >= refCropStart - 0.05 && mid <= refCropEnd + 0.05;
+                            const isSpoken =
+                              refCropPlayhead !== null &&
+                              refCropPlayhead >= w.start - 0.04 &&
+                              refCropPlayhead <= w.end + 0.04;
+                            return (
+                              <button
+                                key={`${idx}-${w.word}`}
+                                type="button"
+                                onClick={() =>
+                                  previewDetectedSegment(refDetect.audio_url, w.start, Math.max(w.end + 0.2, w.start + 0.5), `rw-${idx}`)
+                                }
+                                title={`${w.start.toFixed(2)}s – ${w.end.toFixed(2)}s（点击试听）`}
+                                className={`rounded px-1 py-0.5 transition ${
+                                  isSpoken
+                                    ? "bg-amber-400 font-semibold text-slate-950 shadow-sm"
+                                    : inCrop
+                                    ? "bg-white text-slate-800 ring-1 ring-sky-200/70 hover:ring-sky-400"
+                                    : "text-slate-400/70 hover:text-slate-600"
+                                }`}
+                              >
+                                {w.word}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                     <textarea
                       placeholder="粘贴或用 Groq 一键识别单遍英文原稿..."
                       value={newTranscript}
-                      onChange={(e) => setNewTranscript(e.target.value)}
-                      rows={4}
+                      onChange={(e) => {
+                        setNewTranscript(e.target.value);
+                        setRefTranscriptEdited(true);
+                      }}
+                      rows={refAsrWords.length > 0 ? 3 : 5}
                       className="studio-input w-full flex-1 px-3 py-2 text-sm"
                     />
                     <p className="text-[11px] text-amber-700">
@@ -985,19 +1416,40 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={creatingMat}
+                    disabled={creatingMat || transcribingRef}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
                   >
-                    {creatingMat ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileAudio className="h-3.5 w-3.5" />}
-                    {refDetect?.multi_take ? `裁剪第 ${selectedRefSegIdx} 遍并保存` : "转码并存入材料库"}
+                    {creatingMat || transcribingRef ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FileAudio className="h-3.5 w-3.5" />
+                    )}
+                    {transcribingRef
+                      ? "正在自动识别原稿..."
+                      : refDetect && refCropEnd > refCropStart && (refCropStart > 0.05 || refCropEnd < refDetect.total_duration - 0.05)
+                      ? `截取 ${refCropStart.toFixed(1)}–${refCropEnd.toFixed(1)}s (${(refCropEnd - refCropStart).toFixed(1)}s) 并保存`
+                      : "转码并存入材料库"}
                   </button>
                 </div>
               </form>
             )}
 
-            <div className="grid gap-4 lg:grid-cols-12">
-              <div className="lg:col-span-5">
-                <label className="mb-1.5 block text-[11px] font-medium text-slate-600">1. 选择单遍参考材料</label>
+            <div className="grid gap-3.5 lg:grid-cols-12">
+              {/* Step 1: Reference well */}
+              <div className="flex flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-4">
+                <div className="mb-2.5 flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-sky-100 text-[10px] font-bold text-sky-700">
+                      1
+                    </span>
+                    参考材料
+                  </span>
+                  {selectedMaterial && (
+                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                      {selectedMaterial.duration.toFixed(1)}s
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-2">
                   <select
                     value={selectedMaterialId}
@@ -1006,34 +1458,41 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       userReqTokenRef.current += 1;
                       setSelectedMaterialId(e.target.value ? Number(e.target.value) : "");
                     }}
-                    className="studio-input min-w-0 flex-1 px-3 py-2 text-sm"
+                    className="studio-input min-w-0 flex-1 px-3 py-2 text-sm font-medium"
                   >
                     <option value="">请选择材料...</option>
                     {materials.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.title} ({m.duration.toFixed(1)}s) {m.ref_prosody_cached ? "· 已缓存词级" : ""}
+                        {m.title} ({m.duration.toFixed(1)}s){m.ref_prosody_cached ? " · 已缓存" : ""}
                       </option>
                     ))}
                   </select>
                   {selectedMaterial && (
                     <button
                       type="button"
-                      onClick={() => previewDetectedSegment(selectedMaterial.ref_audio_url, 0, selectedMaterial.duration)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-2 text-xs font-medium text-sky-700 hover:bg-sky-100"
-                      title="试听所选参考原声"
+                      onClick={() =>
+                        previewDetectedSegment(selectedMaterial.ref_audio_url, 0, selectedMaterial.duration, "ref-main")
+                      }
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-2 text-xs font-medium transition ${
+                        playingPreviewKey === "ref-main"
+                          ? "border-sky-500 bg-sky-600 text-white"
+                          : "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
+                      }`}
+                      title="试听 / 停止参考原声"
                     >
                       <Play className="h-3.5 w-3.5" />
-                      试听
+                      {playingPreviewKey === "ref-main" ? "停止" : "试听"}
                     </button>
                   )}
                 </div>
                 {selectedMaterial?.transcript && (
-                  <p className="mt-2 line-clamp-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600">
+                  <p className="mt-2.5 line-clamp-3 flex-1 rounded-xl bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600 ring-1 ring-slate-100">
                     {selectedMaterial.transcript}
                   </p>
                 )}
               </div>
 
+              {/* Step 2: User recording / video / multi-take well */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1049,15 +1508,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     handleUserAudioReady(f);
                   }
                 }}
-                className={`rounded-xl p-2 transition lg:col-span-5 ${
-                  dragUserActive ? "bg-amber-50 ring-2 ring-dashed ring-amber-400" : ""
+                className={`flex flex-col rounded-2xl border p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition lg:col-span-8 ${
+                  dragUserActive
+                    ? "border-amber-400 bg-amber-50/60 ring-2 ring-dashed ring-amber-300"
+                    : "border-slate-200/80 bg-white"
                 }`}
               >
-                <div className="mb-1.5 flex items-center justify-between">
-                  <label className="text-[11px] font-medium text-slate-600">
-                    2. 录音或拖入音频/视频（自动拆遍）
-                  </label>
-                  <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-slate-500">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-100 text-[10px] font-bold text-amber-700">
+                      2
+                    </span>
+                    我的模仿（录音或拖入音频 / 视频）
+                  </span>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70">
                     <input
                       type="checkbox"
                       checked={autoCompare}
@@ -1067,7 +1531,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     停录自动对比
                   </label>
                 </div>
-                <div className="flex flex-col gap-2">
+
+                {/* Clean horizontal action row */}
+                <div className="flex flex-wrap items-center gap-2.5">
                   <AudioRecorder
                     onRecorded={(f) => {
                       pendingAutoCompareRef.current = true;
@@ -1077,76 +1543,200 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     onRecordingStateChange={setIsRecording}
                     disabled={comparing}
                   />
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 transition hover:border-amber-400 hover:text-amber-700">
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>{userFile ? userFile.name : "拖入或上传录音 / 视频"}</span>
-                      <input
-                        type="file"
-                        accept="audio/*,video/*,.mp4,.mov,.mkv,.m4v,.avi"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) {
-                            pendingAutoCompareRef.current = true;
-                            handleUserAudioReady(f);
-                          }
-                        }}
-                      />
-                    </label>
-                    {detectingUser && (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                        <Loader2 className="h-3 w-3 animate-spin" /> 拆遍检测中...
-                      </span>
-                    )}
-                    {userDetect && !userDetect.multi_take && (
-                      <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200 tabular-nums">
-                        单遍 {userDetect.total_duration.toFixed(1)}s 已就绪
-                      </span>
-                    )}
-                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-amber-400 hover:bg-amber-50/40 hover:text-amber-700">
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>{userFile ? "换一个文件" : "拖入 / 上传音频或视频"}</span>
+                    <input
+                      type="file"
+                      accept="audio/*,video/*,.mp4,.mov,.mkv,.m4v,.avi"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) {
+                          pendingAutoCompareRef.current = true;
+                          handleUserAudioReady(f);
+                        }
+                      }}
+                    />
+                  </label>
 
-                  {userDetect?.multi_take && (
-                    <div className="rounded-lg border border-sky-200 bg-sky-50/70 p-2.5">
-                      <div className="mb-1.5 text-[11px] font-medium text-sky-900">
-                        检测到 {userDetect.segments.length} 遍复述，选择并试听要对比的单遍：
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {userDetect.segments.map((seg) => (
+                  {userFile && (
+                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-700">
+                      {userDetect?.extracted_from_video ? (
+                        <Film className="h-3.5 w-3.5 text-emerald-600" />
+                      ) : (
+                        <FileAudio className="h-3.5 w-3.5 text-sky-600" />
+                      )}
+                      <span className="max-w-[160px] truncate">{userFile.name}</span>
+                      {userDetect?.extracted_from_video && (
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                          已提音轨
+                        </span>
+                      )}
+                    </span>
+                  )}
+
+                  {detectingUser && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" /> 拆遍检测中...
+                    </span>
+                  )}
+                  {userDetect && !userDetect.multi_take && (
+                    <span className="rounded-md bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200 tabular-nums">
+                      单遍 {userDetect.total_duration.toFixed(1)}s 已就绪
+                    </span>
+                  )}
+                </div>
+
+                {/* Multi-take structured grid picker (includes Full Audio option!) */}
+                {userDetect?.multi_take && (
+                  <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-slate-700">
+                        检测到 {userDetect.segments.length} 个片段，请选择要对比的单遍或整段：
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                        总长 {userDetect.total_duration.toFixed(1)}s
+                      </span>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3">
+                      {userDetect.segments.map((seg) => {
+                        const isSelected = selectedTakeIdx === seg.index;
+                        const isShort = seg.duration < 5.0;
+                        const isRec = !fullTakeClosest && seg.index === userDetect.recommended_index;
+                        const pKey = `usr-seg-${seg.index}`;
+                        const isPlaying = playingPreviewKey === pKey;
+                        return (
                           <div
                             key={seg.index}
-                            className={`inline-flex items-center overflow-hidden rounded-md border text-[11px] tabular-nums transition ${
-                              selectedTakeIdx === seg.index
-                                ? "border-sky-400 bg-white font-semibold text-sky-800 shadow-sm"
-                                : "border-sky-200 bg-white/60 text-slate-700"
+                            className={`flex items-center justify-between overflow-hidden rounded-xl border transition ${
+                              isSelected
+                                ? "border-sky-500 bg-sky-50 shadow-sm ring-1 ring-sky-200"
+                                : isShort
+                                ? "border-slate-200 bg-white/60 opacity-75 hover:opacity-100"
+                                : "border-slate-200 bg-white hover:border-sky-300"
                             }`}
                           >
                             <button
                               type="button"
                               onClick={() => setSelectedTakeIdx(seg.index)}
-                              className="px-2 py-1"
+                              className="min-w-0 flex-1 px-3 py-2 text-left"
                             >
-                              第 {seg.index} 遍 ({seg.duration.toFixed(1)}s)
-                              {seg.index === userDetect.recommended_index ? " · 推荐" : ""}
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`text-xs font-semibold ${
+                                    isSelected ? "text-sky-800" : "text-slate-800"
+                                  }`}
+                                >
+                                  第 {seg.index} 遍
+                                </span>
+                                {isRec && (
+                                  <span className="rounded bg-sky-600 px-1.5 py-0.5 text-[9px] font-semibold text-white">
+                                    推荐
+                                  </span>
+                                )}
+                                {isShort && (
+                                  <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[9px] font-medium text-slate-600">
+                                    短片
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
+                                {fmtClock(seg.start_sec)}–{fmtClock(seg.end_sec)} · {seg.duration.toFixed(1)}s
+                              </div>
                             </button>
                             <button
                               type="button"
-                              onClick={() => previewDetectedSegment(userDetect.audio_url, seg.start_sec, seg.end_sec)}
-                              className="border-l border-sky-200 px-1.5 py-1 hover:bg-sky-100"
-                              title="试听这一遍"
+                              onClick={() =>
+                                previewDetectedSegment(userDetect.audio_url, seg.start_sec, seg.end_sec, pKey)
+                              }
+                              className={`flex h-full items-center border-l px-2.5 transition ${
+                                isPlaying
+                                  ? "border-sky-300 bg-sky-600 text-white"
+                                  : "border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-sky-700"
+                              }`}
+                              title={isPlaying ? "停止试听" : "试听该片段"}
                             >
-                              <Play className="h-3 w-3" />
+                              <Play className="h-3.5 w-3.5" />
                             </button>
                           </div>
-                        ))}
+                        );
+                      })}
+
+                      {/* Full audio option for when BOTH ref and MOV contain 2 passes */}
+                      <div
+                        className={`flex items-center justify-between overflow-hidden rounded-xl border transition ${
+                          selectedTakeIdx === 0
+                            ? "border-emerald-500 bg-emerald-50 shadow-sm ring-1 ring-emerald-200"
+                            : "border-dashed border-slate-300 bg-white hover:border-emerald-400"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTakeIdx(0)}
+                          className="min-w-0 flex-1 px-3 py-2 text-left"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`text-xs font-semibold ${
+                                selectedTakeIdx === 0 ? "text-emerald-800" : "text-slate-700"
+                              }`}
+                            >
+                              整段全部
+                            </span>
+                            {fullTakeClosest && (
+                              <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[9px] font-semibold text-white">
+                                推荐
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
+                            保留全部 · {userDetect.total_duration.toFixed(1)}s
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            previewDetectedSegment(userDetect.audio_url, 0, userDetect.total_duration, "usr-full")
+                          }
+                          className={`flex h-full items-center border-l px-2.5 transition ${
+                            playingPreviewKey === "usr-full"
+                              ? "border-emerald-300 bg-emerald-600 text-white"
+                              : "border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-emerald-700"
+                          }`}
+                          title="试听整段"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Unified bottom action & duration-match footer */}
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.02)]">
+              <div className="text-xs">
+                {previewRatio !== null ? (
+                  previewRatioOk ? (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 tabular-nums">
+                      <Check className="h-3.5 w-3.5" />
+                      时长匹配 {previewRatio.toFixed(2)}x（{selectedUserDuration?.toFixed(1)}s / {refDurForMatch.toFixed(1)}s）· 可直接对比
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-amber-700 tabular-nums">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                      时长比例 {previewRatio.toFixed(2)}x 偏离（{selectedUserDuration?.toFixed(1)}s / {refDurForMatch.toFixed(1)}s）· 若双方都是多遍可选「整段全部」，或先裁剪参考为单遍
+                    </span>
+                  )
+                ) : (
+                  <span className="text-slate-400">录制或上传模仿音频后，系统会自动检测遍数并校验时长匹配度</span>
+                )}
               </div>
 
-              <div className="flex flex-col justify-end gap-2 lg:col-span-2">
-                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+              <div className="flex items-center gap-3">
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-700">
                   <input
                     type="checkbox"
                     checked={useAzure}
@@ -1164,10 +1754,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   type="button"
                   disabled={comparing || isRecording || detectingUser || !selectedMaterialId || (!userFile && !userDetect?.audio_file)}
                   onClick={handleCompare}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-sky-600 to-teal-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm shadow-sky-600/20 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-sky-600 to-teal-600 px-5 py-2 text-xs font-semibold text-white shadow-sm shadow-sky-600/20 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {comparing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                  {comparing ? "分析中..." : userDetect?.multi_take ? `对比第 ${selectedTakeIdx} 遍` : "开始双轨对比"}
+                  {comparing
+                    ? "分析中..."
+                    : userDetect?.multi_take
+                    ? selectedTakeIdx === 0
+                      ? "对比整段全部"
+                      : `对比第 ${selectedTakeIdx} 遍`
+                    : "开始双轨对比"}
                 </button>
               </div>
             </div>
@@ -1211,6 +1807,21 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         </button>
                       ))}
                     </div>
+                    {activeSession.azure?.enabled && activeSession.azure.words?.some((w) => w.phonemes?.length) && (
+                      <button
+                        type="button"
+                        onClick={toggleShowIpa}
+                        title="显示/隐藏逐词美式音标 (American IPA)"
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-medium transition ${
+                          showIpa
+                            ? "border-sky-200 bg-sky-50 text-sky-700"
+                            : "border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-700"
+                        }`}
+                      >
+                        <span className="font-ipa text-[11px] font-semibold">/ə/</span>
+                        美式音标
+                      </button>
+                    )}
                   </div>
                   {activeSession.azure?.enabled && (
                     <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
@@ -1241,13 +1852,21 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   </button>
                 ) : activeSession.azure?.enabled && activeSession.azure.words?.length ? (
                   <>
-                    <div className="flex flex-wrap items-center gap-1 text-[13.5px] leading-relaxed">
+                    <div className={`flex flex-wrap items-end ${showIpa ? "gap-x-1.5 gap-y-3" : "gap-1"} leading-relaxed`}>
                       {activeSession.azure.words.map((w, idx) => {
                         const isOmit = w.error_type === "Omission";
                         const isBad = w.accuracy_score !== null && w.accuracy_score < 70;
                         const isMid = w.accuracy_score !== null && w.accuracy_score >= 70 && w.accuracy_score < 85;
                         const pair = findAlignmentByUserIdx(idx);
-                        const hasStressFlag = pair?.diagnosis === "over_stress" || pair?.diagnosis === "under_stress";
+                        const wordIssues = wordIssueMap.get(idx) ?? [];
+                        const hasPhonemeMicro = wordIssues.some((i) => i.category === "phoneme_micro");
+                        const hasPronIssue = wordIssues.some(
+                          (i) => i.category === "pronunciation" || i.category === "pronunciation_severe"
+                        );
+                        const hasFocusIssue = wordIssues.some((i) => i.is_focus);
+                        const isOverStress = pair?.diagnosis === "over_stress";
+                        const isUnderStress = pair?.diagnosis === "under_stress";
+                        const epOcc = epenthesisAfterUserIdx.get(idx);
                         const isSelected =
                           inspectedWordIdx === idx ||
                           (activeIssueUserIdx !== null && activeIssueUserIdx === idx);
@@ -1258,6 +1877,22 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           fadeLevel === "groups" &&
                           thoughtGroups.some((g) => g.endWordIdx === idx && g.endWordIdx < activeSession.azure!.words!.length - 1);
                         const clozeHidden = fadeLevel === "cloze" && isWeakClozeWord(w.word);
+                        const hasPhonemes = Boolean(w.phonemes && w.phonemes.length > 0);
+                        const showTileIpa = showIpa && !clozeHidden && hasPhonemes;
+
+                        const tileSurface = isSelected
+                          ? "bg-sky-100/90 text-sky-950 ring-1.5 ring-sky-500 shadow-xs"
+                          : clozeHidden
+                          ? "bg-slate-100 text-slate-400"
+                          : isOmit
+                          ? "bg-rose-100/90 text-rose-700 ring-1 ring-rose-200"
+                          : isBad || (hasPronIssue && (w.accuracy_score ?? 100) < 70)
+                          ? "bg-rose-50 text-rose-800 ring-1 ring-rose-200/90 hover:bg-rose-100/70"
+                          : isMid || hasPhonemeMicro || hasPronIssue
+                          ? "bg-amber-50/90 text-amber-900 ring-1 ring-amber-200/90 hover:bg-amber-100/70"
+                          : inActiveGroup && fadeLevel === "groups"
+                          ? "bg-sky-50/80 text-slate-800 hover:bg-sky-100/70"
+                          : "text-slate-800 hover:bg-slate-100/80";
 
                         return (
                           <React.Fragment key={`${idx}-${w.word}`}>
@@ -1268,27 +1903,90 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                 const g = thoughtGroups.find((tg) => idx >= tg.startWordIdx && idx <= tg.endWordIdx);
                                 if (g) playThoughtGroup(g.index);
                               }}
-                              title="单击：A/B 点读单词与音素 | 双击：播放所属意群"
-                              className={`rounded-md px-1.5 py-0.5 transition hover:ring-1 hover:ring-sky-400 ${
-                                isSelected ? "bg-sky-100 text-sky-950 ring-1.5 ring-sky-500 " : ""
-                              }${inActiveGroup && fadeLevel === "groups" ? "bg-sky-50/90 " : ""}${
-                                hasStressFlag ? "underline decoration-sky-500 decoration-2 underline-offset-4 " : ""
-                              }${
-                                clozeHidden
-                                  ? "text-slate-400 bg-slate-100 font-mono text-xs"
-                                  : isOmit
-                                  ? "bg-rose-100 text-rose-700 line-through"
-                                  : isBad
-                                  ? "bg-rose-50 text-rose-700 font-semibold ring-1 ring-rose-200"
-                                  : isMid
-                                  ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
-                                  : "text-slate-700 hover:bg-slate-100"
-                              }`}
+                              title={`单击：A/B 点读单词与音素${hasPhonemes ? ` /${w.phonemes.map((p) => p.phoneme).join("")}/` : ""} | 双击：播放所属意群`}
+                              className={`group relative inline-flex flex-col items-center rounded-lg px-1.5 ${
+                                showTileIpa ? "pt-1 pb-0.5" : "py-0.5"
+                              } transition hover:ring-1 hover:ring-sky-400 ${tileSurface}`}
                             >
-                              {clozeHidden ? "___" : w.word}
+                              {hasFocusIssue && !isSelected && (
+                                <span
+                                  className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-rose-500 ring-2 ring-white"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span
+                                className={`inline-flex items-center gap-0.5 text-[14.5px] leading-snug tracking-[-0.01em] ${
+                                  clozeHidden
+                                    ? "font-mono text-xs"
+                                    : isOmit
+                                    ? "line-through"
+                                    : isBad || hasPronIssue || hasPhonemeMicro
+                                    ? "font-semibold"
+                                    : "font-medium"
+                                } ${
+                                  isOverStress
+                                    ? "underline decoration-sky-500 decoration-[1.5px] underline-offset-[3px]"
+                                    : isUnderStress
+                                    ? "underline decoration-dashed decoration-slate-400 decoration-[1.5px] underline-offset-[3px]"
+                                    : ""
+                                }`}
+                              >
+                                <span>{clozeHidden ? "___" : w.word}</span>
+                                {!clozeHidden && isOverStress && (
+                                  <span className="text-[8px] font-bold leading-none text-sky-500" title="重读过度">
+                                    ▲
+                                  </span>
+                                )}
+                                {!clozeHidden && isUnderStress && (
+                                  <span className="text-[8px] font-bold leading-none text-slate-400" title="重音偏平">
+                                    ▽
+                                  </span>
+                                )}
+                              </span>
+                              {showTileIpa && (
+                                <span className="font-ipa mt-0.5 text-[10.5px] leading-tight tracking-[0.01em] text-slate-400">
+                                  <span className="opacity-50">/</span>
+                                  {w.phonemes.map((p, pi) => {
+                                    const psc = p.accuracy_score;
+                                    const pCls =
+                                      psc !== null && psc !== undefined && psc < 60
+                                        ? "font-semibold text-rose-600"
+                                        : psc !== null && psc !== undefined && psc < 74
+                                        ? "font-semibold text-amber-600"
+                                        : "text-slate-400";
+                                    return (
+                                      <span key={`${p.phoneme}-${pi}`} className={pCls}>
+                                        {p.phoneme}
+                                      </span>
+                                    );
+                                  })}
+                                  <span className="opacity-50">/</span>
+                                </span>
+                              )}
                             </button>
+
+                            {epOcc && !clozeHidden && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInspectedWordIdx(idx);
+                                  waveformRef.current?.playABWordPair(
+                                    epOcc.start_sec,
+                                    epOcc.end_sec,
+                                    epOcc.user_start_sec,
+                                    epOcc.user_end_sec,
+                                    0.35
+                                  );
+                                }}
+                                title={`疑似未失去爆破：${epOcc.phrase}（/${epOcc.stop_ipa}/ → /${epOcc.vowel_ipa}/），点击 A/B 试听`}
+                                className="font-ipa -mx-1 self-center rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold leading-none text-rose-600 ring-1 ring-rose-200 transition hover:bg-rose-100 hover:ring-rose-300"
+                              >
+                                ‿{epOcc.vowel_ipa}
+                              </button>
+                            )}
+
                             {groupEndsHere && (
-                              <span className="mx-0.5 select-none font-bold text-sky-400">/</span>
+                              <span className="mx-0.5 select-none self-center font-bold text-sky-400">/</span>
                             )}
                           </React.Fragment>
                         );
@@ -1345,63 +2043,179 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       </div>
                     )}
 
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-[11px]">
+                    <div className="mt-3 border-t border-slate-100 pt-3">
                       {inspectedWord ? (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-slate-900">{inspectedWord.word}</span>
-                          <span className="font-mono font-semibold text-sky-700 tabular-nums">
-                            {inspectedWord.accuracy_score ?? "-"}分
-                          </span>
-                          {inspectedPair?.delta_db !== null && inspectedPair?.delta_db !== undefined && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 tabular-nums">
-                              Δ响度 {inspectedPair.delta_db > 0 ? "+" : ""}
-                              {inspectedPair.delta_db}dB
-                              {inspectedPair.delta_st !== null && inspectedPair.delta_st !== undefined
-                                ? ` · Δ音高 ${inspectedPair.delta_st > 0 ? "+" : ""}${inspectedPair.delta_st}st`
-                                : ""}
-                              {inspectedPair.dur_ratio ? ` · 时长 ${inspectedPair.dur_ratio}x` : ""}
-                            </span>
-                          )}
-                          <div className="flex flex-wrap gap-1">
-                            {inspectedWord.phonemes.map((p, i) => {
-                              const sc = p.accuracy_score;
-                              const topAlt =
-                                p.nbest_phonemes?.[0] && p.nbest_phonemes[0].phoneme !== p.phoneme
-                                  ? p.nbest_phonemes[0].phoneme
-                                  : null;
-                              const cls =
-                                sc === null || sc === undefined
-                                  ? "bg-slate-100 text-slate-500"
-                                  : sc < 60
-                                  ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
-                                  : sc < 75
-                                  ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
-                                  : "bg-slate-100 text-slate-700";
-                              return (
-                                <span
-                                  key={`${p.phoneme}-${i}`}
-                                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${cls}`}
-                                >
-                                  /{p.phoneme}/ {sc === null || sc === undefined ? "—" : Math.round(sc)}
-                                  {topAlt ? `→/${topAlt}/` : ""}
+                        <div className="rounded-xl border border-slate-200/80 bg-slate-50/75 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[15px] font-bold text-slate-900">{inspectedWord.word}</span>
+                              {inspectedWord.phonemes?.length > 0 && (
+                                <span className="font-ipa rounded-md bg-sky-50 px-2 py-0.5 text-[12.5px] font-medium text-sky-800 ring-1 ring-sky-200/70">
+                                  /{inspectedWord.phonemes.map((p) => p.phoneme).join("")}/
                                 </span>
-                              );
-                            })}
+                              )}
+                              <span
+                                className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${scoreTone(
+                                  inspectedWord.accuracy_score
+                                )}`}
+                              >
+                                {inspectedWord.accuracy_score ?? "-"}分
+                              </span>
+                              {inspectedPair?.delta_db !== null && inspectedPair?.delta_db !== undefined && (
+                                <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[10.5px] text-slate-600 ring-1 ring-slate-200 tabular-nums">
+                                  Δ响度 {inspectedPair.delta_db > 0 ? "+" : ""}
+                                  {inspectedPair.delta_db}dB
+                                  {inspectedPair.delta_st !== null && inspectedPair.delta_st !== undefined
+                                    ? ` · Δ音高 ${inspectedPair.delta_st > 0 ? "+" : ""}${inspectedPair.delta_st}st`
+                                    : ""}
+                                  {inspectedPair.dur_ratio ? ` · 时长 ${inspectedPair.dur_ratio}x` : ""}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (inspectedWordIdx !== null) activateWord(inspectedWord, inspectedWordIdx);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200 transition hover:bg-sky-50"
+                              >
+                                <Play className="h-3 w-3" />
+                                A/B 对比
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (tightLoopActive) {
+                                    waveformRef.current?.stopAll();
+                                    return;
+                                  }
+                                  const rS = inspectedPair?.ref_start_sec ?? inspectedWord.offset_sec;
+                                  const rE =
+                                    inspectedPair?.ref_end_sec ??
+                                    inspectedWord.offset_sec + inspectedWord.duration_sec;
+                                  const uS = inspectedPair?.user_start_sec ?? inspectedWord.offset_sec;
+                                  const uE =
+                                    inspectedPair?.user_end_sec ??
+                                    inspectedWord.offset_sec + inspectedWord.duration_sec;
+                                  waveformRef.current?.loopUserThenRefPair(rS, rE, uS, uE, 0.1);
+                                }}
+                                title="紧切词级循环：[我的录音] → 0.3s → [原声] → 重复（前后仅留 100ms）"
+                                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium ring-1 transition ${
+                                  tightLoopActive
+                                    ? "bg-amber-500 text-white ring-amber-500 hover:bg-amber-600"
+                                    : "bg-white text-amber-700 ring-amber-200 hover:bg-amber-50"
+                                }`}
+                              >
+                                {tightLoopActive ? (
+                                  <Square className="h-2.5 w-2.5 fill-current" />
+                                ) : (
+                                  <Repeat className="h-3 w-3" />
+                                )}
+                                {tightLoopActive ? "停止循环" : "紧切循环"}
+                              </button>
+                              {geminiReady && inspectedWordIdx !== null && (
+                                <button
+                                  type="button"
+                                  disabled={!!aiLoading}
+                                  onClick={() =>
+                                    handleAiGenerate("coaching", {
+                                      attachAudio: true,
+                                      focusUserIndices: [inspectedWordIdx],
+                                    })
+                                  }
+                                  title="把当前词的原声+你的录音 1–2s 切片与 Azure 线索一起发给 Gemini 听诊"
+                                  className="inline-flex items-center gap-1 rounded-lg bg-violet-50 px-2.5 py-1 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200 transition hover:bg-violet-100 disabled:opacity-50"
+                                >
+                                  {aiLoading === "coaching_audio" ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <AudioLines className="h-3 w-3" />
+                                  )}
+                                  听诊此词
+                                </button>
+                              )}
+                            </div>
                           </div>
+
+                          {inspectedWord.phonemes?.length > 0 && (
+                            <div className="mt-2.5 flex flex-wrap gap-1.5">
+                              {inspectedWord.phonemes.map((p, i) => {
+                                const sc = p.accuracy_score;
+                                const topAltItem = p.nbest_phonemes?.[0];
+                                const tgtNb = p.nbest_phonemes?.find((n) => n.phoneme === p.phoneme);
+                                const altSignificant =
+                                  topAltItem &&
+                                  topAltItem.phoneme !== p.phoneme &&
+                                  tgtNb &&
+                                  topAltItem.score - tgtNb.score >= 0;
+                                const topAlt = altSignificant ? topAltItem.phoneme : null;
+                                const tileCls =
+                                  sc === null || sc === undefined
+                                    ? "border-slate-200 bg-white text-slate-500"
+                                    : sc < 60
+                                    ? "border-rose-200 bg-rose-50/90 text-rose-700"
+                                    : sc < 74
+                                    ? "border-amber-200 bg-amber-50/90 text-amber-800"
+                                    : "border-slate-200 bg-white text-slate-700";
+                                const barCls =
+                                  sc === null || sc === undefined
+                                    ? "bg-slate-200"
+                                    : sc < 60
+                                    ? "bg-rose-400"
+                                    : sc < 74
+                                    ? "bg-amber-400"
+                                    : "bg-emerald-400";
+                                return (
+                                  <div
+                                    key={`${p.phoneme}-${i}`}
+                                    className={`relative overflow-hidden rounded-lg border px-2 py-1 text-center ${tileCls}`}
+                                  >
+                                    <div className="flex items-baseline gap-1">
+                                      <span className="font-ipa text-[12px] font-semibold">/{p.phoneme}/</span>
+                                      <span className="font-mono text-[10px] tabular-nums opacity-80">
+                                        {sc === null || sc === undefined ? "—" : Math.round(sc)}
+                                      </span>
+                                    </div>
+                                    {topAlt && (
+                                      <div className="font-ipa mt-0.5 text-[9.5px] leading-none text-rose-600/90">
+                                        近 /{topAlt}/
+                                      </div>
+                                    )}
+                                    <span className={`absolute inset-x-0 bottom-0 h-[2px] ${barCls}`} />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       ) : (
-                        <span className="text-slate-500">点击单词或右侧问题卡，同步高亮并查看音素/重音详情</span>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                          <span>点击任意单词或右侧问题卡，展开逐音素美式音标与 A/B 对比</span>
+                        </div>
                       )}
 
-                      <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-500">
+                      <div className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[10px] text-slate-500">
                         <span className="inline-flex items-center gap-1">
-                          <span className="h-2 w-2 rounded-sm bg-rose-400" /> 重点优化
+                          <span className="h-2 w-2 rounded-sm bg-rose-400" /> 重点纠音
                         </span>
                         <span className="inline-flex items-center gap-1">
-                          <span className="h-2 w-2 rounded-sm bg-amber-400" /> 轻度偏低
+                          <span className="h-2 w-2 rounded-sm bg-amber-400" /> 音素偏低
                         </span>
                         <span className="inline-flex items-center gap-1">
-                          <span className="h-0.5 w-3 bg-sky-500" /> 重音偏差
+                          <span className="font-ipa rounded bg-rose-50 px-1 font-bold text-rose-600 ring-1 ring-rose-200">
+                            ‿ə
+                          </span>{" "}
+                          疑似失爆/插音
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-bold text-sky-500">▲</span> 重读过度
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-bold text-slate-400">▽</span> 重音偏平
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="h-1.5 w-1.5 rounded-full bg-rose-500" /> 重点 5 项
                         </span>
                       </div>
                     </div>
@@ -1422,6 +2236,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               userDuration={activeSession.user_duration}
               shortcutsDisabled={echoOpen || isRecording}
               onTimeUpdate={handleTimeUpdate}
+              onTightLoopChange={setTightLoopActive}
             />
 
             <ProsodyChart
@@ -1445,7 +2260,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   }`}
                 >
                   <ListChecks className="h-3.5 w-3.5 text-sky-600" />
-                  Top 5 ({activeSession.top_issues.length})
+                  问题 ({activeSession.top_issues.length})
                 </button>
                 <button
                   type="button"
@@ -1474,41 +2289,124 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               </div>
 
               {rightTab === "issues" && (
-                <div className="flex-1 space-y-2 overflow-y-auto p-3.5">
-                  {activeSession.azure && !activeSession.azure.enabled && (
-                    <div className="studio-subcard px-3 py-2 text-xs text-slate-600">
-                      {activeSession.azure.reason}{" "}
+                <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[10.5px]">
                       <button
                         type="button"
-                        onClick={onGoSettings}
-                        className="font-medium text-sky-600 underline hover:text-sky-700"
+                        onClick={() => setIssueScope("all")}
+                        className={`rounded-md px-2 py-0.5 font-medium transition tabular-nums ${
+                          issueScope === "all"
+                            ? "bg-white text-slate-900 shadow-sm"
+                            : "text-slate-500 hover:text-slate-800"
+                        }`}
                       >
-                        去配置 Azure
+                        全部 ({activeSession.top_issues.length})
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setIssueScope("focus")}
+                        className={`rounded-md px-2 py-0.5 font-medium transition tabular-nums ${
+                          issueScope === "focus"
+                            ? "bg-white text-rose-700 shadow-sm"
+                            : "text-slate-500 hover:text-slate-800"
+                        }`}
+                      >
+                        重点 ({focusIssues.length})
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleReanalyze}
+                      disabled={reanalyzing}
+                      title="用最新诊断规则重跑当前记录（不重复消耗 Azure 额度，保留点评与笔记）"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200 transition hover:border-sky-300 hover:text-sky-700 hover:ring-sky-200 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${reanalyzing ? "animate-spin text-sky-600" : ""}`} />
+                      {reanalyzing ? "重跑中…" : "重跑诊断"}
+                    </button>
+                  </div>
+
+                  {scopedIssues.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {(
+                        [
+                          ["all", "全部", issueCategoryCounts.all],
+                          ["epenthesis", "失爆", issueCategoryCounts.epenthesis],
+                          ["phoneme", "音素", issueCategoryCounts.phoneme],
+                          ["pronunciation", "发音", issueCategoryCounts.pronunciation],
+                          ["prosody", "韵律", issueCategoryCounts.prosody],
+                        ] as const
+                      )
+                        .filter(([k, , cnt]) => k === "all" || cnt > 0)
+                        .map(([k, label, cnt]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            onClick={() => setIssueCategory(k)}
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums transition ${
+                              issueCategory === k
+                                ? "bg-slate-800 text-white"
+                                : "bg-slate-100 text-slate-600 hover:bg-slate-200/80"
+                            }`}
+                          >
+                            {label} {cnt}
+                          </button>
+                        ))}
                     </div>
                   )}
 
-                  {activeSession.top_issues.length === 0 ? (
+                  {activeSession.azure && !activeSession.azure.enabled && (
+                    <div className="studio-subcard px-3 py-2 text-xs text-slate-600">
+                      {activeSession.azure.reason}{" "}
+                      {!azureReady ? (
+                        <button
+                          type="button"
+                          onClick={onGoSettings}
+                          className="font-medium text-sky-600 underline hover:text-sky-700"
+                        >
+                          去配置 Azure
+                        </button>
+                      ) : !activeSession.material_transcript?.trim() ? (
+                        <span className="font-medium text-amber-700">
+                          （前往「材料与记录」点编辑补上英文原稿即可解锁单词与音素打分）
+                        </span>
+                      ) : null}
+                    </div>
+                  )}
+
+                  {filteredIssues.length === 0 ? (
                     <p className="py-10 text-center text-xs text-slate-400">
-                      暂未检测到明显异常点，可对照音高曲线微调语气。
+                      {activeSession.top_issues.length === 0
+                        ? "暂未检测到明显异常点，可对照音高曲线微调语气。"
+                        : "当前筛选下没有问题，可切回「全部」。"}
                     </p>
                   ) : (
-                    activeSession.top_issues.map((item, idx) => {
+                    filteredIssues.map((item, idx) => {
                       const isActive = activeIssueId === item.id;
-                      const accent =
-                        item.source === "phoneme"
-                          ? "border-l-amber-500"
-                          : item.source === "azure"
-                          ? "border-l-violet-500"
-                          : "border-l-sky-500";
-                      const tagLabel =
-                        item.source === "phoneme" ? "音素" : item.source === "azure" ? "Azure" : "韵律";
-                      const tagCls =
-                        item.source === "phoneme"
-                          ? "bg-amber-50 text-amber-700 ring-1 ring-amber-200"
-                          : item.source === "azure"
-                          ? "bg-violet-50 text-violet-700 ring-1 ring-violet-200"
-                          : "bg-sky-50 text-sky-700 ring-1 ring-sky-200";
+                      const isEpenthesis = item.category === "epenthesis_stop";
+                      const wordIpa = wordIpaByIdx(item.user_idx);
+                      const accent = isEpenthesis
+                        ? "border-l-rose-500"
+                        : item.source === "phoneme"
+                        ? "border-l-amber-500"
+                        : item.source === "azure"
+                        ? "border-l-violet-500"
+                        : "border-l-sky-500";
+                      const tagLabel = isEpenthesis
+                        ? "失爆"
+                        : item.source === "phoneme"
+                        ? "音素"
+                        : item.source === "azure"
+                        ? "发音"
+                        : "韵律";
+                      const tagCls = isEpenthesis
+                        ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
+                        : item.source === "phoneme"
+                        ? "bg-amber-50 text-amber-700 ring-1 ring-amber-200"
+                        : item.source === "azure"
+                        ? "bg-violet-50 text-violet-700 ring-1 ring-violet-200"
+                        : "bg-sky-50 text-sky-700 ring-1 ring-sky-200";
 
                       const verdict = activeSession.issue_verdicts?.[item.id];
                       return (
@@ -1531,12 +2429,22 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                 <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${tagCls}`}>
                                   {tagLabel}
                                 </span>
+                                {item.is_focus && (
+                                  <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-rose-600 ring-1 ring-rose-200/80">
+                                    重点
+                                  </span>
+                                )}
                                 {item.is_reduction_hint && (
                                   <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200">
                                     弱读
                                   </span>
                                 )}
                                 <span className="text-xs font-semibold text-slate-900">{item.title}</span>
+                                {wordIpa && !isEpenthesis && (
+                                  <span className="font-ipa rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                                    /{wordIpa}/
+                                  </span>
+                                )}
                               </div>
                               <PlayCircle
                                 className={`h-4 w-4 shrink-0 transition ${
@@ -1546,6 +2454,38 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             </div>
                             <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600">{item.detail}</p>
                           </button>
+
+                          {item.occurrences && item.occurrences.length > 0 && (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {item.occurrences.map((occ) => (
+                                <button
+                                  key={`${item.id}-${occ.user_idx ?? occ.phrase}`}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActiveIssueId(item.id);
+                                    if (occ.user_idx !== undefined && occ.user_idx !== null) {
+                                      setInspectedWordIdx(occ.user_idx);
+                                    }
+                                    waveformRef.current?.playABWordPair(
+                                      occ.start_sec,
+                                      occ.end_sec,
+                                      occ.user_start_sec,
+                                      occ.user_end_sec,
+                                      0.35
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md bg-rose-50/80 px-2 py-0.5 text-[10px] font-medium text-rose-700 ring-1 ring-rose-200 transition hover:bg-rose-100"
+                                  title={`点击 A/B 对比「${occ.phrase}」`}
+                                >
+                                  <span>{occ.phrase}</span>
+                                  <span className="font-mono text-[9px] text-rose-500">
+                                    /{occ.stop_ipa}/→/{occ.vowel_ipa}/
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
 
                           <div className="mt-2 flex items-center gap-1.5 border-t border-slate-200/70 pt-2 text-[10px]">
                             <button
@@ -1635,15 +2575,37 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   </div>
 
                   {llmReady ? (
-                    <button
-                      type="button"
-                      disabled={!!aiLoading}
-                      onClick={() => handleAiGenerate(rightTab === "feedback" ? "coaching" : "next_story")}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-                    >
-                      {aiLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                      {rightTab === "feedback" ? "AI 一键生成点评" : "AI 生成下期练习稿"}
-                    </button>
+                    <div className="flex flex-col gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!!aiLoading}
+                        onClick={() => handleAiGenerate(rightTab === "feedback" ? "coaching" : "next_story")}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                      >
+                        {aiLoading === "coaching" || aiLoading === "next_story" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {rightTab === "feedback" ? "AI 生成 4 字段教练卡" : "AI 生成下期练习稿"}
+                      </button>
+                      {rightTab === "feedback" && geminiReady && (
+                        <button
+                          type="button"
+                          disabled={!!aiLoading}
+                          onClick={() => handleAiGenerate("coaching", { attachAudio: true })}
+                          title="自动截取 Top 2 重点词的原声与模仿 1–2s 音频 + Azure JSON 一并发送给 Gemini"
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-3 py-1.5 text-[11px] font-semibold text-violet-700 hover:bg-violet-100 disabled:opacity-50"
+                        >
+                          {aiLoading === "coaching_audio" ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <AudioLines className="h-3.5 w-3.5" />
+                          )}
+                          音频切片双锚定诊断（Gemini）
+                        </button>
+                      )}
+                    </div>
                   ) : (
                     <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
                       <span className="flex items-center gap-1">
@@ -1685,13 +2647,104 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   </div>
 
                   {previewMode ? (
-                    <div className="studio-subcard markdown-body min-h-[300px] flex-1 overflow-y-auto p-3.5 text-xs">
-                      {(rightTab === "feedback" ? feedbackDraft : storyDraft).trim() ? (
-                        <ReactMarkdown>{rightTab === "feedback" ? feedbackDraft : storyDraft}</ReactMarkdown>
-                      ) : (
-                        <p className="text-slate-400">暂无内容。粘贴回填后点「保存」即可长期留档。</p>
-                      )}
-                    </div>
+                    rightTab === "feedback" && parsedCoachingReport ? (
+                      <div className="min-h-[300px] flex-1 space-y-2.5 overflow-y-auto pr-0.5">
+                        {parsedCoachingReport.summary && (
+                          <div className="rounded-xl border border-sky-200 bg-sky-50/70 px-3 py-2.5 text-xs leading-relaxed text-sky-900">
+                            <span className="mr-1.5 font-semibold text-sky-700">总评</span>
+                            {parsedCoachingReport.summary}
+                          </div>
+                        )}
+                        {parsedCoachingReport.cards.length === 0 ? (
+                          <p className="py-6 text-center text-xs text-slate-400">本次没有需要强行纠正的核心问题。</p>
+                        ) : (
+                          parsedCoachingReport.cards.map((card, cIdx) => (
+                            <div
+                              key={`${card.word}-${cIdx}`}
+                              className="studio-subcard space-y-2 p-3 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200/70 pb-2">
+                                <span className="text-[13px] font-bold text-slate-900">{card.word}</span>
+                                {card.vector && (
+                                  <span className="font-ipa rounded bg-rose-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-rose-700 ring-1 ring-rose-200">
+                                    {card.vector}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="space-y-1.5 text-[11px] leading-relaxed">
+                                <div className="rounded-lg bg-white p-2 ring-1 ring-slate-200/70">
+                                  <div className="text-[10px] font-semibold text-rose-600">① 听感偏差</div>
+                                  <p className="mt-0.5 text-slate-700">{card.perceived_error}</p>
+                                </div>
+                                <div className="rounded-lg bg-white p-2 ring-1 ring-slate-200/70">
+                                  <div className="text-[10px] font-semibold text-sky-700">② 体感触点锚点</div>
+                                  <p className="mt-0.5 text-slate-700">{card.physical_anchor}</p>
+                                </div>
+                                <div className="rounded-lg bg-white p-2 ring-1 ring-slate-200/70">
+                                  <div className="text-[10px] font-semibold text-amber-700">③ 汉语母语排雷</div>
+                                  <p className="mt-0.5 text-slate-700">{card.l1_trap}</p>
+                                </div>
+                                {card.disagreement && card.disagreement.trim() && (
+                                  <div className="rounded-lg bg-violet-50 p-2 text-violet-800 ring-1 ring-violet-200">
+                                    <span className="font-semibold">与 Azure 线索有分歧：</span>
+                                    {card.disagreement}
+                                  </div>
+                                )}
+                                {card.minimal_pairs && card.minimal_pairs.length > 0 && (
+                                  <div className="rounded-lg bg-emerald-50/60 p-2 ring-1 ring-emerald-200/80">
+                                    <div className="mb-1.5 text-[10px] font-semibold text-emerald-700">
+                                      ④ 最小对立词自测（Azure TTS）
+                                    </div>
+                                    <div className="space-y-1">
+                                      {card.minimal_pairs.map((mp, mpIdx) => {
+                                        const pairKey = `${mp.a}|${mp.b}`;
+                                        return (
+                                          <div
+                                            key={`${pairKey}-${mpIdx}`}
+                                            className="flex items-center justify-between gap-2 rounded-md bg-white px-2 py-1 ring-1 ring-emerald-200/60"
+                                          >
+                                            <div className="min-w-0">
+                                              <span className="font-mono text-[11px] font-semibold text-slate-900">
+                                                {mp.a} ↔ {mp.b}
+                                              </span>
+                                              {mp.tip && (
+                                                <span className="ml-1.5 text-[10px] text-slate-500">{mp.tip}</span>
+                                              )}
+                                            </div>
+                                            <button
+                                              type="button"
+                                              disabled={!azureReady || ttsBusyKey !== null}
+                                              onClick={() => handlePlayMinimalPair(mp.a, mp.b)}
+                                              title={azureReady ? "用 Azure 免费层 TTS 合成连读对比并缓存" : "请先配置 Azure Speech Key"}
+                                              className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                                            >
+                                              {ttsBusyKey === pairKey ? (
+                                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                              ) : (
+                                                <Volume2 className="h-2.5 w-2.5" />
+                                              )}
+                                              听词对
+                                            </button>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    ) : (
+                      <div className="studio-subcard markdown-body min-h-[300px] flex-1 overflow-y-auto p-3.5 text-xs">
+                        {(rightTab === "feedback" ? feedbackDraft : storyDraft).trim() ? (
+                          <ReactMarkdown>{rightTab === "feedback" ? feedbackDraft : storyDraft}</ReactMarkdown>
+                        ) : (
+                          <p className="text-slate-400">暂无内容。粘贴回填后点「保存」即可长期留档。</p>
+                        )}
+                      </div>
+                    )
                   ) : (
                     <textarea
                       value={rightTab === "feedback" ? feedbackDraft : storyDraft}

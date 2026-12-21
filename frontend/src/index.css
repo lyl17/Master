@@ -75,6 +75,11 @@
   color: #475569;
 }
 
+.font-ipa {
+  font-family: "Charis SIL", "Doulos SIL", "Noto Sans", "Lucida Sans Unicode", "Segoe UI", -apple-system, sans-serif;
+  font-variant-ligatures: none;
+}
+
 .markdown-body h1,
 .markdown-body h2,
 .markdown-body h3 {

@@ -8,6 +8,7 @@ interface MiniCropWaveformProps {
   startSec: number;
   endSec: number;
   onRangeChange: (start: number, end: number) => void;
+  onPlayheadChange?: (sec: number | null) => void;
 }
 
 export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
@@ -15,6 +16,7 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
   startSec,
   endSec,
   onRangeChange,
+  onPlayheadChange,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WaveSurfer | null>(null);
@@ -51,7 +53,13 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
     rPlugin.on("region-updated", (region) => {
       onRangeChange(Number(region.start.toFixed(2)), Number(region.end.toFixed(2)));
     });
-    ws.on("finish", () => setPlaying(false));
+    ws.on("timeupdate", (t) => {
+      onPlayheadChange?.(Number(t.toFixed(2)));
+    });
+    ws.on("finish", () => {
+      setPlaying(false);
+      onPlayheadChange?.(null);
+    });
     ws.on("ready", () => {
       const dur = ws.getDuration();
       if (endSec > startSec && endSec <= dur + 0.5) {

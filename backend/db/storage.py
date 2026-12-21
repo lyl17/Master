@@ -462,6 +462,39 @@ def update_session_text(
         conn.close()
 
 
+def update_session_analysis(
+    session_id: int,
+    prosody: dict[str, Any],
+    azure: dict[str, Any] | None,
+    top_issues: list[dict[str, Any]],
+    word_alignment: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Refresh computed acoustic/ranking fields while preserving notes, feedback, stories, and verdicts."""
+    existing = get_session(session_id)
+    if not existing:
+        return None
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE sessions
+            SET prosody_json=?, azure_json=?, top_issues_json=?, word_alignment_json=?
+            WHERE id=?
+            """,
+            (
+                json.dumps(prosody, ensure_ascii=False),
+                json.dumps(azure, ensure_ascii=False) if azure is not None else None,
+                json.dumps(top_issues, ensure_ascii=False),
+                json.dumps(word_alignment or [], ensure_ascii=False),
+                session_id,
+            ),
+        )
+        conn.commit()
+        return get_session(session_id)
+    finally:
+        conn.close()
+
+
 def delete_session(session_id: int) -> bool:
     conn = get_conn()
     try:
@@ -524,6 +557,9 @@ def get_frequent_mistakes(limit: int = 12) -> list[dict[str, Any]]:
         except Exception:
             continue
         for item in issues:
+            # Count only focus issues (legacy rows without is_focus default to True)
+            if not item.get("is_focus", True):
+                continue
             # Exclude user-confirmed false positives from mistake stats
             if verdicts.get(item.get("id", "")) == "false_positive":
                 continue
@@ -542,6 +578,160 @@ def get_frequent_mistakes(limit: int = 12) -> list[dict[str, Any]]:
 
     ranked = sorted(counter.values(), key=lambda x: x["count"], reverse=True)
     return ranked[:limit]
+
+
+def get_phoneme_habit_stats(limit: int = 16) -> dict[str, Any]:
+    """
+    Aggregate cross-session fossilized pronunciation habits instead of raw word counts:
+      - habits: stop + consonant extra schwa occurrences across sessions/days
+      - phoneme_vectors: (target_ipa -> actual_ipa) recurring offset vectors
+      - recurring_words: low-scoring words with distinct practice days
+    Excludes user-confirmed false_positive verdicts.
+    """
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT top_issues_json, issue_verdicts_json, created_at FROM sessions ORDER BY created_at DESC LIMIT 80"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    ep_total_occ = 0
+    ep_sessions = 0
+    ep_days: set[str] = set()
+    ep_examples: list[str] = []
+
+    vectors: dict[tuple[str, str], dict[str, Any]] = {}
+    words_agg: dict[str, dict[str, Any]] = {}
+
+    for r in rows:
+        day = (r["created_at"] or "")[:10]
+        try:
+            issues = json.loads(r["top_issues_json"]) if r["top_issues_json"] else []
+            verdicts = json.loads(r["issue_verdicts_json"]) if r["issue_verdicts_json"] else {}
+        except Exception:
+            continue
+
+        session_had_ep = False
+        for item in issues:
+            if verdicts.get(item.get("id", "")) == "false_positive":
+                continue
+            cat = item.get("category") or ""
+            word = (item.get("word") or "").strip().lower()
+
+            if cat == "epenthesis_stop":
+                occs = item.get("occurrences") or []
+                if occs:
+                    ep_total_occ += len(occs)
+                    session_had_ep = True
+                    if day:
+                        ep_days.add(day)
+                    for o in occs:
+                        ph = o.get("phrase") or ""
+                        if ph and ph not in ep_examples and len(ep_examples) < 8:
+                            ep_examples.append(ph)
+            elif cat == "phoneme_micro":
+                dev = item.get("phoneme_deviation") or {}
+                tgt = (dev.get("target") or "").strip()
+                act = (dev.get("actual") or "").strip()
+                if tgt:
+                    key = (tgt, act)
+                    entry = vectors.setdefault(
+                        key,
+                        {
+                            "target_ipa": tgt,
+                            "actual_ipa": act or None,
+                            "count": 0,
+                            "days": set(),
+                            "words": [],
+                            "scores": [],
+                        },
+                    )
+                    entry["count"] += 1
+                    if day:
+                        entry["days"].add(day)
+                    if word and word not in entry["words"] and len(entry["words"]) < 6:
+                        entry["words"].append(word)
+                    sc = dev.get("score")
+                    if sc is not None:
+                        entry["scores"].append(float(sc))
+            elif cat in ("pronunciation", "pronunciation_severe") and word:
+                if item.get("is_reduction_hint"):
+                    continue
+                entry = words_agg.setdefault(
+                    word,
+                    {
+                        "word": word,
+                        "count": 0,
+                        "days": set(),
+                        "scores": [],
+                    },
+                )
+                entry["count"] += 1
+                if day:
+                    entry["days"].add(day)
+                sc = item.get("accuracy_score")
+                if sc is not None:
+                    entry["scores"].append(float(sc))
+
+        if session_had_ep:
+            ep_sessions += 1
+
+    habits: list[dict[str, Any]] = []
+    if ep_total_occ > 0:
+        habits.append(
+            {
+                "kind": "epenthesis",
+                "label": "未失去爆破 / 爆破后多余插音",
+                "count": ep_total_occ,
+                "sessions": ep_sessions,
+                "distinct_days": len(ep_days),
+                "examples": ep_examples,
+                "fossilized": ep_total_occ >= 2 or len(ep_days) >= 2,
+                "tip": "词尾 /t d p b k g/ 紧跟辅音时停住口型不爆破，避免带出多余 /ə/。",
+            }
+        )
+
+    phoneme_vectors: list[dict[str, Any]] = []
+    for entry in vectors.values():
+        avg_sc = round(sum(entry["scores"]) / len(entry["scores"]), 1) if entry["scores"] else None
+        distinct_days = len(entry["days"])
+        phoneme_vectors.append(
+            {
+                "target_ipa": entry["target_ipa"],
+                "actual_ipa": entry["actual_ipa"],
+                "vector": f"/{entry['target_ipa']}/ → /{entry['actual_ipa']}/"
+                if entry["actual_ipa"]
+                else f"/{entry['target_ipa']}/ 偏低",
+                "count": entry["count"],
+                "distinct_days": distinct_days,
+                "words": entry["words"],
+                "avg_score": avg_sc,
+                "fossilized": entry["count"] >= 2 or distinct_days >= 2,
+            }
+        )
+    phoneme_vectors.sort(key=lambda x: (1 if x["actual_ipa"] else 0, x["distinct_days"], x["count"]), reverse=True)
+
+    recurring_words: list[dict[str, Any]] = []
+    for entry in words_agg.values():
+        avg_sc = round(sum(entry["scores"]) / len(entry["scores"]), 1) if entry["scores"] else None
+        distinct_days = len(entry["days"])
+        recurring_words.append(
+            {
+                "word": entry["word"],
+                "count": entry["count"],
+                "distinct_days": distinct_days,
+                "avg_score": avg_sc,
+                "fossilized": entry["count"] >= 2 or distinct_days >= 2,
+            }
+        )
+    recurring_words.sort(key=lambda x: (x["distinct_days"], x["count"], -(x["avg_score"] or 100)), reverse=True)
+
+    return {
+        "habits": habits,
+        "phoneme_vectors": phoneme_vectors[:limit],
+        "recurring_words": recurring_words[:limit],
+    }
 
 
 def _session_to_dict(row: sqlite3.Row) -> dict[str, Any]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
 import time
 import uuid
 from datetime import datetime
@@ -34,7 +35,7 @@ from backend.core.prosody_analyzer import (
     extract_word_prosody_features,
 )
 from backend.db import storage
-from backend.plugins import azure_eval, groq_asr, llm_client, siyuan_exporter
+from backend.plugins import azure_eval, azure_tts, groq_asr, llm_client, siyuan_exporter
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT_DIR / ".env")
@@ -163,6 +164,10 @@ class IssueVerdictUpdate(BaseModel):
     verdict: str | None = None  # improved | retry | false_positive | null
 
 
+class ReanalyzeRequest(BaseModel):
+    refresh_azure: bool = False
+
+
 class SettingsUpdate(BaseModel):
     values: dict[str, str]
 
@@ -177,6 +182,14 @@ class PromptRequest(BaseModel):
 
 class GenerateAIRequest(BaseModel):
     kind: str = "coaching"
+    attach_audio: bool = False
+    focus_user_indices: list[int] | None = None
+
+
+class TTSPairRequest(BaseModel):
+    a: str
+    b: str | None = None
+    voice: str = "en-US-AriaNeural"
 
 
 # ---- Health & Audio Serving ----
@@ -288,20 +301,41 @@ def create_material(
     tags: str = Form(""),
     start_sec: float = Form(-1.0),
     end_sec: float = Form(-1.0),
-    audio: UploadFile = File(...),
+    audio_file: str = Form(""),
+    audio: UploadFile | None = File(None),
 ) -> dict[str, Any]:
     if not title.strip():
         raise HTTPException(status_code=400, detail="请填写材料标题")
-    try:
-        wav_name, duration = _save_upload_as_wav(audio, prefix="ref")
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    wav_path = storage.AUDIO_DIR / wav_name
+
+    src_tmp_to_clean: Path | None = None
+    if audio_file:
+        src_path = storage.AUDIO_DIR / Path(audio_file).name
+        if not src_path.exists():
+            raise HTTPException(status_code=404, detail="已提取的临时音频不存在，请重新选择文件")
+        if src_path.name.startswith("tmp_"):
+            src_tmp_to_clean = src_path
+        wav_name = f"ref_{uuid.uuid4().hex[:10]}.wav"
+        wav_path = storage.AUDIO_DIR / wav_name
+        shutil.copy2(src_path, wav_path)
+        duration = get_audio_duration(wav_path)
+    elif audio is not None:
+        try:
+            wav_name, duration = _save_upload_as_wav(audio, prefix="ref")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        wav_path = storage.AUDIO_DIR / wav_name
+    else:
+        raise HTTPException(status_code=400, detail="请先上传参考音频或视频文件")
 
     if start_sec >= 0 and end_sec > start_sec:
         cropped_name = f"ref_{uuid.uuid4().hex[:10]}.wav"
         cropped_path = storage.AUDIO_DIR / cropped_name
-        trim_wav_segment(wav_path, cropped_path, start_sec, end_sec, pad_sec=0.0)
+        try:
+            trim_wav_segment(wav_path, cropped_path, start_sec, end_sec, pad_sec=0.0)
+        except (ValueError, RuntimeError) as exc:
+            wav_path.unlink(missing_ok=True)
+            cropped_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=str(exc))
         wav_path.unlink(missing_ok=True)
         wav_name = cropped_name
         duration = get_audio_duration(cropped_path)
@@ -313,6 +347,9 @@ def create_material(
         duration=duration,
         tags=tags.strip(),
     )
+    if src_tmp_to_clean is not None and src_tmp_to_clean.exists():
+        src_tmp_to_clean.unlink(missing_ok=True)
+
     try:
         mat = _analyze_and_cache_reference(mat["id"])
     except Exception:
@@ -561,7 +598,7 @@ def compare_recording(
             "reason": "未配置 Azure Speech Key，当前为纯本地韵律对比模式。",
         }
 
-    # 3. Unified Top 5 with relative NBest against ref_azure & circuit breaker enforcement
+    # Return all actionable issues (up to 30), with top 5 diverse items marked is_focus=True
     top_issues = filter_top_issues(
         prosody_issues=prosody["prosody_issues"],
         azure_result=azure_result,
@@ -569,7 +606,8 @@ def compare_recording(
         word_prosody_issues=word_prosody_issues,
         ref_azure=mat.get("ref_azure"),
         prosody_summary=summary,
-        top_k=5,
+        top_k=30,
+        focus_k=5,
     )
 
     session = storage.create_session(
@@ -610,6 +648,93 @@ def update_session_verdict(session_id: int, body: IssueVerdictUpdate) -> dict[st
     return s
 
 
+@app.post("/api/sessions/{session_id}/reanalyze")
+def reanalyze_session(session_id: int, body: ReanalyzeRequest | None = None) -> dict[str, Any]:
+    """Re-run local prosody, word alignment, and Top 5 ranking on an existing session.
+    Defaults to refresh_azure=False so it reuses cached Azure results (zero extra quota!)."""
+    s = storage.get_session(session_id)
+    if not s:
+        raise HTTPException(status_code=404, detail="练习记录不存在")
+
+    mat = storage.get_material(s["material_id"])
+    if not mat:
+        raise HTTPException(status_code=404, detail="对应参考材料不存在")
+
+    user_audio_name = Path(s.get("user_audio_url") or "").name
+    ref_wav = (storage.AUDIO_DIR / Path(mat["ref_audio_file"]).name).resolve()
+    user_wav = (storage.AUDIO_DIR / user_audio_name).resolve()
+    audio_root = storage.AUDIO_DIR.resolve()
+    if (
+        not user_audio_name
+        or audio_root not in ref_wav.parents
+        or audio_root not in user_wav.parents
+        or not ref_wav.exists()
+        or not user_wav.exists()
+    ):
+        raise HTTPException(status_code=404, detail="音频文件缺失，无法重跑诊断")
+
+    refresh_azure = bool(body.refresh_azure) if body else False
+    prosody = analyze_dual_tracks(ref_wav, user_wav)
+    summary = prosody["summary"]
+    comparable = bool(summary.get("can_compare_global", True))
+
+    settings = storage.get_all_settings()
+    azure_ready = bool(settings.get("azure_speech_key") and settings.get("azure_speech_region"))
+    azure_result: dict[str, Any] | None = s.get("azure")
+    word_alignment: list[dict[str, Any]] = []
+    word_prosody_issues: list[dict[str, Any]] = []
+
+    if not comparable:
+        azure_result = {
+            "enabled": False,
+            "reason": summary.get("duration_warning") or "音频不可比，已跳过诊断。",
+        }
+    elif refresh_azure:
+        if not azure_ready:
+            raise HTTPException(status_code=400, detail="未配置 Azure Speech Key，无法刷新云端打分")
+        if not mat.get("transcript", "").strip():
+            raise HTTPException(status_code=400, detail="参考材料缺少英文原稿，无法刷新 Azure 打分")
+        if not mat.get("ref_words"):
+            mat = _analyze_and_cache_reference(mat["id"])
+        azure_result = azure_eval.evaluate_pronunciation(
+            wav_path=user_wav,
+            reference_text=mat["transcript"],
+            speech_key=settings["azure_speech_key"],
+            speech_region=settings["azure_speech_region"],
+        )
+    elif azure_result and azure_result.get("enabled") and not mat.get("ref_words") and mat.get("transcript", "").strip() and azure_ready:
+        # Opportunistically cache ref_words if missing while keeping cached user Azure
+        mat = _analyze_and_cache_reference(mat["id"])
+
+    if comparable and azure_result and azure_result.get("enabled") and azure_result.get("words") and mat.get("ref_words"):
+        user_words = extract_word_prosody_features(user_wav, azure_result["words"])
+        word_alignment, word_prosody_issues = align_and_diagnose_word_prosody(
+            mat["ref_words"], user_words
+        )
+
+    top_issues = filter_top_issues(
+        prosody_issues=prosody["prosody_issues"],
+        azure_result=azure_result,
+        word_alignment=word_alignment,
+        word_prosody_issues=word_prosody_issues,
+        ref_azure=mat.get("ref_azure"),
+        prosody_summary=summary,
+        top_k=30,
+        focus_k=5,
+    )
+
+    updated = storage.update_session_analysis(
+        session_id=session_id,
+        prosody=prosody,
+        azure=azure_result,
+        top_issues=top_issues,
+        word_alignment=word_alignment,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="练习记录不存在")
+    return updated
+
+
 @app.post("/api/sessions/{session_id}/prompt")
 def get_session_prompt(session_id: int, body: PromptRequest) -> dict[str, Any]:
     s = storage.get_session(session_id)
@@ -635,6 +760,7 @@ def get_session_prompt(session_id: int, body: PromptRequest) -> dict[str, Any]:
             azure_result=s["azure"],
         )
     else:
+        mat = storage.get_material(s["material_id"])
         text = build_coaching_prompt(
             title=s["material_title"],
             transcript=s["material_transcript"],
@@ -642,6 +768,7 @@ def get_session_prompt(session_id: int, body: PromptRequest) -> dict[str, Any]:
             top_issues=s["top_issues"],
             azure_result=s["azure"],
             word_alignment=s.get("word_alignment"),
+            ref_azure=mat.get("ref_azure") if mat else None,
         )
     return {"kind": body.kind, "text": text}
 
@@ -653,15 +780,21 @@ def ai_generate(session_id: int, body: GenerateAIRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="练习记录不存在")
 
     settings = storage.get_all_settings()
-    if body.kind == "next_story":
-        filtered_issues = _filter_non_false_positive_issues(s)
-        recent = [m["label"] for m in storage.get_frequent_mistakes(limit=6)]
-        prompt = build_next_story_prompt(
-            transcript=s["material_transcript"],
-            top_issues=filtered_issues,
-            recent_mistakes=recent,
-        )
-    else:
+    audio_parts: list[tuple[bytes, str, str]] | None = None
+    audio_clip_labels: list[str] | None = None
+
+    def _build_and_call(parts: list[tuple[bytes, str, str]] | None, labels: list[str] | None) -> dict[str, Any]:
+        if body.kind == "next_story":
+            filtered_issues = _filter_non_false_positive_issues(s)
+            recent = [m["label"] for m in storage.get_frequent_mistakes(limit=6)]
+            prompt = build_next_story_prompt(
+                transcript=s["material_transcript"],
+                top_issues=filtered_issues,
+                recent_mistakes=recent,
+            )
+            return llm_client.generate_text(prompt, settings)
+
+        mat = storage.get_material(s["material_id"])
         prompt = build_coaching_prompt(
             title=s["material_title"],
             transcript=s["material_transcript"],
@@ -669,9 +802,104 @@ def ai_generate(session_id: int, body: GenerateAIRequest) -> dict[str, Any]:
             top_issues=s["top_issues"],
             azure_result=s["azure"],
             word_alignment=s.get("word_alignment"),
+            ref_azure=mat.get("ref_azure") if mat else None,
+            audio_clip_labels=labels,
         )
+        return llm_client.generate_text(prompt, settings, audio_parts=parts)
 
-    res = llm_client.generate_text(prompt, settings)
+    if body.kind == "coaching" and body.attach_audio:
+        if not settings.get("gemini_api_key"):
+            raise HTTPException(status_code=400, detail="音频双锚定诊断需要配置 Gemini API Key（支持原生音频输入）")
+        mat = storage.get_material(s["material_id"])
+        user_audio_name = Path(s.get("user_audio_url") or "").name
+        ref_wav = (storage.AUDIO_DIR / Path(mat["ref_audio_file"]).name).resolve() if mat else None
+        user_wav = (storage.AUDIO_DIR / user_audio_name).resolve()
+        audio_root = storage.AUDIO_DIR.resolve()
+        if not (
+            ref_wav
+            and audio_root in ref_wav.parents
+            and audio_root in user_wav.parents
+            and ref_wav.exists()
+            and user_wav.exists()
+        ):
+            raise HTTPException(status_code=404, detail="音频文件缺失，无法切片发送")
+
+        # Determine up to 2 target words/boundaries to clip
+        align_by_u = {
+            int(p["user_idx"]): p
+            for p in (s.get("word_alignment") or [])
+            if p.get("user_idx") is not None
+        }
+        az_words = ((s.get("azure") or {}).get("words") or [])
+        targets: list[dict[str, Any]] = []
+        if body.focus_user_indices:
+            for raw_idx in body.focus_user_indices[:2]:
+                u_idx = int(raw_idx)
+                pair = align_by_u.get(u_idx)
+                w = az_words[u_idx] if 0 <= u_idx < len(az_words) else None
+                if pair:
+                    targets.append(
+                        {
+                            "label": pair.get("word") or (w.get("word") if w else f"#{u_idx}"),
+                            "rs": pair["ref_start_sec"],
+                            "re": pair["ref_end_sec"],
+                            "us": pair["user_start_sec"],
+                            "ue": pair["user_end_sec"],
+                        }
+                    )
+                elif w:
+                    us = float(w.get("offset_sec", 0.0))
+                    ue = us + float(w.get("duration_sec", 0.4))
+                    targets.append({"label": w.get("word", f"#{u_idx}"), "rs": us, "re": ue, "us": us, "ue": ue})
+        else:
+            focus_list = [i for i in (s.get("top_issues") or []) if i.get("is_focus", True)] or (s.get("top_issues") or [])
+            for item in focus_list:
+                if len(targets) >= 2:
+                    break
+                if item.get("category") == "epenthesis_stop" and item.get("occurrences"):
+                    o = item["occurrences"][0]
+                    targets.append(
+                        {
+                            "label": o["phrase"],
+                            "rs": o["start_sec"],
+                            "re": o["end_sec"],
+                            "us": o["user_start_sec"],
+                            "ue": o["user_end_sec"],
+                        }
+                    )
+                elif item.get("word"):
+                    targets.append(
+                        {
+                            "label": item["word"],
+                            "rs": item["start_sec"],
+                            "re": item["end_sec"],
+                            "us": item.get("user_start_sec", item["start_sec"]),
+                            "ue": item.get("user_end_sec", item["end_sec"]),
+                        }
+                    )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            audio_parts = []
+            audio_clip_labels = []
+            pad = 0.25
+            for idx, tgt in enumerate(targets, 1):
+                r_clip = td_path / f"ref_{idx}.wav"
+                u_clip = td_path / f"usr_{idx}.wav"
+                try:
+                    trim_wav_segment(ref_wav, r_clip, max(0.0, tgt["rs"] - pad), tgt["re"] + pad, pad_sec=0.0)
+                    trim_wav_segment(user_wav, u_clip, max(0.0, tgt["us"] - pad), tgt["ue"] + pad, pad_sec=0.0)
+                    r_label = f"片段{idx}-标准原声：{tgt['label']}"
+                    u_label = f"片段{idx}-我的模仿：{tgt['label']}"
+                    audio_parts.append((r_clip.read_bytes(), "audio/wav", r_label))
+                    audio_parts.append((u_clip.read_bytes(), "audio/wav", u_label))
+                    audio_clip_labels.append(f"{r_label} ↔ {u_label}")
+                except Exception:
+                    continue
+            res = _build_and_call(audio_parts or None, audio_clip_labels or None)
+    else:
+        res = _build_and_call(None, None)
+
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("message", "AI 生成失败"))
 
@@ -680,7 +908,14 @@ def ai_generate(session_id: int, body: GenerateAIRequest) -> dict[str, Any]:
     else:
         updated = storage.update_session_text(session_id, feedback_md=res["text"])
 
-    return {"ok": True, "provider": res["provider"], "model": res["model"], "text": res["text"], "session": updated}
+    return {
+        "ok": True,
+        "provider": res["provider"],
+        "model": res["model"],
+        "audio_attached": bool(res.get("audio_attached")),
+        "text": res["text"],
+        "session": updated,
+    }
 
 
 @app.post("/api/sessions/{session_id}/push-siyuan")
@@ -717,6 +952,32 @@ def push_siyuan(session_id: int) -> dict[str, Any]:
 @app.get("/api/mistakes")
 def list_mistakes(limit: int = 12) -> list[dict[str, Any]]:
     return storage.get_frequent_mistakes(limit=limit)
+
+
+@app.get("/api/habits")
+def list_habits(limit: int = 16) -> dict[str, Any]:
+    return storage.get_phoneme_habit_stats(limit=limit)
+
+
+@app.post("/api/tts/pair")
+def tts_minimal_pair(body: TTSPairRequest) -> dict[str, Any]:
+    settings = storage.get_all_settings()
+    res = azure_tts.synthesize_minimal_pair(
+        a=body.a,
+        b=body.b,
+        speech_key=settings.get("azure_speech_key", ""),
+        speech_region=settings.get("azure_speech_region", ""),
+        output_dir=storage.AUDIO_DIR,
+        voice=body.voice,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "TTS 合成失败"))
+    return {
+        "ok": True,
+        "audio_url": f"/api/audio/{res['filename']}",
+        "cached": res["cached"],
+        "voice": res["voice"],
+    }
 
 
 # ---- Settings & Plugin Diagnostics ----

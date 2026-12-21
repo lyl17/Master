@@ -22,6 +22,8 @@ FUNCTION_WORDS = {
     "gonna", "wanna", "gotta", "just", "even", "really",
 }
 
+FILLER_WORDS = {"uh", "um", "er", "ah", "hmm", "mm"}
+
 
 def _normalize_word(word: str) -> str:
     return re.sub(r"[^a-z0-9']+", "", (word or "").lower()).strip()
@@ -300,6 +302,11 @@ def align_and_diagnose_word_prosody(
                 "diagnosis": None,
             }
 
+            # Natural thinking fillers ("uh", "um", etc.) should not be penalized
+            if norm in FILLER_WORDS:
+                aligned.append(pair)
+                continue
+
             # V1.1.1 fix: Reference actual prominence ALWAYS overrides function-word prior!
             # e.g., contrastive "I CAN do it" where ref "can" is +3 dB must NOT be flagged as weak-slot.
             ref_is_prominent = r_db is not None and r_db >= 1.5
@@ -349,7 +356,7 @@ def align_and_diagnose_word_prosody(
                         "source": "prosody",
                         "category": "word_over_stress",
                         "severity": "high" if (delta_db or 0) >= 4.5 else "medium",
-                        "score": round(min(92.0, 50.0 + score), 1),
+                        "score": round(min(82.0, 48.0 + score * 0.72), 1),
                         "start_sec": pair["ref_start_sec"],
                         "end_sec": pair["ref_end_sec"],
                         "user_start_sec": pair["user_start_sec"],
@@ -384,7 +391,7 @@ def align_and_diagnose_word_prosody(
                         "source": "prosody",
                         "category": "word_under_stress",
                         "severity": "high" if (delta_db or 0) <= -5.0 else "medium",
-                        "score": round(min(92.0, 50.0 + score), 1),
+                        "score": round(min(82.0, 48.0 + score * 0.72), 1),
                         "start_sec": pair["ref_start_sec"],
                         "end_sec": pair["ref_end_sec"],
                         "user_start_sec": pair["user_start_sec"],

@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { Trash2, Clock, FolderOpen, AlertCircle, Play, Scissors, RefreshCw, Loader2, Check, Pencil } from "lucide-react";
+import { Trash2, Clock, FolderOpen, AlertCircle, Play, Scissors, RefreshCw, Loader2, Check, Pencil, Sparkles } from "lucide-react";
 import { api } from "../api";
 import { MiniCropWaveform } from "../components/MiniCropWaveform";
-import type { Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
+import type { HabitStatsResponse, Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
 
 interface LibraryPageProps {
   materials: Material[];
@@ -18,6 +18,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   onOpenSession,
 }) => {
   const [mistakes, setMistakes] = useState<MistakeStat[]>([]);
+  const [habits, setHabits] = useState<HabitStatsResponse | null>(null);
   const [cropMatId, setCropMatId] = useState<number | null>(null);
   const [cropSegments, setCropSegments] = useState<SegmentInfo[]>([]);
   const [cropStart, setCropStart] = useState("0");
@@ -30,6 +31,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
   useEffect(() => {
     api.listMistakes().then(setMistakes).catch(() => {});
+    api.getHabits().then(setHabits).catch(() => {});
   }, [sessions.length]);
 
   const showNotice = (msg: string) => {
@@ -104,6 +106,21 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     setEditTranscript(m.transcript);
   };
 
+  const handleAutoTranscribeMaterial = async (m: Material) => {
+    setBusyId(m.id);
+    try {
+      const form = new FormData();
+      form.append("audio_file", m.ref_audio_file);
+      const res = await api.transcribeAudio(form);
+      setEditTranscript(res.text);
+      showNotice(`已通过 Groq (${res.model}) 识别英文原稿，点击「保存修改」即可生效`);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Groq 转写失败，请检查 Groq API Key");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleSaveEdit = async (m: Material) => {
     setBusyId(m.id);
     try {
@@ -147,38 +164,118 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         </div>
       )}
 
-      {/* Frequent Mistakes */}
+      {/* Fossilized Phoneme & Habit Archive */}
       <div className="studio-card p-5">
-        <div className="mb-3 flex items-center gap-2">
-          <AlertCircle className="h-4 w-4 text-amber-500" />
-          <h2 className="text-sm font-semibold text-slate-900">高频薄弱点汇总</h2>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 text-rose-500" />
+            <h2 className="text-sm font-semibold text-slate-900">顽固音素 &amp; 习惯档案</h2>
+          </div>
+          <span className="text-[11px] text-slate-400">跨练习聚合 · 自动剔除已标「误报」</span>
         </div>
-        {mistakes.length === 0 ? (
-          <p className="text-xs text-slate-500">完成几次双轨对比后，系统会自动在这里统计你的高频错题与韵律弱项。</p>
+
+        {!habits ||
+        (habits.habits.length === 0 &&
+          habits.phoneme_vectors.length === 0 &&
+          habits.recurring_words.length === 0) ? (
+          <p className="text-xs text-slate-500">完成对比并重跑诊断后，系统会自动按音素偏移向量和失爆习惯归纳你的硬骨头。</p>
         ) : (
-          <div className="flex flex-wrap gap-2">
-            {mistakes.map((m) => (
+          <div className="space-y-3.5">
+            {habits.habits.map((h) => (
               <div
-                key={m.label}
-                title={m.sample_detail}
-                className="studio-subcard inline-flex items-center gap-2 px-3 py-1.5 text-xs"
+                key={h.kind}
+                className="rounded-xl border border-rose-200 bg-rose-50/60 p-3.5"
               >
-                <span
-                  className={
-                    m.source === "azure"
-                      ? "font-medium text-violet-700"
-                      : m.source === "phoneme"
-                      ? "font-medium text-amber-700"
-                      : "font-medium text-sky-700"
-                  }
-                >
-                  {m.label}
-                </span>
-                <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 ring-1 ring-slate-200 tabular-nums">
-                  ×{m.count}
-                </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white">
+                      习惯模式
+                    </span>
+                    <span className="text-xs font-semibold text-slate-900">{h.label}</span>
+                    {h.fossilized && (
+                      <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200">
+                        高频盯防
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-mono text-[11px] font-semibold text-rose-700 tabular-nums">
+                    {h.count} 处 · {h.sessions} 次练习{h.distinct_days > 1 ? ` · 跨 ${h.distinct_days} 天` : ""}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-600">{h.tip}</p>
+                {h.examples.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {h.examples.map((ex) => (
+                      <span
+                        key={ex}
+                        className="rounded-md bg-white px-2 py-0.5 text-[10.5px] font-medium text-rose-700 ring-1 ring-rose-200/80"
+                      >
+                        {ex}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             ))}
+
+            {habits.phoneme_vectors.length > 0 && (
+              <div>
+                <div className="mb-2 text-[11px] font-semibold text-slate-600">
+                  音素偏移向量（Target → 实际偏向）
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {habits.phoneme_vectors.map((pv) => (
+                    <div
+                      key={`${pv.target_ipa}-${pv.actual_ipa ?? "low"}`}
+                      className={`studio-subcard p-2.5 ${
+                        pv.fossilized ? "border-amber-200 bg-amber-50/50" : ""
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-ipa text-xs font-bold text-slate-900">{pv.vector}</span>
+                        <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 ring-1 ring-slate-200 tabular-nums">
+                          ×{pv.count}
+                          {pv.distinct_days > 1 ? ` · ${pv.distinct_days}天` : ""}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[10.5px] text-slate-500">
+                        <span className="truncate">{pv.words.join(" · ") || "—"}</span>
+                        {pv.avg_score !== null && (
+                          <span className="font-mono text-amber-700 tabular-nums">均 {pv.avg_score}</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(habits.recurring_words.length > 0 || mistakes.length > 0) && (
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5">
+                <span className="mr-1 text-[10.5px] font-medium text-slate-400">重点词：</span>
+                {habits.recurring_words.slice(0, 8).map((rw) => (
+                  <span
+                    key={rw.word}
+                    className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200/80"
+                  >
+                    {rw.word}
+                    <span className="font-mono text-[10px] opacity-80">
+                      {rw.avg_score !== null ? `${Math.round(rw.avg_score)}分` : `×${rw.count}`}
+                    </span>
+                  </span>
+                ))}
+                {mistakes.slice(0, 6).map((m) => (
+                  <span
+                    key={m.label}
+                    title={m.sample_detail}
+                    className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[10.5px] text-slate-600"
+                  >
+                    {m.label}
+                    <span className="font-mono text-[9.5px] text-slate-500">×{m.count}</span>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -273,7 +370,15 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                       placeholder="修正原稿（口语缩读按实际发音写 gonna / wanna）"
                     />
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] text-slate-400">修改原稿后将自动重建词级缓存</span>
+                      <button
+                        type="button"
+                        disabled={busyId === m.id}
+                        onClick={() => handleAutoTranscribeMaterial(m)}
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                      >
+                        {busyId === m.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                        Groq 自动识别原稿
+                      </button>
                       <div className="flex gap-1.5">
                         <button
                           type="button"
