@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ def evaluate_pronunciation(
 ) -> dict[str, Any]:
     """
     Run Azure Speech Pronunciation Assessment on a 16kHz mono PCM WAV file.
-    Returns graceful disabled payload if not configured or SDK unavailable.
+    V1.1 enables IPA phoneme alphabet, NBestPhonemeCount=5, miscue detection, and prosody assessment.
     """
     if not speech_key or not speech_region:
         return {"enabled": False, "reason": "未配置 Azure Speech Key 或 Region，已自动降级为纯本地韵律模式。"}
@@ -36,13 +37,14 @@ def evaluate_pronunciation(
             granularity=speechsdk.PronunciationAssessmentGranularity.Phoneme,
             enable_miscue=True,
         )
+        pron_config.phoneme_alphabet = "IPA"
+        pron_config.nbest_phoneme_count = 5
         pron_config.enable_prosody_assessment()
 
         audio_config = speechsdk.audio.AudioConfig(filename=str(wav_path))
         recognizer = speechsdk.SpeechRecognizer(speech_config=speech_config, audio_config=audio_config)
         pron_config.apply_to(recognizer)
 
-        # Support longer clips (up to 60s) via continuous recognition + fallback aggregation
         raw_results: list[dict[str, Any]] = []
         done = False
 
@@ -61,14 +63,12 @@ def evaluate_pronunciation(
             nonlocal done
             done = True
 
-        import time
-
         recognizer.recognized.connect(on_recognized)
         recognizer.session_stopped.connect(on_stop)
         recognizer.canceled.connect(on_stop)
 
         recognizer.start_continuous_recognition()
-        timeout_sec = 45.0
+        timeout_sec = 50.0
         elapsed = 0.0
         while not done and elapsed < timeout_sec:
             time.sleep(0.15)
@@ -106,18 +106,31 @@ def evaluate_pronunciation(
                 wpa = w.get("PronunciationAssessment") or {}
                 offset_ticks = float(w.get("Offset") or 0)
                 dur_ticks = float(w.get("Duration") or 0)
+                offset_ms = round(offset_ticks / 10_000.0, 1)
+                duration_ms = round(dur_ticks / 10_000.0, 1)
                 phonemes = []
                 for p in w.get("Phonemes") or []:
                     ppa = p.get("PronunciationAssessment") or {}
+                    nbest_ph = []
+                    for np_item in (ppa.get("NBestPhonemes") or []):
+                        nbest_ph.append(
+                            {
+                                "phoneme": np_item.get("Phoneme", ""),
+                                "score": round(float(np_item.get("Score", 0)), 1),
+                            }
+                        )
                     phonemes.append(
                         {
                             "phoneme": p.get("Phoneme", ""),
                             "accuracy_score": round(float(ppa.get("AccuracyScore", 0)), 1),
+                            "nbest_phonemes": nbest_ph,
                         }
                     )
                 words.append(
                     {
                         "word": w.get("Word", ""),
+                        "offset_ms": offset_ms,
+                        "duration_ms": duration_ms,
                         "offset_sec": round(offset_ticks / 10_000_000.0, 3),
                         "duration_sec": round(dur_ticks / 10_000_000.0, 3),
                         "accuracy_score": round(float(wpa["AccuracyScore"]), 1)
@@ -133,6 +146,7 @@ def evaluate_pronunciation(
 
         return {
             "enabled": True,
+            "phoneme_alphabet": "IPA",
             "recognized_text": " ".join(recognized_text_parts).strip(),
             "accuracy_score": avg(acc_list),
             "fluency_score": avg(flu_list),

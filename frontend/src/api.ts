@@ -1,4 +1,11 @@
-import type { Material, MistakeStat, PracticeSession, PublicSettings } from "./types";
+import type {
+  DetectSegmentsResponse,
+  Material,
+  MistakeStat,
+  PracticeSession,
+  PublicSettings,
+  SegmentInfo,
+} from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -16,17 +23,33 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => req<{ ok: boolean; ffmpeg: boolean; plugins: PublicSettings["configured"] }>("/api/health"),
+  health: () => req<{ ok: boolean; version?: string; ffmpeg: boolean; plugins: PublicSettings["configured"] }>("/api/health"),
+
+  // Audio segment splitting
+  detectAudioSegments: (form: FormData) =>
+    req<DetectSegmentsResponse>("/api/audio/detect-segments", { method: "POST", body: form }),
 
   // Materials
   listMaterials: () => req<Material[]>("/api/materials"),
   createMaterial: (form: FormData) => req<Material>("/api/materials", { method: "POST", body: form }),
+  getMaterialSegments: (id: number) =>
+    req<{ material_id: number; total_duration: number; multi_take: boolean; segments: SegmentInfo[] }>(
+      `/api/materials/${id}/segments`
+    ),
+  cropMaterial: (id: number, start_sec: number, end_sec: number) =>
+    req<Material>(`/api/materials/${id}/crop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ start_sec, end_sec }),
+    }),
+  analyzeMaterialRef: (id: number) => req<Material>(`/api/materials/${id}/analyze-ref`, { method: "POST" }),
   deleteMaterial: (id: number) => req<{ ok: boolean }>(`/api/materials/${id}`, { method: "DELETE" }),
 
   // Sessions & Compare
   listSessions: (materialId?: number) =>
     req<PracticeSession[]>(materialId ? `/api/sessions?material_id=${materialId}` : "/api/sessions"),
   getSession: (id: number) => req<PracticeSession>(`/api/sessions/${id}`),
+  deleteSession: (id: number) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" }),
   compareAudio: (form: FormData) => req<PracticeSession>("/api/compare", { method: "POST", body: form }),
   updateSessionText: (id: number, body: { feedback_md?: string; next_story_md?: string; notes?: string }) =>
     req<PracticeSession>(`/api/sessions/${id}`, {

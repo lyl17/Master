@@ -37,6 +37,8 @@ def init_db() -> None:
                 ref_audio_file TEXT NOT NULL,
                 duration REAL NOT NULL DEFAULT 0,
                 tags TEXT NOT NULL DEFAULT '',
+                ref_words_json TEXT,
+                ref_azure_json TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -47,6 +49,7 @@ def init_db() -> None:
                 user_duration REAL NOT NULL DEFAULT 0,
                 prosody_json TEXT NOT NULL,
                 azure_json TEXT,
+                word_alignment_json TEXT,
                 top_issues_json TEXT NOT NULL,
                 feedback_md TEXT NOT NULL DEFAULT '',
                 next_story_md TEXT NOT NULL DEFAULT '',
@@ -61,6 +64,17 @@ def init_db() -> None:
             );
             """
         )
+        # Non-destructive V1.1 column migrations for existing databases
+        mat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(materials)").fetchall()}
+        if "ref_words_json" not in mat_cols:
+            conn.execute("ALTER TABLE materials ADD COLUMN ref_words_json TEXT")
+        if "ref_azure_json" not in mat_cols:
+            conn.execute("ALTER TABLE materials ADD COLUMN ref_azure_json TEXT")
+
+        sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        if "word_alignment_json" not in sess_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN word_alignment_json TEXT")
+
         conn.commit()
     finally:
         conn.close()
@@ -201,24 +215,55 @@ def get_material(material_id: int) -> dict[str, Any] | None:
         conn.close()
 
 
-def update_material(material_id: int, title: str | None = None, transcript: str | None = None, tags: str | None = None) -> dict[str, Any] | None:
+def update_material(
+    material_id: int,
+    title: str | None = None,
+    transcript: str | None = None,
+    tags: str | None = None,
+    ref_audio_file: str | None = None,
+    duration: float | None = None,
+) -> dict[str, Any] | None:
     existing = get_material(material_id)
     if not existing:
         return None
     conn = get_conn()
     try:
         conn.execute(
-            "UPDATE materials SET title=?, transcript=?, tags=? WHERE id=?",
+            "UPDATE materials SET title=?, transcript=?, tags=?, ref_audio_file=?, duration=? WHERE id=?",
             (
                 title if title is not None else existing["title"],
                 transcript if transcript is not None else existing["transcript"],
                 tags if tags is not None else existing["tags"],
+                ref_audio_file if ref_audio_file is not None else existing["ref_audio_file"],
+                duration if duration is not None else existing["duration"],
                 material_id,
             ),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM materials WHERE id=?", (material_id,)).fetchone()
         return _material_to_dict(row)
+    finally:
+        conn.close()
+
+
+def save_material_ref_cache(
+    material_id: int,
+    ref_words: list[dict[str, Any]] | None,
+    ref_azure: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE materials SET ref_words_json=?, ref_azure_json=? WHERE id=?",
+            (
+                json.dumps(ref_words, ensure_ascii=False) if ref_words is not None else None,
+                json.dumps(ref_azure, ensure_ascii=False) if ref_azure is not None else None,
+                material_id,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM materials WHERE id=?", (material_id,)).fetchone()
+        return _material_to_dict(row) if row else None
     finally:
         conn.close()
 
@@ -246,6 +291,11 @@ def delete_material(material_id: int) -> bool:
 def _material_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["ref_audio_url"] = f"/api/audio/{d['ref_audio_file']}"
+    ref_words_raw = d.pop("ref_words_json", None)
+    ref_azure_raw = d.pop("ref_azure_json", None)
+    d["ref_words"] = json.loads(ref_words_raw) if ref_words_raw else None
+    d["ref_azure"] = json.loads(ref_azure_raw) if ref_azure_raw else None
+    d["ref_prosody_cached"] = bool(d["ref_words"])
     return d
 
 
@@ -258,6 +308,7 @@ def create_session(
     prosody: dict[str, Any],
     azure: dict[str, Any] | None,
     top_issues: list[dict[str, Any]],
+    word_alignment: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     now = _now_iso()
     conn = get_conn()
@@ -266,8 +317,8 @@ def create_session(
             """
             INSERT INTO sessions (
                 material_id, user_audio_file, user_duration,
-                prosody_json, azure_json, top_issues_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                prosody_json, azure_json, word_alignment_json, top_issues_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 material_id,
@@ -275,6 +326,7 @@ def create_session(
                 user_duration,
                 json.dumps(prosody, ensure_ascii=False),
                 json.dumps(azure, ensure_ascii=False) if azure is not None else None,
+                json.dumps(word_alignment, ensure_ascii=False) if word_alignment is not None else None,
                 json.dumps(top_issues, ensure_ascii=False),
                 now,
             ),
@@ -362,6 +414,22 @@ def update_session_text(
         conn.close()
 
 
+def delete_session(session_id: int) -> bool:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT user_audio_file FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if not row:
+            return False
+        conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+        conn.commit()
+        p = AUDIO_DIR / row["user_audio_file"]
+        if p.exists():
+            p.unlink(missing_ok=True)
+        return True
+    finally:
+        conn.close()
+
+
 def get_frequent_mistakes(limit: int = 12) -> list[dict[str, Any]]:
     conn = get_conn()
     try:
@@ -405,6 +473,7 @@ def _session_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "user_duration": row["user_duration"],
         "prosody": json.loads(row["prosody_json"]),
         "azure": json.loads(row["azure_json"]) if row["azure_json"] else None,
+        "word_alignment": json.loads(row["word_alignment_json"]) if row["word_alignment_json"] else [],
         "top_issues": json.loads(row["top_issues_json"]),
         "feedback_md": row["feedback_md"],
         "next_story_md": row["next_story_md"],

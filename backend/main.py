@@ -12,21 +12,30 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from backend.core.audio_utils import convert_to_wav16k, get_audio_duration
+from backend.core.audio_utils import (
+    convert_to_wav16k,
+    detect_speech_segments,
+    get_audio_duration,
+    trim_wav_segment,
+)
 from backend.core.prompt_builder import (
     build_coaching_prompt,
     build_next_story_prompt,
     build_siyuan_markdown,
     filter_top_issues,
 )
-from backend.core.prosody_analyzer import analyze_dual_tracks
+from backend.core.prosody_analyzer import (
+    align_and_diagnose_word_prosody,
+    analyze_dual_tracks,
+    extract_word_prosody_features,
+)
 from backend.db import storage
 from backend.plugins import azure_eval, llm_client, siyuan_exporter
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT_DIR / ".env")
 
-app = FastAPI(title="English Mimic Studio API", version="0.1.0")
+app = FastAPI(title="English Mimic Studio API", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -62,12 +71,45 @@ def _save_upload_as_wav(upload: UploadFile, prefix: str) -> tuple[str, float]:
     return wav_name, duration
 
 
+def _analyze_and_cache_reference(material_id: int) -> dict[str, Any]:
+    """Run Azure word-level alignment + Parselmouth features ONCE on a reference material and cache in SQLite."""
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="材料不存在")
+
+    settings = storage.get_all_settings()
+    ref_wav = storage.AUDIO_DIR / mat["ref_audio_file"]
+    if not ref_wav.exists() or not mat.get("transcript", "").strip():
+        return mat
+
+    if not (settings.get("azure_speech_key") and settings.get("azure_speech_region")):
+        return mat
+
+    ref_azure = azure_eval.evaluate_pronunciation(
+        wav_path=ref_wav,
+        reference_text=mat["transcript"],
+        speech_key=settings["azure_speech_key"],
+        speech_region=settings["azure_speech_region"],
+    )
+    if ref_azure.get("enabled") and ref_azure.get("words"):
+        ref_words = extract_word_prosody_features(ref_wav, ref_azure["words"])
+        updated = storage.save_material_ref_cache(material_id, ref_words, ref_azure)
+        return updated or mat
+
+    return mat
+
+
 # ---- Pydantic Schemas ----
 
 class MaterialUpdate(BaseModel):
     title: str | None = None
     transcript: str | None = None
     tags: str | None = None
+
+
+class CropRequest(BaseModel):
+    start_sec: float
+    end_sec: float
 
 
 class SessionTextUpdate(BaseModel):
@@ -81,15 +123,15 @@ class SettingsUpdate(BaseModel):
 
 
 class TestConnectionRequest(BaseModel):
-    provider: str  # gemini | openai | azure | siyuan
+    provider: str
 
 
 class PromptRequest(BaseModel):
-    kind: str = "coaching"  # coaching | next_story | siyuan_md
+    kind: str = "coaching"
 
 
 class GenerateAIRequest(BaseModel):
-    kind: str = "coaching"  # coaching | next_story
+    kind: str = "coaching"
 
 
 # ---- Health & Audio Serving ----
@@ -98,6 +140,7 @@ class GenerateAIRequest(BaseModel):
 def health() -> dict[str, Any]:
     return {
         "ok": True,
+        "version": "1.1.0",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "plugins": storage.get_public_settings()["configured"],
     }
@@ -112,6 +155,36 @@ def serve_audio(filename: str) -> FileResponse:
     return FileResponse(path, media_type="audio/wav", filename=safe_name)
 
 
+# ---- V1.1 Audio Take Splitting & Pre-analysis ----
+
+@app.post("/api/audio/detect-segments")
+async def detect_audio_segments(
+    audio: UploadFile = File(...),
+    ref_duration: float = Form(0.0),
+) -> dict[str, Any]:
+    """
+    Upload a temporary audio file, detect repeated passes via silence detection
+    (>1.0s silence, >3.0s speech), and recommend the take closest to ref_duration.
+    """
+    wav_name, duration = _save_upload_as_wav(audio, prefix="tmp")
+    wav_path = storage.AUDIO_DIR / wav_name
+    segments = detect_speech_segments(wav_path, min_silence_sec=1.0, min_speech_sec=3.0)
+
+    recommended_index = 1
+    if segments and ref_duration > 0:
+        best = min(segments, key=lambda s: abs(s["duration"] - ref_duration))
+        recommended_index = best["index"]
+
+    return {
+        "audio_file": wav_name,
+        "audio_url": f"/api/audio/{wav_name}",
+        "total_duration": duration,
+        "multi_take": len(segments) > 1,
+        "segments": segments,
+        "recommended_index": recommended_index,
+    }
+
+
 # ---- Materials ----
 
 @app.get("/api/materials")
@@ -124,18 +197,37 @@ async def create_material(
     title: str = Form(...),
     transcript: str = Form(""),
     tags: str = Form(""),
+    start_sec: float = Form(-1.0),
+    end_sec: float = Form(-1.0),
     audio: UploadFile = File(...),
 ) -> dict[str, Any]:
     if not title.strip():
         raise HTTPException(status_code=400, detail="请填写材料标题")
     wav_name, duration = _save_upload_as_wav(audio, prefix="ref")
-    return storage.create_material(
+    wav_path = storage.AUDIO_DIR / wav_name
+
+    # Optional single-pass crop during creation
+    if start_sec >= 0 and end_sec > start_sec:
+        cropped_name = f"ref_{uuid.uuid4().hex[:10]}.wav"
+        cropped_path = storage.AUDIO_DIR / cropped_name
+        trim_wav_segment(wav_path, cropped_path, start_sec, end_sec)
+        wav_path.unlink(missing_ok=True)
+        wav_name = cropped_name
+        duration = get_audio_duration(cropped_path)
+
+    mat = storage.create_material(
         title=title.strip(),
         transcript=transcript.strip(),
         ref_audio_file=wav_name,
         duration=duration,
         tags=tags.strip(),
     )
+    # V1.1: One-time reference word timestamp & prosody cache if Azure is configured
+    try:
+        mat = _analyze_and_cache_reference(mat["id"])
+    except Exception:
+        pass
+    return mat
 
 
 @app.get("/api/materials/{material_id}")
@@ -148,10 +240,61 @@ def get_material(material_id: int) -> dict[str, Any]:
 
 @app.patch("/api/materials/{material_id}")
 def update_material(material_id: int, body: MaterialUpdate) -> dict[str, Any]:
+    old = storage.get_material(material_id)
+    if not old:
+        raise HTTPException(status_code=404, detail="材料不存在")
     mat = storage.update_material(material_id, body.title, body.transcript, body.tags)
+    if mat and body.transcript is not None and body.transcript.strip() != old.get("transcript", "").strip():
+        # Clear stale word cache when transcript changed
+        storage.save_material_ref_cache(material_id, None, None)
+        try:
+            mat = _analyze_and_cache_reference(material_id)
+        except Exception:
+            pass
+    return mat  # type: ignore[return-value]
+
+
+@app.get("/api/materials/{material_id}/segments")
+def get_material_segments(material_id: int) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
     if not mat:
         raise HTTPException(status_code=404, detail="材料不存在")
-    return mat
+    ref_wav = storage.AUDIO_DIR / mat["ref_audio_file"]
+    if not ref_wav.exists():
+        raise HTTPException(status_code=404, detail="参考音频文件不存在")
+    segments = detect_speech_segments(ref_wav, min_silence_sec=1.0, min_speech_sec=3.0)
+    return {"material_id": material_id, "total_duration": mat["duration"], "multi_take": len(segments) > 1, "segments": segments}
+
+
+@app.post("/api/materials/{material_id}/crop")
+def crop_material(material_id: int, body: CropRequest) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="材料不存在")
+    if body.end_sec <= body.start_sec or body.start_sec < 0:
+        raise HTTPException(status_code=400, detail="无效的裁剪时间区间")
+
+    old_wav = storage.AUDIO_DIR / mat["ref_audio_file"]
+    if not old_wav.exists():
+        raise HTTPException(status_code=404, detail="参考音频文件不存在")
+
+    new_name = f"ref_{uuid.uuid4().hex[:10]}.wav"
+    new_wav = storage.AUDIO_DIR / new_name
+    trim_wav_segment(old_wav, new_wav, body.start_sec, body.end_sec)
+    new_dur = get_audio_duration(new_wav)
+
+    storage.update_material(material_id, ref_audio_file=new_name, duration=new_dur)
+    storage.save_material_ref_cache(material_id, None, None)
+    try:
+        updated = _analyze_and_cache_reference(material_id)
+    except Exception:
+        updated = storage.get_material(material_id)
+    return updated  # type: ignore[return-value]
+
+
+@app.post("/api/materials/{material_id}/analyze-ref")
+def analyze_material_ref(material_id: int) -> dict[str, Any]:
+    return _analyze_and_cache_reference(material_id)
 
 
 @app.delete("/api/materials/{material_id}")
@@ -177,11 +320,22 @@ def get_session(session_id: int) -> dict[str, Any]:
     return s
 
 
+@app.delete("/api/sessions/{session_id}")
+def delete_session(session_id: int) -> dict[str, Any]:
+    ok = storage.delete_session(session_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="练习记录不存在")
+    return {"ok": True}
+
+
 @app.post("/api/compare")
 async def compare_recording(
     material_id: int = Form(...),
     use_azure: bool = Form(True),
-    audio: UploadFile = File(...),
+    start_sec: float = Form(-1.0),
+    end_sec: float = Form(-1.0),
+    audio_file: str = Form(""),
+    audio: UploadFile | None = File(None),
 ) -> dict[str, Any]:
     mat = storage.get_material(material_id)
     if not mat:
@@ -191,30 +345,79 @@ async def compare_recording(
     if not ref_wav.exists():
         raise HTTPException(status_code=404, detail="参考音频文件丢失")
 
-    user_wav_name, user_dur = _save_upload_as_wav(audio, prefix="usr")
-    user_wav = storage.AUDIO_DIR / user_wav_name
+    # Obtain user audio either from previously split tmp file or fresh upload
+    if audio_file:
+        src_path = storage.AUDIO_DIR / Path(audio_file).name
+        if not src_path.exists():
+            raise HTTPException(status_code=404, detail="待对比的临时录音不存在，请重新上传")
+        if start_sec >= 0 and end_sec > start_sec:
+            user_wav_name = f"usr_{uuid.uuid4().hex[:10]}.wav"
+            user_wav = storage.AUDIO_DIR / user_wav_name
+            trim_wav_segment(src_path, user_wav, start_sec, end_sec)
+            user_dur = get_audio_duration(user_wav)
+        else:
+            user_wav_name = f"usr_{uuid.uuid4().hex[:10]}.wav"
+            user_wav = storage.AUDIO_DIR / user_wav_name
+            shutil.copy2(src_path, user_wav)
+            user_dur = get_audio_duration(user_wav)
+    elif audio is not None:
+        raw_wav_name, raw_dur = _save_upload_as_wav(audio, prefix="usr")
+        raw_wav = storage.AUDIO_DIR / raw_wav_name
+        if start_sec >= 0 and end_sec > start_sec:
+            user_wav_name = f"usr_{uuid.uuid4().hex[:10]}.wav"
+            user_wav = storage.AUDIO_DIR / user_wav_name
+            trim_wav_segment(raw_wav, user_wav, start_sec, end_sec)
+            raw_wav.unlink(missing_ok=True)
+            user_dur = get_audio_duration(user_wav)
+        else:
+            user_wav_name = raw_wav_name
+            user_wav = raw_wav
+            user_dur = raw_dur
+    else:
+        raise HTTPException(status_code=400, detail="请先录制或上传模仿音频")
 
-    # 1. Pure local deterministic prosody analysis (F0 + Intensity + DTW)
+    # 1. Local prosody analysis with V1.1 duration circuit breaker [0.65x, 1.50x]
     prosody = analyze_dual_tracks(ref_wav, user_wav)
 
-    # 2. Optional Azure Speech pronunciation assessment
+    # 2. Optional Azure Speech pronunciation assessment (IPA + NBest=5 + Prosody)
     settings = storage.get_all_settings()
     azure_result: dict[str, Any] | None = None
-    if use_azure and settings.get("azure_speech_key") and settings.get("azure_speech_region"):
+    word_alignment: list[dict[str, Any]] = []
+    word_prosody_issues: list[dict[str, Any]] = []
+
+    azure_ready = bool(settings.get("azure_speech_key") and settings.get("azure_speech_region"))
+    if use_azure and azure_ready:
+        # Ensure reference word timestamps + prosody are cached ONCE
+        if not mat.get("ref_words") and mat.get("transcript", "").strip():
+            mat = _analyze_and_cache_reference(material_id)
+
         azure_result = azure_eval.evaluate_pronunciation(
             wav_path=user_wav,
             reference_text=mat["transcript"],
             speech_key=settings["azure_speech_key"],
             speech_region=settings["azure_speech_region"],
         )
+
+        # V1.1 Task 2: Word-level prosody alignment replacing blind interval alerts
+        if azure_result.get("enabled") and azure_result.get("words") and mat.get("ref_words"):
+            user_words = extract_word_prosody_features(user_wav, azure_result["words"])
+            word_alignment, word_prosody_issues = align_and_diagnose_word_prosody(
+                mat["ref_words"], user_words
+            )
     elif use_azure:
         azure_result = {
             "enabled": False,
             "reason": "未配置 Azure Speech Key，当前为纯本地韵律对比模式。",
         }
 
-    # 3. Filter Top 5 most salient issues
-    top_issues = filter_top_issues(prosody["prosody_issues"], azure_result, top_k=5)
+    # 3. V1.1 Task 3: Unified Top 5 ranking with strict deduplication
+    top_issues = filter_top_issues(
+        prosody_issues=prosody["prosody_issues"],
+        azure_result=azure_result,
+        word_alignment=word_alignment,
+        word_prosody_issues=word_prosody_issues,
+        top_k=5,
+    )
 
     return storage.create_session(
         material_id=material_id,
@@ -223,6 +426,7 @@ async def compare_recording(
         prosody=prosody,
         azure=azure_result,
         top_issues=top_issues,
+        word_alignment=word_alignment,
     )
 
 
@@ -269,6 +473,7 @@ def get_session_prompt(session_id: int, body: PromptRequest) -> dict[str, Any]:
             prosody_summary=s["prosody"]["summary"],
             top_issues=s["top_issues"],
             azure_result=s["azure"],
+            word_alignment=s.get("word_alignment"),
         )
     return {"kind": body.kind, "text": text}
 
@@ -294,6 +499,7 @@ def ai_generate(session_id: int, body: GenerateAIRequest) -> dict[str, Any]:
             prosody_summary=s["prosody"]["summary"],
             top_issues=s["top_issues"],
             azure_result=s["azure"],
+            word_alignment=s.get("word_alignment"),
         )
 
     res = llm_client.generate_text(prompt, settings)

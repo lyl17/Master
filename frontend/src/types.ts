@@ -1,3 +1,19 @@
+export interface SegmentInfo {
+  index: number;
+  start_sec: number;
+  end_sec: number;
+  duration: number;
+}
+
+export interface DetectSegmentsResponse {
+  audio_file: string;
+  audio_url: string;
+  total_duration: number;
+  multi_take: boolean;
+  segments: SegmentInfo[];
+  recommended_index: number;
+}
+
 export interface Material {
   id: number;
   title: string;
@@ -7,6 +23,7 @@ export interface Material {
   duration: number;
   tags: string;
   session_count?: number;
+  ref_prosody_cached?: boolean;
   created_at: string;
 }
 
@@ -23,6 +40,8 @@ export interface ProsodySummary {
   ref_duration: number;
   user_duration: number;
   duration_ratio: number;
+  duration_mismatch?: boolean;
+  duration_warning?: string | null;
   ref_median_f0_hz: number;
   user_median_f0_hz: number;
   ref_pitch_range_st: number;
@@ -38,13 +57,21 @@ export interface ProsodyData {
   prosody_issues: IssueItem[];
 }
 
+export interface NBestPhoneme {
+  phoneme: string;
+  score: number;
+}
+
 export interface AzurePhoneme {
   phoneme: string;
   accuracy_score: number;
+  nbest_phonemes?: NBestPhoneme[];
 }
 
 export interface AzureWord {
   word: string;
+  offset_ms?: number;
+  duration_ms?: number;
   offset_sec: number;
   duration_sec: number;
   accuracy_score: number | null;
@@ -54,6 +81,7 @@ export interface AzureWord {
 
 export interface AzureResult {
   enabled: boolean;
+  phoneme_alphabet?: string;
   reason?: string;
   recognized_text?: string;
   accuracy_score?: number | null;
@@ -63,19 +91,56 @@ export interface AzureResult {
   words?: AzureWord[];
 }
 
+export interface WordAlignmentPair {
+  word: string;
+  norm: string;
+  is_function_word: boolean;
+  ref_start_sec: number;
+  ref_end_sec: number;
+  user_start_sec: number;
+  user_end_sec: number;
+  ref_rel_db: number | null;
+  user_rel_db: number | null;
+  ref_rel_st: number | null;
+  user_rel_st: number | null;
+  ref_rel_dur: number;
+  user_rel_dur: number;
+  delta_db: number | null;
+  delta_st: number | null;
+  dur_ratio: number | null;
+  diagnosis: "over_stress" | "under_stress" | null;
+}
+
 export interface IssueItem {
   id: string;
-  source: "azure" | "prosody";
+  source: "azure" | "prosody" | "phoneme";
   category: string;
   severity: "high" | "medium" | "low";
   score: number;
   start_sec: number;
   end_sec: number;
+  user_start_sec?: number;
+  user_end_sec?: number;
   title: string;
   detail: string;
   word: string | null;
   error_type: string | null;
   accuracy_score: number | null;
+  is_reduction_hint?: boolean;
+  metrics?: {
+    delta_db?: number | null;
+    delta_st?: number | null;
+    dur_ratio?: number | null;
+    ref_rel_db?: number | null;
+    user_rel_db?: number | null;
+  };
+  phoneme_deviation?: {
+    target: string;
+    score: number;
+    actual?: string | null;
+    actual_score?: number | null;
+    nbest?: NBestPhoneme[];
+  };
 }
 
 export interface PracticeSession {
@@ -89,6 +154,7 @@ export interface PracticeSession {
   user_duration: number;
   prosody: ProsodyData;
   azure: AzureResult | null;
+  word_alignment: WordAlignmentPair[];
   top_issues: IssueItem[];
   feedback_md: string;
   next_story_md: string;

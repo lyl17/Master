@@ -1,10 +1,17 @@
 import React, { useEffect, useImperativeHandle, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
 import RegionsPlugin from "wavesurfer.js/dist/plugins/regions.esm.js";
-import { Play, Pause, Repeat, ArrowLeftRight, Gauge } from "lucide-react";
+import { Play, Pause, Square, Repeat, ArrowLeftRight, Gauge } from "lucide-react";
 
 export interface DualWaveformHandle {
   seekAndPlayRef: (startSec: number, endSec?: number) => void;
+  playABWordPair: (
+    refStart: number,
+    refEnd: number,
+    userStart: number,
+    userEnd: number,
+    contextPad?: number
+  ) => void;
   seekBoth: (timeSec: number) => void;
 }
 
@@ -23,6 +30,7 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
     const refWs = useRef<WaveSurfer | null>(null);
     const userWs = useRef<WaveSurfer | null>(null);
     const refRegions = useRef<RegionsPlugin | null>(null);
+    const userRegions = useRef<RegionsPlugin | null>(null);
 
     const [playingTrack, setPlayingTrack] = useState<"ref" | "user" | "ab" | null>(null);
     const [playbackRate, setPlaybackRate] = useState<number>(1.0);
@@ -49,15 +57,17 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
       if (!refContainer.current || !userContainer.current) return;
 
       const rPlugin = RegionsPlugin.create();
+      const uPlugin = RegionsPlugin.create();
       refRegions.current = rPlugin;
+      userRegions.current = uPlugin;
 
       const ws1 = WaveSurfer.create({
         container: refContainer.current,
-        waveColor: "rgba(34, 211, 238, 0.42)",
+        waveColor: "rgba(34, 211, 238, 0.34)",
         progressColor: "#22d3ee",
-        cursorColor: "#67e8f9",
+        cursorColor: "#a5f3fc",
         cursorWidth: 2,
-        height: 76,
+        height: 68,
         barWidth: 2,
         barGap: 2,
         barRadius: 2,
@@ -68,24 +78,24 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
       const ws2 = WaveSurfer.create({
         container: userContainer.current,
-        waveColor: "rgba(251, 191, 36, 0.42)",
+        waveColor: "rgba(251, 191, 36, 0.34)",
         progressColor: "#fbbf24",
         cursorColor: "#fde68a",
         cursorWidth: 2,
-        height: 76,
+        height: 68,
         barWidth: 2,
         barGap: 2,
         barRadius: 2,
         normalize: true,
         url: userUrl,
+        plugins: [uPlugin],
       });
 
       rPlugin.enableDragSelection({
-        color: "rgba(34, 211, 238, 0.16)",
+        color: "rgba(34, 211, 238, 0.14)",
       });
 
       rPlugin.on("region-created", (region) => {
-        // Keep only one active selection region
         rPlugin.getRegions().forEach((r) => {
           if (r.id !== region.id) r.remove();
         });
@@ -127,6 +137,87 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
       userWs.current?.setPlaybackRate(playbackRate);
     }, [playbackRate]);
 
+    const toggleTrack = (track: "ref" | "user") => {
+      clearAbTimer();
+      const target = track === "ref" ? refWs.current : userWs.current;
+      const other = track === "ref" ? userWs.current : refWs.current;
+      if (!target) return;
+
+      if (playingTrack === track) {
+        target.pause();
+        setPlayingTrack(null);
+      } else {
+        other?.pause();
+        target.play();
+        setPlayingTrack(track);
+      }
+    };
+
+    const playABSegmentPair = (rStart: number, rEnd: number, uStart: number, uEnd: number) => {
+      stopAll();
+      const ws1 = refWs.current;
+      const ws2 = userWs.current;
+      if (!ws1 || !ws2) return;
+
+      const d1 = ws1.getDuration() || refDuration || 1;
+      const d2 = ws2.getDuration() || userDuration || 1;
+
+      const rs = Math.max(0, Math.min(d1 - 0.1, rStart));
+      const re = Math.min(d1, Math.max(rs + 0.25, rEnd));
+      const us = Math.max(0, Math.min(d2 - 0.1, uStart));
+      const ue = Math.min(d2, Math.max(us + 0.25, uEnd));
+
+      refRegions.current?.clearRegions();
+      userRegions.current?.clearRegions();
+      refRegions.current?.addRegion({ start: rs, end: re, color: "rgba(34, 211, 238, 0.2)" });
+      userRegions.current?.addRegion({ start: us, end: ue, color: "rgba(251, 191, 36, 0.2)" });
+      setAbRange({ start: rs, end: re });
+
+      setPlayingTrack("ab");
+      ws1.seekTo(Math.max(0, Math.min(1, rs / d1)));
+      ws1.play();
+
+      abStopRef.current = window.setTimeout(() => {
+        ws1.pause();
+        abStopRef.current = window.setTimeout(() => {
+          ws2.seekTo(Math.max(0, Math.min(1, us / d2)));
+          ws2.play();
+          abStopRef.current = window.setTimeout(() => {
+            ws2.pause();
+            setPlayingTrack(null);
+          }, ((ue - us) / playbackRate) * 1000 + 80);
+        }, 260);
+      }, ((re - rs) / playbackRate) * 1000 + 80);
+    };
+
+    const playABCompare = () => {
+      const d1 = refWs.current?.getDuration() || refDuration || 1;
+      const d2 = userWs.current?.getDuration() || userDuration || 1;
+      const start = abRange ? abRange.start : 0;
+      const end = abRange ? Math.min(abRange.end, d1) : d1;
+      const uStart = Math.min(d2 * (start / d1), Math.max(0, d2 - 0.3));
+      const uEnd = Math.min(d2, Math.max(uStart + 0.4, d2 * (end / d1)));
+      playABSegmentPair(start, end, uStart, uEnd);
+    };
+
+    useEffect(() => {
+      const onKeyDown = (e: KeyboardEvent) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        if (e.code === "Space") {
+          e.preventDefault();
+          toggleTrack("ref");
+        } else if (e.key.toLowerCase() === "a" && !e.metaKey && !e.ctrlKey) {
+          e.preventDefault();
+          playABCompare();
+        } else if (e.key === "Escape") {
+          stopAll();
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    });
+
     useImperativeHandle(ref, () => ({
       seekAndPlayRef: (startSec: number, endSec?: number) => {
         stopAll();
@@ -153,6 +244,20 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           setPlayingTrack("ref");
         }
       },
+      playABWordPair: (
+        refStart: number,
+        refEnd: number,
+        userStart: number,
+        userEnd: number,
+        contextPad = 0.4
+      ) => {
+        playABSegmentPair(
+          refStart - contextPad,
+          refEnd + contextPad,
+          userStart - contextPad,
+          userEnd + contextPad
+        );
+      },
       seekBoth: (timeSec: number) => {
         const d1 = refWs.current?.getDuration() || refDuration || 1;
         const d2 = userWs.current?.getDuration() || userDuration || 1;
@@ -161,58 +266,9 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
       },
     }));
 
-    const toggleTrack = (track: "ref" | "user") => {
-      clearAbTimer();
-      const target = track === "ref" ? refWs.current : userWs.current;
-      const other = track === "ref" ? userWs.current : refWs.current;
-      if (!target) return;
-
-      if (playingTrack === track) {
-        target.pause();
-        setPlayingTrack(null);
-      } else {
-        other?.pause();
-        target.play();
-        setPlayingTrack(track);
-      }
-    };
-
-    const playABCompare = () => {
-      stopAll();
-      const ws1 = refWs.current;
-      const ws2 = userWs.current;
-      if (!ws1 || !ws2) return;
-
-      const d1 = ws1.getDuration() || refDuration || 1;
-      const d2 = ws2.getDuration() || userDuration || 1;
-      const start = abRange ? abRange.start : 0;
-      const end = abRange ? Math.min(abRange.end, d1) : d1;
-      const segDur = Math.max(0.4, end - start);
-
-      // Proportional range for user audio so different speaking speeds stay roughly aligned
-      const uStart = Math.min(d2 * (start / d1), Math.max(0, d2 - 0.3));
-      const uEnd = Math.min(d2, Math.max(uStart + 0.4, d2 * (end / d1)));
-      const uSegDur = uEnd - uStart;
-
-      setPlayingTrack("ab");
-      ws1.seekTo(Math.max(0, Math.min(1, start / d1)));
-      ws1.play();
-
-      abStopRef.current = window.setTimeout(() => {
-        ws1.pause();
-        abStopRef.current = window.setTimeout(() => {
-          ws2.seekTo(Math.max(0, Math.min(1, uStart / d2)));
-          ws2.play();
-          abStopRef.current = window.setTimeout(() => {
-            ws2.pause();
-            setPlayingTrack(null);
-          }, (uSegDur / playbackRate) * 1000 + 80);
-        }, 250);
-      }, (segDur / playbackRate) * 1000 + 80);
-    };
-
     const clearRegion = () => {
       refRegions.current?.clearRegions();
+      userRegions.current?.clearRegions();
       setAbRange(null);
     };
 
@@ -220,18 +276,24 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
     return (
       <div className="studio-card p-4 sm:p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">双轨联动波形工作台</h3>
-            <p className="mt-0.5 text-xs text-slate-400">
-              在参考波形上拖拽可框选任意句段，点击「A/B 交替对比」先听原声再听自己
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-100">双轨联动波形</h3>
+              <span className="hidden items-center gap-1 text-[11px] text-slate-500 sm:inline-flex">
+                <span className="kbd">Space</span> 播参考
+                <span className="kbd ml-1">A</span> A/B对比
+              </span>
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              点击原稿单词或问题卡片，双轨将精准跳转到该词前后 0.4s 上下文进行 A/B 点读
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setPlaybackRate((r) => (r === 1 ? 0.8 : r === 0.8 ? 0.7 : 1))}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500/50 hover:text-cyan-300"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-slate-200 tabular-nums transition hover:border-cyan-400/40 hover:text-cyan-300"
               title="切换倍速"
             >
               <Gauge className="h-3.5 w-3.5 text-cyan-400" />
@@ -243,19 +305,30 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
               onClick={playABCompare}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 playingTrack === "ab"
-                  ? "bg-cyan-400 text-slate-950"
-                  : "bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 hover:bg-cyan-500/25"
+                  ? "bg-cyan-400 text-slate-950 shadow-sm shadow-cyan-400/30"
+                  : "border border-cyan-400/35 bg-cyan-500/12 text-cyan-300 hover:bg-cyan-500/20"
               }`}
             >
               <ArrowLeftRight className="h-3.5 w-3.5" />
-              {abRange ? `A/B 对比 (${abRange.start.toFixed(1)}–${abRange.end.toFixed(1)}s)` : "A/B 对比整句"}
+              {abRange ? `A/B (${abRange.start.toFixed(1)}–${abRange.end.toFixed(1)}s)` : "A/B 对比"}
             </button>
+
+            {playingTrack && (
+              <button
+                type="button"
+                onClick={stopAll}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs text-slate-300 hover:bg-white/[0.08]"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                停止
+              </button>
+            )}
 
             {abRange && (
               <button
                 type="button"
                 onClick={clearRegion}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-400 hover:text-slate-200"
+                className="inline-flex items-center gap-1 rounded-lg border border-white/10 px-2.5 py-1.5 text-xs text-slate-400 hover:text-slate-200"
               >
                 <Repeat className="h-3 w-3" />
                 清除框选
@@ -264,42 +337,52 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           </div>
         </div>
 
-        <div className="space-y-3">
-          {/* Reference track */}
-          <div className="rounded-xl border border-cyan-500/20 bg-slate-950/60 p-3">
-            <div className="mb-2 flex items-center justify-between">
+        <div className="space-y-2.5">
+          <div
+            className={`studio-subcard p-3 transition ${
+              playingTrack === "ref" || playingTrack === "ab"
+                ? "border-cyan-400/45 ring-1 ring-cyan-400/20"
+                : "border-cyan-500/15"
+            }`}
+          >
+            <div className="mb-1.5 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => toggleTrack("ref")}
-                  className="flex h-7 w-7 items-center justify-center rounded-full bg-cyan-500/20 text-cyan-300 transition hover:bg-cyan-500/35"
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-cyan-400/15 text-cyan-300 transition hover:bg-cyan-400/30"
                 >
-                  {playingTrack === "ref" ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 ml-0.5" />}
+                  {playingTrack === "ref" ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
                 </button>
-                <span className="text-xs font-semibold text-cyan-300">参考原声 (Ref)</span>
+                <span className="text-[11px] font-semibold tracking-wide text-cyan-300">REF · 参考原声</span>
               </div>
-              <span className="font-mono text-xs text-slate-400">
-                {fmt(refTime)} / {fmt(refDuration)}
+              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                {fmt(refTime)} <span className="text-slate-600">/</span> {fmt(refDuration)}
               </span>
             </div>
             <div ref={refContainer} className="w-full" />
           </div>
 
-          {/* User track */}
-          <div className="rounded-xl border border-amber-500/20 bg-slate-950/60 p-3">
-            <div className="mb-2 flex items-center justify-between">
+          <div
+            className={`studio-subcard p-3 transition ${
+              playingTrack === "user" || playingTrack === "ab"
+                ? "border-amber-400/45 ring-1 ring-amber-400/20"
+                : "border-amber-500/15"
+            }`}
+          >
+            <div className="mb-1.5 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => toggleTrack("user")}
-                  className="flex h-7 w-7 items-center justify-center rounded-full bg-amber-500/20 text-amber-300 transition hover:bg-amber-500/35"
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-amber-400/15 text-amber-300 transition hover:bg-amber-400/30"
                 >
-                  {playingTrack === "user" ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 ml-0.5" />}
+                  {playingTrack === "user" ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
                 </button>
-                <span className="text-xs font-semibold text-amber-300">我的模仿 (Mine)</span>
+                <span className="text-[11px] font-semibold tracking-wide text-amber-300">MINE · 我的模仿</span>
               </div>
-              <span className="font-mono text-xs text-slate-400">
-                {fmt(userTime)} / {fmt(userDuration)}
+              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                {fmt(userTime)} <span className="text-slate-600">/</span> {fmt(userDuration)}
               </span>
             </div>
             <div ref={userContainer} className="w-full" />
