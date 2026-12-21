@@ -130,6 +130,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [activeGuide, setActiveGuide] = useState<StudyGuide | null>(null);
   const [guideLoading, setGuideLoading] = useState(false);
   const [guideAiLoading, setGuideAiLoading] = useState(false);
+  const [showProsodyCurve, setShowProsodyCurve] = useState(false);
   const [refTranscriptEdited, setRefTranscriptEdited] = useState<boolean>(false);
   const [detectingRef, setDetectingRef] = useState(false);
   const [transcribingRef, setTranscribingRef] = useState(false);
@@ -2587,11 +2588,51 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               onTightLoopChange={setTightLoopActive}
             />
 
-            <ProsodyChart
-              prosody={activeSession.prosody}
-              playheadSec={playheadSec}
-              onSelectTime={(t) => waveformRef.current?.seekBoth(t)}
-            />
+            <div className="studio-card overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowProsodyCurve((v) => !v)}
+                className="flex w-full flex-wrap items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-50/70"
+              >
+                <div className="flex flex-wrap items-center gap-3 text-[11.5px]">
+                  <span className="text-xs font-semibold text-slate-800">韵律速览</span>
+                  <span className="font-mono text-slate-600 tabular-nums">
+                    语速 <strong className="text-slate-900">{activeSession.prosody.summary.duration_ratio?.toFixed(2) ?? "-"}x</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-mono text-slate-600 tabular-nums">
+                    起伏{" "}
+                    <strong className="text-sky-700">{activeSession.prosody.summary.ref_pitch_range_st?.toFixed(1) ?? "-"}</strong>
+                    {" vs "}
+                    <strong className="text-amber-700">{activeSession.prosody.summary.user_pitch_range_st?.toFixed(1) ?? "-"}</strong> st
+                    {activeSession.prosody.summary.ref_pitch_range_st &&
+                      activeSession.prosody.summary.user_pitch_range_st &&
+                      activeSession.prosody.summary.user_pitch_range_st < activeSession.prosody.summary.ref_pitch_range_st * 0.65 && (
+                        <span className="ml-0.5 rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-700 ring-1 ring-amber-200">
+                          偏平
+                        </span>
+                      )}
+                  </span>
+                  {activeSession.prosody.summary.pitch_mae_st !== null && activeSession.prosody.summary.pitch_mae_st !== undefined && (
+                    <span className="font-mono text-slate-600 tabular-nums">
+                      偏差 <strong className="text-slate-800">{activeSession.prosody.summary.pitch_mae_st.toFixed(1)}</strong> st
+                    </span>
+                  )}
+                </div>
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                  {showProsodyCurve ? "收起音高曲线" : "展开音高曲线（调试参考）"}
+                  {showProsodyCurve ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                </span>
+              </button>
+              {showProsodyCurve && (
+                <div className="border-t border-slate-100">
+                  <ProsodyChart
+                    prosody={activeSession.prosody}
+                    playheadSec={playheadSec}
+                    onSelectTime={(t) => waveformRef.current?.seekBoth(t)}
+                  />
+                </div>
+              )}
+            </div>
           </div>
 
           {/* RIGHT STICKY INSPECTOR RAIL */}

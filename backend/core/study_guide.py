@@ -527,6 +527,13 @@ def generate_ai_reading_guide(
         try:
             obj = json.loads(candidate)
             if isinstance(obj, dict):
+                # Normalize focus_words IPA using authoritative local CMUdict
+                if isinstance(obj.get("focus_words"), list):
+                    for fw in obj["focus_words"]:
+                        if isinstance(fw, dict) and fw.get("word"):
+                            c_ipa = word_to_ipa(str(fw["word"]))
+                            if c_ipa:
+                                fw["ipa"] = f"/{c_ipa}/"
                 parsed = obj
         except Exception:
             parsed = None
