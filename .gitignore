@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+backend/.venv/
+
+# Env & secrets
+.env
+*.local.env
+
+# Local data & audio
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.wav
+*.mp3
+*.m4a
+*.webm
+*.ogg
+!tests/golden_set/.gitkeep
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

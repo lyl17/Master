@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/audiorecorder.tsx","./src/components/dualwaveform.tsx","./src/components/prosodychart.tsx","./src/pages/librarypage.tsx","./src/pages/settingspage.tsx","./src/pages/studiopage.tsx"],"version":"5.9.3"}

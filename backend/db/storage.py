@@ -1,0 +1,413 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+DATA_DIR = ROOT_DIR / "data"
+AUDIO_DIR = DATA_DIR / "audio"
+DB_PATH = DATA_DIR / "studio.db"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def get_conn() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    conn = get_conn()
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS materials (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                transcript TEXT NOT NULL DEFAULT '',
+                ref_audio_file TEXT NOT NULL,
+                duration REAL NOT NULL DEFAULT 0,
+                tags TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                material_id INTEGER NOT NULL,
+                user_audio_file TEXT NOT NULL,
+                user_duration REAL NOT NULL DEFAULT 0,
+                prosody_json TEXT NOT NULL,
+                azure_json TEXT,
+                top_issues_json TEXT NOT NULL,
+                feedback_md TEXT NOT NULL DEFAULT '',
+                next_story_md TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (material_id) REFERENCES materials(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---- Settings helpers ----
+
+SETTING_ENV_MAP = {
+    "gemini_api_key": "GEMINI_API_KEY",
+    "gemini_model": "GEMINI_MODEL",
+    "openai_api_key": "OPENAI_API_KEY",
+    "openai_base_url": "OPENAI_BASE_URL",
+    "openai_model": "OPENAI_MODEL",
+    "llm_provider": "LLM_PROVIDER",
+    "azure_speech_key": "AZURE_SPEECH_KEY",
+    "azure_speech_region": "AZURE_SPEECH_REGION",
+    "siyuan_url": "SIYUAN_URL",
+    "siyuan_token": "SIYUAN_TOKEN",
+    "siyuan_notebook_id": "SIYUAN_NOTEBOOK_ID",
+}
+
+SETTING_DEFAULTS = {
+    "llm_provider": "gemini",
+    "gemini_model": "gemini-2.5-flash",
+    "openai_base_url": "https://api.openai.com/v1",
+    "openai_model": "gpt-4o-mini",
+    "azure_speech_region": "eastus",
+    "siyuan_url": "http://127.0.0.1:6806",
+}
+
+
+def get_all_settings() -> dict[str, str]:
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        stored = {r["key"]: r["value"] for r in rows}
+    finally:
+        conn.close()
+
+    result: dict[str, str] = {}
+    for key, env_name in SETTING_ENV_MAP.items():
+        val = stored.get(key)
+        if val is None or val == "":
+            val = os.getenv(env_name, SETTING_DEFAULTS.get(key, ""))
+        result[key] = val
+    return result
+
+
+def get_public_settings() -> dict[str, Any]:
+    """Return settings with secrets masked so frontend can show configured status safely."""
+    raw = get_all_settings()
+    secret_keys = {"gemini_api_key", "openai_api_key", "azure_speech_key", "siyuan_token"}
+    masked: dict[str, Any] = {}
+    status: dict[str, bool] = {}
+    for k, v in raw.items():
+        if k in secret_keys:
+            status[k] = bool(v)
+            masked[k] = (f"{v[:4]}••••{v[-4:]}" if len(v) > 10 else "••••") if v else ""
+        else:
+            masked[k] = v
+
+    return {
+        "values": masked,
+        "configured": {
+            "gemini": bool(raw.get("gemini_api_key")),
+            "openai": bool(raw.get("openai_api_key")),
+            "azure": bool(raw.get("azure_speech_key") and raw.get("azure_speech_region")),
+            "siyuan": bool(raw.get("siyuan_url") and raw.get("siyuan_token")),
+            "llm_any": bool(raw.get("gemini_api_key") or raw.get("openai_api_key")),
+        },
+        "secret_set": status,
+    }
+
+
+def save_settings(updates: dict[str, str]) -> dict[str, Any]:
+    secret_keys = {"gemini_api_key", "openai_api_key", "azure_speech_key", "siyuan_token"}
+    conn = get_conn()
+    try:
+        for k, v in updates.items():
+            if k not in SETTING_ENV_MAP:
+                continue
+            # Do not overwrite real secret with masked placeholder
+            if k in secret_keys and "••••" in v:
+                continue
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (k, v.strip()),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return get_public_settings()
+
+
+# ---- Materials CRUD ----
+
+def create_material(title: str, transcript: str, ref_audio_file: str, duration: float, tags: str = "") -> dict[str, Any]:
+    now = _now_iso()
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO materials (title, transcript, ref_audio_file, duration, tags, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (title, transcript, ref_audio_file, duration, tags, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM materials WHERE id=?", (cur.lastrowid,)).fetchone()
+        return _material_to_dict(row)
+    finally:
+        conn.close()
+
+
+def list_materials() -> list[dict[str, Any]]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.*, COUNT(s.id) AS session_count
+            FROM materials m
+            LEFT JOIN sessions s ON s.material_id = m.id
+            GROUP BY m.id
+            ORDER BY m.created_at DESC, m.id DESC
+            """
+        ).fetchall()
+        return [_material_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_material(material_id: int) -> dict[str, Any] | None:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM materials WHERE id=?", (material_id,)).fetchone()
+        return _material_to_dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def update_material(material_id: int, title: str | None = None, transcript: str | None = None, tags: str | None = None) -> dict[str, Any] | None:
+    existing = get_material(material_id)
+    if not existing:
+        return None
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE materials SET title=?, transcript=?, tags=? WHERE id=?",
+            (
+                title if title is not None else existing["title"],
+                transcript if transcript is not None else existing["transcript"],
+                tags if tags is not None else existing["tags"],
+                material_id,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM materials WHERE id=?", (material_id,)).fetchone()
+        return _material_to_dict(row)
+    finally:
+        conn.close()
+
+
+def delete_material(material_id: int) -> bool:
+    conn = get_conn()
+    try:
+        mat = conn.execute("SELECT ref_audio_file FROM materials WHERE id=?", (material_id,)).fetchone()
+        if not mat:
+            return False
+        sess_rows = conn.execute("SELECT user_audio_file FROM sessions WHERE material_id=?", (material_id,)).fetchall()
+        conn.execute("DELETE FROM sessions WHERE material_id=?", (material_id,))
+        conn.execute("DELETE FROM materials WHERE id=?", (material_id,))
+        conn.commit()
+
+        for fname in [mat["ref_audio_file"], *[r["user_audio_file"] for r in sess_rows]]:
+            p = AUDIO_DIR / fname
+            if p.exists():
+                p.unlink(missing_ok=True)
+        return True
+    finally:
+        conn.close()
+
+
+def _material_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["ref_audio_url"] = f"/api/audio/{d['ref_audio_file']}"
+    return d
+
+
+# ---- Sessions CRUD ----
+
+def create_session(
+    material_id: int,
+    user_audio_file: str,
+    user_duration: float,
+    prosody: dict[str, Any],
+    azure: dict[str, Any] | None,
+    top_issues: list[dict[str, Any]],
+) -> dict[str, Any]:
+    now = _now_iso()
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO sessions (
+                material_id, user_audio_file, user_duration,
+                prosody_json, azure_json, top_issues_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                material_id,
+                user_audio_file,
+                user_duration,
+                json.dumps(prosody, ensure_ascii=False),
+                json.dumps(azure, ensure_ascii=False) if azure is not None else None,
+                json.dumps(top_issues, ensure_ascii=False),
+                now,
+            ),
+        )
+        conn.commit()
+        return get_session(int(cur.lastrowid))  # type: ignore[return-value]
+    finally:
+        conn.close()
+
+
+def get_session(session_id: int) -> dict[str, Any] | None:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT s.*, m.title AS material_title, m.transcript AS material_transcript,
+                   m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration
+            FROM sessions s
+            JOIN materials m ON m.id = s.material_id
+            WHERE s.id=?
+            """,
+            (session_id,),
+        ).fetchone()
+        return _session_to_dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_sessions(material_id: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    conn = get_conn()
+    try:
+        if material_id is not None:
+            rows = conn.execute(
+                """
+                SELECT s.*, m.title AS material_title, m.transcript AS material_transcript,
+                       m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration
+                FROM sessions s
+                JOIN materials m ON m.id = s.material_id
+                WHERE s.material_id=?
+                ORDER BY s.created_at DESC, s.id DESC
+                LIMIT ?
+                """,
+                (material_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT s.*, m.title AS material_title, m.transcript AS material_transcript,
+                       m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration
+                FROM sessions s
+                JOIN materials m ON m.id = s.material_id
+                ORDER BY s.created_at DESC, s.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [_session_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_session_text(
+    session_id: int,
+    feedback_md: str | None = None,
+    next_story_md: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any] | None:
+    existing = get_session(session_id)
+    if not existing:
+        return None
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE sessions SET feedback_md=?, next_story_md=?, notes=? WHERE id=?",
+            (
+                feedback_md if feedback_md is not None else existing["feedback_md"],
+                next_story_md if next_story_md is not None else existing["next_story_md"],
+                notes if notes is not None else existing["notes"],
+                session_id,
+            ),
+        )
+        conn.commit()
+        return get_session(session_id)
+    finally:
+        conn.close()
+
+
+def get_frequent_mistakes(limit: int = 12) -> list[dict[str, Any]]:
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT top_issues_json FROM sessions ORDER BY created_at DESC LIMIT 40").fetchall()
+    finally:
+        conn.close()
+
+    counter: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        try:
+            issues = json.loads(r["top_issues_json"])
+        except Exception:
+            continue
+        for item in issues:
+            key = item.get("word") or item.get("title") or ""
+            if not key:
+                continue
+            if key not in counter:
+                counter[key] = {
+                    "label": key,
+                    "category": item.get("category", "prosody"),
+                    "source": item.get("source", "prosody"),
+                    "count": 0,
+                    "sample_detail": item.get("detail", ""),
+                }
+            counter[key]["count"] += 1
+
+    ranked = sorted(counter.values(), key=lambda x: x["count"], reverse=True)
+    return ranked[:limit]
+
+
+def _session_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "material_id": row["material_id"],
+        "material_title": row["material_title"],
+        "material_transcript": row["material_transcript"],
+        "ref_audio_url": f"/api/audio/{row['ref_audio_file']}",
+        "ref_duration": row["ref_duration"],
+        "user_audio_url": f"/api/audio/{row['user_audio_file']}",
+        "user_duration": row["user_duration"],
+        "prosody": json.loads(row["prosody_json"]),
+        "azure": json.loads(row["azure_json"]) if row["azure_json"] else None,
+        "top_issues": json.loads(row["top_issues_json"]),
+        "feedback_md": row["feedback_md"],
+        "next_story_md": row["next_story_md"],
+        "notes": row["notes"],
+        "created_at": row["created_at"],
+    }

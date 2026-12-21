@@ -1,0 +1,79 @@
+import type { Material, MistakeStat, PracticeSession, PublicSettings } from "./types";
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let msg = `请求失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = data.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  health: () => req<{ ok: boolean; ffmpeg: boolean; plugins: PublicSettings["configured"] }>("/api/health"),
+
+  // Materials
+  listMaterials: () => req<Material[]>("/api/materials"),
+  createMaterial: (form: FormData) => req<Material>("/api/materials", { method: "POST", body: form }),
+  deleteMaterial: (id: number) => req<{ ok: boolean }>(`/api/materials/${id}`, { method: "DELETE" }),
+
+  // Sessions & Compare
+  listSessions: (materialId?: number) =>
+    req<PracticeSession[]>(materialId ? `/api/sessions?material_id=${materialId}` : "/api/sessions"),
+  getSession: (id: number) => req<PracticeSession>(`/api/sessions/${id}`),
+  compareAudio: (form: FormData) => req<PracticeSession>("/api/compare", { method: "POST", body: form }),
+  updateSessionText: (id: number, body: { feedback_md?: string; next_story_md?: string; notes?: string }) =>
+    req<PracticeSession>(`/api/sessions/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  // Prompt & AI
+  getPrompt: (sessionId: number, kind: "coaching" | "next_story" | "siyuan_md") =>
+    req<{ kind: string; text: string }>(`/api/sessions/${sessionId}/prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind }),
+    }),
+  aiGenerate: (sessionId: number, kind: "coaching" | "next_story") =>
+    req<{ ok: boolean; provider: string; model: string; text: string; session: PracticeSession }>(
+      `/api/sessions/${sessionId}/ai-generate`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind }),
+      }
+    ),
+  pushSiYuan: (sessionId: number) =>
+    req<{ ok: boolean; message: string; doc_id?: string }>(`/api/sessions/${sessionId}/push-siyuan`, {
+      method: "POST",
+    }),
+
+  // Mistakes
+  listMistakes: () => req<MistakeStat[]>("/api/mistakes"),
+
+  // Settings
+  getSettings: () => req<PublicSettings>("/api/settings"),
+  saveSettings: (values: Record<string, string>) =>
+    req<PublicSettings>("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values }),
+    }),
+  testConnection: (provider: "gemini" | "openai" | "azure" | "siyuan") =>
+    req<{ ok: boolean; message: string; notebooks?: { id: string; name: string; closed: boolean }[] }>(
+      "/api/settings/test",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider }),
+      }
+    ),
+};
