@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Save, CheckCircle2, XCircle, Loader2, PlugZap, Sparkles, Mic2, BookText } from "lucide-react";
+import { Save, CheckCircle2, XCircle, Loader2, PlugZap, Sparkles, Mic2, BookText, FileText } from "lucide-react";
 import { api } from "../api";
 import type { PublicSettings } from "../types";
 
@@ -36,10 +36,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
     }
   };
 
-  const handleTest = async (provider: "gemini" | "openai" | "azure" | "siyuan") => {
+  const handleTest = async (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan") => {
     setTesting(provider);
     try {
-      // Auto-save first so test uses latest typed values
       const updated = await api.saveSettings(form);
       onUpdated(updated);
       const res = await api.testConnection(provider);
@@ -60,7 +59,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
   const renderBadge = (ok?: boolean) => (
     <span
       className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-        ok ? "bg-emerald-500/15 text-emerald-300" : "bg-slate-800 text-slate-400"
+        ok ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200" : "bg-slate-100 text-slate-500"
       }`}
     >
       {ok ? "已配置" : "未启用（可选）"}
@@ -73,7 +72,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
     return (
       <div
         className={`mt-2 flex items-start gap-2 rounded-lg px-3 py-2 text-xs ${
-          r.ok ? "bg-emerald-500/10 text-emerald-300" : "bg-rose-500/10 text-rose-300"
+          r.ok
+            ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+            : "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
         }`}
       >
         {r.ok ? <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
@@ -86,8 +87,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-slate-100">插件配置中心</h2>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <h2 className="text-base font-semibold text-slate-900">插件配置中心</h2>
+          <p className="mt-0.5 text-xs text-slate-500">
             所有外部能力均为可选插拔模块，不填任何 Key 也能完整使用纯本地双轨对比 + 网页大模型复制桥接。配置保存在本机 SQLite。
           </p>
         </div>
@@ -95,7 +96,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
           type="button"
           onClick={handleSave}
           disabled={saving}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-50"
         >
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : savedNotice ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Save className="h-3.5 w-3.5" />}
           {savedNotice ? "已保存" : "保存全部配置"}
@@ -106,22 +107,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       <div className="studio-card p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-500/15 text-violet-300">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-50 text-violet-600 ring-1 ring-violet-200">
               <Mic2 className="h-4 w-4" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-slate-100">Azure Speech 音素与漏词评估</h3>
+                <h3 className="text-sm font-semibold text-slate-900">Azure Speech 音素与漏词评估</h3>
                 {renderBadge(settings?.configured.azure)}
               </div>
-              <p className="text-xs text-slate-400">F0 免费层每月 5 小时免费额度，解锁词级时间戳、漏词检测、音素打分</p>
+              <p className="text-xs text-slate-500">F0 免费层每月 5 小时免费额度，解锁词级时间戳、漏词检测、IPA NBest 音素打分</p>
             </div>
           </div>
           <button
             type="button"
             disabled={testing === "azure"}
             onClick={() => handleTest("azure")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-violet-400/50 hover:text-violet-300"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-violet-300 hover:text-violet-700"
           >
             {testing === "azure" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
             测试连通性
@@ -130,7 +131,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
 
         <div className="grid gap-3 sm:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs text-slate-400">Speech Key（密钥 1 或密钥 2）</label>
+            <label className="mb-1 block text-xs text-slate-600">Speech Key（密钥 1 或密钥 2）</label>
             <input
               type="password"
               value={form.azure_speech_key ?? ""}
@@ -140,7 +141,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs text-slate-400">Region（位置/区域，如 eastus / eastasia / westus2）</label>
+            <label className="mb-1 block text-xs text-slate-600">Region（位置/区域，如 eastus / eastasia / westus2）</label>
             <input
               type="text"
               value={form.azure_speech_region ?? "eastus"}
@@ -153,19 +154,72 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
         {renderTestMsg("azure")}
       </div>
 
+      {/* Groq Whisper ASR Card */}
+      <div className="studio-card p-5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600 ring-1 ring-emerald-200">
+              <FileText className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">Groq Whisper 免费英文转写</h3>
+                {renderBadge(settings?.configured.groq)}
+              </div>
+              <p className="text-xs text-slate-500">
+                导入参考音频时一键自动识别英文原稿（不消耗 Azure 额度），前往 console.groq.com 免费获取 Key
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={testing === "groq"}
+            onClick={() => handleTest("groq")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-emerald-300 hover:text-emerald-700"
+          >
+            {testing === "groq" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
+            测试连通性
+          </button>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs text-slate-600">Groq API Key</label>
+            <input
+              type="password"
+              value={form.groq_api_key ?? ""}
+              onChange={(e) => setField("groq_api_key", e.target.value)}
+              placeholder="gsk_..."
+              className="studio-input w-full px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-600">Whisper 模型</label>
+            <input
+              type="text"
+              value={form.groq_model ?? "whisper-large-v3-turbo"}
+              onChange={(e) => setField("groq_model", e.target.value)}
+              placeholder="whisper-large-v3-turbo"
+              className="studio-input w-full px-3 py-2 text-sm"
+            />
+          </div>
+        </div>
+        {renderTestMsg("groq")}
+      </div>
+
       {/* AI LLM Card */}
       <div className="studio-card p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-300">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-50 text-sky-600 ring-1 ring-sky-200">
               <Sparkles className="h-4 w-4" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-slate-100">大模型 API 直连（可选，解锁一键生成）</h3>
+                <h3 className="text-sm font-semibold text-slate-900">大模型 API 直连（可选，解锁一键生成）</h3>
                 {renderBadge(settings?.configured.llm_any)}
               </div>
-              <p className="text-xs text-slate-400">支持 Google Gemini 官方 SDK 与任意 OpenAI 兼容接口</p>
+              <p className="text-xs text-slate-500">支持 Google Gemini 官方 SDK 与任意 OpenAI 兼容接口</p>
             </div>
           </div>
           <select
@@ -179,14 +233,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
         </div>
 
         <div className="grid gap-4 md:grid-cols-2">
-          <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3.5">
+          <div className="studio-subcard p-3.5">
             <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-semibold text-cyan-300">Google Gemini</span>
+              <span className="text-xs font-semibold text-sky-700">Google Gemini</span>
               <button
                 type="button"
                 disabled={testing === "gemini"}
                 onClick={() => handleTest("gemini")}
-                className="text-[11px] text-slate-300 underline hover:text-cyan-300"
+                className="text-[11px] font-medium text-slate-600 underline hover:text-sky-700"
               >
                 {testing === "gemini" ? "测试中..." : "测试 Gemini"}
               </button>
@@ -208,14 +262,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
             {renderTestMsg("gemini")}
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3.5">
+          <div className="studio-subcard p-3.5">
             <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-semibold text-emerald-300">OpenAI 兼容接口</span>
+              <span className="text-xs font-semibold text-emerald-700">OpenAI 兼容接口</span>
               <button
                 type="button"
                 disabled={testing === "openai"}
                 onClick={() => handleTest("openai")}
-                className="text-[11px] text-slate-300 underline hover:text-emerald-300"
+                className="text-[11px] font-medium text-slate-600 underline hover:text-emerald-700"
               >
                 {testing === "openai" ? "测试中..." : "测试兼容接口"}
               </button>
@@ -250,22 +304,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       <div className="studio-card p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 text-amber-300">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-50 text-amber-600 ring-1 ring-amber-200">
               <BookText className="h-4 w-4" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-slate-100">思源笔记 (SiYuan Note) 导出</h3>
+                <h3 className="text-sm font-semibold text-slate-900">思源笔记 (SiYuan Note) 导出</h3>
                 {renderBadge(settings?.configured.siyuan)}
               </div>
-              <p className="text-xs text-slate-400">测试连接后可自动拉取你的笔记本列表，一键写入复盘文档</p>
+              <p className="text-xs text-slate-500">测试连接后可自动拉取你的笔记本列表，一键写入复盘文档</p>
             </div>
           </div>
           <button
             type="button"
             disabled={testing === "siyuan"}
             onClick={() => handleTest("siyuan")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-amber-400/50 hover:text-amber-300"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-amber-300 hover:text-amber-700"
           >
             {testing === "siyuan" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
             测试并获取笔记本
@@ -274,7 +328,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
 
         <div className="grid gap-3 sm:grid-cols-3">
           <div>
-            <label className="mb-1 block text-xs text-slate-400">本地服务地址</label>
+            <label className="mb-1 block text-xs text-slate-600">本地服务地址</label>
             <input
               type="text"
               value={form.siyuan_url ?? "http://127.0.0.1:6806"}
@@ -283,7 +337,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs text-slate-400">API Token</label>
+            <label className="mb-1 block text-xs text-slate-600">API Token</label>
             <input
               type="password"
               value={form.siyuan_token ?? ""}
@@ -293,7 +347,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs text-slate-400">目标笔记本 ID</label>
+            <label className="mb-1 block text-xs text-slate-600">目标笔记本 ID</label>
             {notebooks.length > 0 ? (
               <select
                 value={form.siyuan_notebook_id ?? ""}

@@ -1,47 +1,133 @@
 # English Mimic Studio · 个人英语模仿与纠音工作台
 
-围绕**「降低模仿阻力 + 提高自我排雷效率」**打造的本地英语模仿与纠音系统：
-- **100% 本地确定性声学对比**：FFmpeg 统一转码 + Parselmouth 归一化音高（F0 半音）/ 响度曲线 + **DTW 动态时间规整对齐开关**
-- **双轨联动波形**：WaveSurfer.js 框选句段、0.7x/0.8x/1.0x 变速、**A/B 交替对比**
-- **浏览器直接录音**：内置 `MediaRecorder` 录音按钮，无需切软件
-- **双轨 AI 模式**：默认零 API（一键复制 Prompt 给网页版 Gemini / GPT + 回填保存）；可选填入 Gemini / OpenAI 兼容 Key 解锁一键生成
-- **全模块可插拔**：Azure Speech F0 免费音素打分、思源笔记本地 HTTP API 导出均优雅降级，缺哪个都不阻塞
+围绕 **「降低模仿阻力 + 提高自我排雷效率」** 打造的本地英语模仿与纠音系统（V1.1），采用 **Daylight Studio 明亮主题**、**双轨 AI 共存** 与 **全模块可插拔** 架构。
 
 ---
 
-## 一键启动
+## 核心特性
+
+### 1. 声学与对齐引擎（V1.1）
+- **单遍对齐与静音自动拆遍**：
+  - 用户录音/上传后自动执行静音检测（连续静音 > 1.0s 且有效语音 > 3.0s），出现多遍复述时提供 **「第 1 遍 / 第 2 遍」切换 + ▶ 试听**，默认选中与参考时长最接近的一遍。
+  - **时长异常熔断保护**：单遍时长比例超出 `0.65x ~ 1.50x` 时自动熔断全局 DTW 曲线并提示截取单遍。
+- **词级韵律精准对齐**（替代盲区间告警）：
+  - 参考音频导入/裁剪后**一次性缓存** Azure 词级时间戳与 Parselmouth 词级特征（`rel_db`、`rel_st`、`rel_dur`）到 SQLite，后续练习不再重复消耗 Azure 额度。
+  - 基于 `difflib.SequenceMatcher` 对齐双方单词，精准诊断 **重读过度 / 弱读不够** 与 **重音不够突出**（附 `delta_db`、`delta_st`、`dur_ratio`）。
+- **IPA 音素与 `NBestPhonemes` 微偏检测**：
+  - 启用 Azure `PhonemeAlphabet=IPA`、`NBestPhonemeCount=5`、`EnableMiscue=True`、`EnableProsodyAssessment=True`。
+  - 即使单词总分及格（≥ 75），仍深挖得分 < 72 或 `NBestPhonemes[0]` 偏离目标的元音（例如 `/æ/ → 偏近 /ɪ/`）。
+- **Top 5 融合排序与严格去重**：按 `(单词小写, 问题类别)` 去重且同一单词不重复占位，并自动识别美音常见弱读词（如 `towards`、`gonna`）。
+- **DTW 自适应时间规整曲线**：保留 F0（半音）与相对响度（dB）双轨叠加图，支持原始时间轴 / DTW 对齐切换与 **播放头实时同步**。
+
+### 2. 高效 Studio 前端体验
+- **宽屏左右分栏工作台**：左侧主区（对照原稿 + 音素详情条 + 双轨波形 + 音高曲线），右侧粘性栏 Tab 切换 **Top 5 问题 / AI 点评 / 微故事**。
+- **双向联动 & ±0.4s 精准 A/B 点读**：点击原稿单词或 Top 5 卡片，双向同步高亮、展开音素与重音差值，并在参考与用户双轨各自跳转前后 **0.4 秒上下文** 进行 A/B 对比播放。
+- **内置录音实时音量条**：`MediaRecorder` + 14 段实时麦克风电平指示条。
+- **可视化波形裁剪器**：「材料与记录」支持在迷你波形上拖拽选区并试听选区，一键裁剪单遍参考音频。
+- **全键盘快捷键**：
+  | 快捷键 | 功能 |
+  | :--- | :--- |
+  | `Space` | 播放 / 暂停参考原声 (Ref) |
+  | `Shift + Space` | 播放 / 暂停我的模仿 (Mine) |
+  | `A` | A/B 交替对比当前选区 / 整句 |
+  | `1` – `5` | 精准 A/B 点读 Top 5 对应问题 |
+  | `Esc` | 停止所有播放 |
+
+### 3. 双轨 AI 与可插拔外部能力
+所有外部服务均为**可选插件**，配置保存在本机 SQLite（`data/studio.db`，已被 `.gitignore` 忽略），缺哪个都不阻塞使用：
+
+- **Groq Whisper 免费英文转写**：导入参考音频时一键自动识别英文原稿（`whisper-large-v3-turbo`），**不消耗 Azure 额度**。
+- **Azure Speech F0**：音素/漏词/韵律/词级时间戳打分（每月 5 小时免费）。
+- **AI 纠音复盘（双轨共存）**：
+  - 默认零 API：一键复制内嵌 **JSON 声学证据载荷**（含 `delta_db` / `delta_st` / `dur_ratio` 与 `azure_nbest_phonemes`）的 Prompt 给网页版 Gemini / ChatGPT，再粘贴回填保存。
+  - 可选 API 直连：填入 `GEMINI_API_KEY`（`google-genai`）或 OpenAI 兼容接口后解锁一键生成点评与 30 秒定制微故事。
+- **思源笔记 (SiYuan Note)**：支持一键复制思源格式 Markdown，或填入本地 Token 直推文档。
+
+---
+
+## 目录结构
+
+```text
+.
+├── .env.example                    # 所有外部 API Key 均为可选配置
+├── start.sh                        # 前后端一键启动脚本
+├── backend/
+│   ├── main.py                     # FastAPI 主入口（28 个路由）
+│   ├── requirements.txt
+│   ├── core/
+│   │   ├── audio_utils.py          # FFmpeg 转码、精准裁剪、静音拆遍
+│   │   ├── prosody_analyzer.py     # Parselmouth 词级韵律特征、词对齐、自适应 DTW 与熔断
+│   │   └── prompt_builder.py       # 元音微偏检测、Top 5 去重、JSON 诊断 Prompt & 思源 MD
+│   ├── plugins/
+│   │   ├── azure_eval.py           # [可选] Azure Speech IPA + NBest=5 + 韵律评估
+│   │   ├── groq_asr.py             # [可选] Groq Whisper 免费高速英文转写
+│   │   ├── llm_client.py           # [可选] Gemini / OpenAI 兼容直连
+│   │   ├── siyuan_exporter.py      # [可选] 思源笔记本地 HTTP API 导出器
+│   │   └── voice_generator.py      # [可选] 语音生成/转换扩展接口
+│   └── db/
+│       └── storage.py              # SQLite 持久化与无损迁移（含参考词级缓存）
+├── frontend/                       # React + Vite + Tailwind + WaveSurfer.js + Recharts
+│   └── src/
+│       ├── pages/
+│       │   ├── StudioPage.tsx      # 宽屏双栏对比工作台
+│       │   ├── LibraryPage.tsx     # 材料库、可视化裁剪、历史记录与高频错题
+│       │   └── SettingsPage.tsx    # 统一插件配置中心（含连通性测试）
+│       └── components/
+│           ├── AudioRecorder.tsx   # 麦克风录音 + 实时音量条
+│           ├── DualWaveform.tsx    # 双轨联动波形 + ±0.4s A/B 点读 + 快捷键
+│           ├── MiniCropWaveform.tsx# 迷你波形选区裁剪与试听
+│           └── ProsodyChart.tsx    # 音高/响度曲线 + DTW + 熔断提示 + 同步播放头
+└── tests/golden_set/               # 黄金测试集占位目录
+```
+
+---
+
+## 快速启动
+
+环境要求：**macOS / Linux**、**Python 3.11**（推荐，已适配 `praat-parselmouth` 与 Azure Speech SDK）、**Node.js 20+**、**FFmpeg**。
 
 ```bash
+# 一键启动（后端 http://127.0.0.1:8000 | 前端 http://localhost:5173）
 chmod +x start.sh
 ./start.sh
 ```
 
-然后浏览器打开 `http://localhost:5173`。
-
-也可以分开启动：
+或分开启动：
 
 ```bash
-# 后端（Python 3.11 + FastAPI）
+# 后端
 .venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 
-# 前端（React + Vite + Tailwind）
+# 前端
 cd frontend && npm run dev
 ```
 
 ---
 
-## 如何接入 Azure Speech 免费层（F0，每月 5 小时免费）
+## 可选插件接入指南
 
-1. 打开 [Azure Portal](https://portal.azure.com/) 并登录（需要绑定信用卡做身份验证，但选择 **F0 免费层** 不会产生费用）。
-2. 搜索并进入 **Speech services（语音服务）** → 点击 **Create（创建）**。
-3. 填写配置：
-   - **Region（区域）**：建议选 `eastasia`、`eastus` 或 `westus2`（记住这个英文代号）
-   - **Pricing tier（定价层）**：务必选择 **`Free F0`**（每月 5 小时免费）
-4. 创建完成后，进入该资源 → 左侧栏 **Keys and Endpoint（密钥和终结点）**。
-5. 复制 **KEY 1** 和 **Location/Region**。
-6. 打开本系统右上角 **「插件设置」** → 填入 Azure Speech Key 和 Region → 点击 **「测试连通性」** → 保存即可。
+### 1. Groq Whisper（免费英文转写原稿）
+1. 打开 [console.groq.com/keys](https://console.groq.com/keys)（无需绑卡，直接登录）→ **Create API Key** 复制 `gsk_...`。
+2. 进入本系统 **「插件设置」** → 填入 **Groq API Key**（默认模型 `whisper-large-v3-turbo`）→ 点击 **「测试连通性」**。
+3. 之后导入参考音频时，点击原稿框右上角 **「Groq 自动识别原稿」** 即可自动填入文本。
 
-接入后，系统会在每次对比时自动启用：
-- **词级准确度、流利度、韵律度、完整度总分**
-- **漏词（Omission）/ 多读（Insertion）/ 薄弱音素定位**
-- **对照原稿支持点击单个单词直接回放参考原声**
+### 2. Azure Speech 免费层（F0，每月 5 小时免费）
+1. 登录 [Azure Portal](https://portal.azure.com/)（若首次登录无订阅遇到 `AADSTS16000`，请用无痕窗口先访问 [azure.microsoft.com/free](https://azure.microsoft.com/zh-cn/free/) 激活免费试用订阅）。
+2. 搜索并进入 **语音服务（Speech services）** → **+ 创建**：
+   - **区域**：推荐 `East Asia`（`eastasia`）或 `East US`（`eastus`）
+   - **定价层**：务必选择 **`Free F0`**（每月 5 小时免费，超额限流不扣费）
+3. 部署完成后点击 **转到资源** → 左侧 **密钥和终结点** → 复制 **`KEY 1`** 和小写无空格的 **位置/区域代码**（如 `eastasia` / `eastus`）。
+4. 在本系统 **「插件设置」** → 填入 Key 与 Region → 点击 **「测试连通性」**。
+
+### 3. Google Gemini / OpenAI 兼容接口（可选）
+- 在 **「插件设置」** 填入 `GEMINI_API_KEY`（默认 `gemini-2.5-flash`）或任意 OpenAI 兼容 `Base URL / API Key / Model`，即可解锁 **「AI 一键生成点评」** 与 **「AI 生成下期练习稿」**。
+
+### 4. 思源笔记 (SiYuan Note) 本地 API（可选）
+- 确保思源桌面客户端已打开，在思源 **设置 → 关于** 复制 **API token**。
+- 在本系统 **「插件设置」** 填入地址（默认 `http://127.0.0.1:6806`）和 Token，点击 **「测试并获取笔记本」** 选择目标笔记本即可一键直推。
+
+---
+
+## 隐私与安全
+- 后端默认仅监听 `127.0.0.1:8000`。
+- `.env`、`.venv/`、`data/`（含 SQLite 数据库与本地录音）、`frontend/dist/` 与 `node_modules/` 均已写入 `.gitignore`，不会提交到 GitHub。

@@ -91,6 +91,8 @@ SETTING_ENV_MAP = {
     "llm_provider": "LLM_PROVIDER",
     "azure_speech_key": "AZURE_SPEECH_KEY",
     "azure_speech_region": "AZURE_SPEECH_REGION",
+    "groq_api_key": "GROQ_API_KEY",
+    "groq_model": "GROQ_MODEL",
     "siyuan_url": "SIYUAN_URL",
     "siyuan_token": "SIYUAN_TOKEN",
     "siyuan_notebook_id": "SIYUAN_NOTEBOOK_ID",
@@ -102,6 +104,7 @@ SETTING_DEFAULTS = {
     "openai_base_url": "https://api.openai.com/v1",
     "openai_model": "gpt-4o-mini",
     "azure_speech_region": "eastus",
+    "groq_model": "whisper-large-v3-turbo",
     "siyuan_url": "http://127.0.0.1:6806",
 }
 
@@ -126,7 +129,7 @@ def get_all_settings() -> dict[str, str]:
 def get_public_settings() -> dict[str, Any]:
     """Return settings with secrets masked so frontend can show configured status safely."""
     raw = get_all_settings()
-    secret_keys = {"gemini_api_key", "openai_api_key", "azure_speech_key", "siyuan_token"}
+    secret_keys = {"gemini_api_key", "openai_api_key", "azure_speech_key", "groq_api_key", "siyuan_token"}
     masked: dict[str, Any] = {}
     status: dict[str, bool] = {}
     for k, v in raw.items():
@@ -142,6 +145,7 @@ def get_public_settings() -> dict[str, Any]:
             "gemini": bool(raw.get("gemini_api_key")),
             "openai": bool(raw.get("openai_api_key")),
             "azure": bool(raw.get("azure_speech_key") and raw.get("azure_speech_region")),
+            "groq": bool(raw.get("groq_api_key")),
             "siyuan": bool(raw.get("siyuan_url") and raw.get("siyuan_token")),
             "llm_any": bool(raw.get("gemini_api_key") or raw.get("openai_api_key")),
         },
@@ -150,7 +154,7 @@ def get_public_settings() -> dict[str, Any]:
 
 
 def save_settings(updates: dict[str, str]) -> dict[str, Any]:
-    secret_keys = {"gemini_api_key", "openai_api_key", "azure_speech_key", "siyuan_token"}
+    secret_keys = {"gemini_api_key", "openai_api_key", "azure_speech_key", "groq_api_key", "siyuan_token"}
     conn = get_conn()
     try:
         for k, v in updates.items():

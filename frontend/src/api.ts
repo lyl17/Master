@@ -25,9 +25,11 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => req<{ ok: boolean; version?: string; ffmpeg: boolean; plugins: PublicSettings["configured"] }>("/api/health"),
 
-  // Audio segment splitting
+  // Audio segment splitting & Groq ASR
   detectAudioSegments: (form: FormData) =>
     req<DetectSegmentsResponse>("/api/audio/detect-segments", { method: "POST", body: form }),
+  transcribeAudio: (form: FormData) =>
+    req<{ ok: boolean; text: string; model: string }>("/api/audio/transcribe", { method: "POST", body: form }),
 
   // Materials
   listMaterials: () => req<Material[]>("/api/materials"),
@@ -90,7 +92,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ values }),
     }),
-  testConnection: (provider: "gemini" | "openai" | "azure" | "siyuan") =>
+  testConnection: (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan") =>
     req<{ ok: boolean; message: string; notebooks?: { id: string; name: string; closed: boolean }[] }>(
       "/api/settings/test",
       {

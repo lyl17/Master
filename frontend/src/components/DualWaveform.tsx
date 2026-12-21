@@ -63,9 +63,9 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
       const ws1 = WaveSurfer.create({
         container: refContainer.current,
-        waveColor: "rgba(34, 211, 238, 0.34)",
-        progressColor: "#22d3ee",
-        cursorColor: "#a5f3fc",
+        waveColor: "rgba(2, 132, 199, 0.28)",
+        progressColor: "#0284c7",
+        cursorColor: "#0369a1",
         cursorWidth: 2,
         height: 68,
         barWidth: 2,
@@ -78,9 +78,9 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
       const ws2 = WaveSurfer.create({
         container: userContainer.current,
-        waveColor: "rgba(251, 191, 36, 0.34)",
-        progressColor: "#fbbf24",
-        cursorColor: "#fde68a",
+        waveColor: "rgba(217, 119, 6, 0.30)",
+        progressColor: "#d97706",
+        cursorColor: "#b45309",
         cursorWidth: 2,
         height: 68,
         barWidth: 2,
@@ -92,7 +92,7 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
       });
 
       rPlugin.enableDragSelection({
-        color: "rgba(34, 211, 238, 0.14)",
+        color: "rgba(2, 132, 199, 0.14)",
       });
 
       rPlugin.on("region-created", (region) => {
@@ -169,8 +169,8 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
       refRegions.current?.clearRegions();
       userRegions.current?.clearRegions();
-      refRegions.current?.addRegion({ start: rs, end: re, color: "rgba(34, 211, 238, 0.2)" });
-      userRegions.current?.addRegion({ start: us, end: ue, color: "rgba(251, 191, 36, 0.2)" });
+      refRegions.current?.addRegion({ start: rs, end: re, color: "rgba(2, 132, 199, 0.16)" });
+      userRegions.current?.addRegion({ start: us, end: ue, color: "rgba(217, 119, 6, 0.16)" });
       setAbRange({ start: rs, end: re });
 
       setPlayingTrack("ab");
@@ -204,7 +204,10 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
       const onKeyDown = (e: KeyboardEvent) => {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-        if (e.code === "Space") {
+        if (e.code === "Space" && e.shiftKey) {
+          e.preventDefault();
+          toggleTrack("user");
+        } else if (e.code === "Space") {
           e.preventDefault();
           toggleTrack("ref");
         } else if (e.key.toLowerCase() === "a" && !e.metaKey && !e.ctrlKey) {
@@ -279,10 +282,12 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
         <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-semibold text-slate-100">双轨联动波形</h3>
-              <span className="hidden items-center gap-1 text-[11px] text-slate-500 sm:inline-flex">
-                <span className="kbd">Space</span> 播参考
-                <span className="kbd ml-1">A</span> A/B对比
+              <h3 className="text-sm font-semibold text-slate-900">双轨联动波形</h3>
+              <span className="hidden items-center gap-1 text-[10px] text-slate-500 sm:inline-flex">
+                <span className="kbd">Space</span> 参考
+                <span className="kbd ml-1">⇧Space</span> 我
+                <span className="kbd ml-1">A</span> A/B
+                <span className="kbd ml-1">1–5</span> 问题
               </span>
             </div>
             <p className="mt-0.5 text-[11px] text-slate-500">
@@ -293,20 +298,20 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
             <button
               type="button"
               onClick={() => setPlaybackRate((r) => (r === 1 ? 0.8 : r === 0.8 ? 0.7 : 1))}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-slate-200 tabular-nums transition hover:border-cyan-400/40 hover:text-cyan-300"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 tabular-nums transition hover:border-sky-300 hover:text-sky-700"
               title="切换倍速"
             >
-              <Gauge className="h-3.5 w-3.5 text-cyan-400" />
+              <Gauge className="h-3.5 w-3.5 text-sky-600" />
               {playbackRate.toFixed(1)}x
             </button>
 
             <button
               type="button"
               onClick={playABCompare}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                 playingTrack === "ab"
-                  ? "bg-cyan-400 text-slate-950 shadow-sm shadow-cyan-400/30"
-                  : "border border-cyan-400/35 bg-cyan-500/12 text-cyan-300 hover:bg-cyan-500/20"
+                  ? "bg-sky-600 text-white shadow-sm"
+                  : "border border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
               }`}
             >
               <ArrowLeftRight className="h-3.5 w-3.5" />
@@ -317,7 +322,7 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
               <button
                 type="button"
                 onClick={stopAll}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs text-slate-300 hover:bg-white/[0.08]"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
               >
                 <Square className="h-3 w-3 fill-current" />
                 停止
@@ -328,7 +333,7 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
               <button
                 type="button"
                 onClick={clearRegion}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 px-2.5 py-1.5 text-xs text-slate-400 hover:text-slate-200"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-500 hover:text-slate-800"
               >
                 <Repeat className="h-3 w-3" />
                 清除框选
@@ -341,8 +346,8 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           <div
             className={`studio-subcard p-3 transition ${
               playingTrack === "ref" || playingTrack === "ab"
-                ? "border-cyan-400/45 ring-1 ring-cyan-400/20"
-                : "border-cyan-500/15"
+                ? "border-sky-400 bg-sky-50/40 ring-1 ring-sky-200"
+                : "border-sky-100"
             }`}
           >
             <div className="mb-1.5 flex items-center justify-between">
@@ -350,14 +355,14 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
                 <button
                   type="button"
                   onClick={() => toggleTrack("ref")}
-                  className="flex h-6 w-6 items-center justify-center rounded-full bg-cyan-400/15 text-cyan-300 transition hover:bg-cyan-400/30"
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-sky-100 text-sky-700 transition hover:bg-sky-200"
                 >
                   {playingTrack === "ref" ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
                 </button>
-                <span className="text-[11px] font-semibold tracking-wide text-cyan-300">REF · 参考原声</span>
+                <span className="text-[11px] font-semibold tracking-wide text-sky-700">REF · 参考原声</span>
               </div>
-              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                {fmt(refTime)} <span className="text-slate-600">/</span> {fmt(refDuration)}
+              <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                {fmt(refTime)} <span className="text-slate-300">/</span> {fmt(refDuration)}
               </span>
             </div>
             <div ref={refContainer} className="w-full" />
@@ -366,8 +371,8 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           <div
             className={`studio-subcard p-3 transition ${
               playingTrack === "user" || playingTrack === "ab"
-                ? "border-amber-400/45 ring-1 ring-amber-400/20"
-                : "border-amber-500/15"
+                ? "border-amber-400 bg-amber-50/40 ring-1 ring-amber-200"
+                : "border-amber-100"
             }`}
           >
             <div className="mb-1.5 flex items-center justify-between">
@@ -375,14 +380,14 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
                 <button
                   type="button"
                   onClick={() => toggleTrack("user")}
-                  className="flex h-6 w-6 items-center justify-center rounded-full bg-amber-400/15 text-amber-300 transition hover:bg-amber-400/30"
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-amber-100 text-amber-700 transition hover:bg-amber-200"
                 >
                   {playingTrack === "user" ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
                 </button>
-                <span className="text-[11px] font-semibold tracking-wide text-amber-300">MINE · 我的模仿</span>
+                <span className="text-[11px] font-semibold tracking-wide text-amber-700">MINE · 我的模仿</span>
               </div>
-              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                {fmt(userTime)} <span className="text-slate-600">/</span> {fmt(userDuration)}
+              <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                {fmt(userTime)} <span className="text-slate-300">/</span> {fmt(userDuration)}
               </span>
             </div>
             <div ref={userContainer} className="w-full" />

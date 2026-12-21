@@ -9,6 +9,7 @@ interface AudioRecorderProps {
 export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabled }) => {
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
+  const [level, setLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
@@ -16,14 +17,54 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  const cleanupMeter = () => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setLevel(0);
+  };
 
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      cleanupMeter();
       if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
       if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
   }, [previewUrl]);
+
+  const startLevelMeter = (stream: MediaStream) => {
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      audioCtxRef.current = ctx;
+
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) sum += data[i];
+        const avg = sum / data.length;
+        setLevel(Math.min(100, Math.round((avg / 95) * 100)));
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    } catch {
+      // ignore if Web Audio not available
+    }
+  };
 
   const startRecording = async () => {
     setError(null);
@@ -65,10 +106,12 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
         onRecorded(file);
         stream.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
+        cleanupMeter();
       };
 
       mediaRecorderRef.current = recorder;
       recorder.start();
+      startLevelMeter(stream);
       setRecording(true);
       setSeconds(0);
       timerRef.current = window.setInterval(() => setSeconds((s) => s + 1), 1000);
@@ -86,6 +129,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
       mediaRecorderRef.current.stop();
     }
     setRecording(false);
+    cleanupMeter();
   };
 
   const clearPreview = () => {
@@ -100,6 +144,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
     return `${mm}:${ss}`;
   };
 
+  const barCount = 14;
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2.5">
@@ -108,32 +153,52 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
             type="button"
             disabled={disabled}
             onClick={startRecording}
-            className="inline-flex items-center gap-2 rounded-lg bg-rose-500/90 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
+            className="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm shadow-rose-500/20 transition hover:bg-rose-500 disabled:opacity-50"
           >
-            <Mic className="h-4 w-4" />
+            <Mic className="h-3.5 w-3.5" />
             开始录音
           </button>
         ) : (
-          <button
-            type="button"
-            onClick={stopRecording}
-            className="inline-flex items-center gap-2 rounded-lg bg-slate-100 px-3.5 py-2 text-sm font-semibold text-slate-900 transition hover:bg-white"
-          >
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-500" />
-            <Square className="h-3.5 w-3.5 fill-current" />
-            停止 ({formatTime(seconds)})
-          </button>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={stopRecording}
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
+            >
+              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />
+              <Square className="h-3 w-3 fill-current" />
+              停止 ({formatTime(seconds)})
+            </button>
+
+            {/* Live mic level meter */}
+            <div className="flex h-7 items-center gap-[2.5px] rounded-lg border border-slate-200 bg-slate-100 px-2.5" title="实时麦克风音量">
+              {Array.from({ length: barCount }).map((_, idx) => {
+                const threshold = ((idx + 1) / barCount) * 100;
+                const active = level >= threshold * 0.85;
+                const color =
+                  idx >= 11 ? "bg-rose-500" : idx >= 8 ? "bg-amber-500" : "bg-emerald-500";
+                return (
+                  <span
+                    key={idx}
+                    className={`w-[3px] rounded-full transition-all duration-75 ${
+                      active ? `${color} h-4` : "bg-slate-300 h-1.5"
+                    }`}
+                  />
+                );
+              })}
+            </div>
+          </div>
         )}
 
         {previewUrl && !recording && (
-          <div className="flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-1.5">
-            <Play className="h-3.5 w-3.5 text-cyan-400" />
+          <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1">
+            <Play className="h-3.5 w-3.5 text-sky-600" />
             <audio src={previewUrl} controls className="h-7 w-44" />
             <button
               type="button"
               onClick={clearPreview}
               title="清除预览"
-              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+              className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -141,7 +206,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
         )}
       </div>
 
-      {error && <p className="text-xs text-rose-400">{error}</p>}
+      {error && <p className="text-xs text-rose-600">{error}</p>}
     </div>
   );
 };

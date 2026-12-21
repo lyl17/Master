@@ -14,10 +14,11 @@ import { Activity, AlignHorizontalSpaceAround, ShieldAlert } from "lucide-react"
 
 interface ProsodyChartProps {
   prosody: ProsodyData;
+  playheadSec?: number | null;
   onSelectTime?: (timeSec: number) => void;
 }
 
-export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTime }) => {
+export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec, onSelectTime }) => {
   const [useDtw, setUseDtw] = useState(true);
   const [metric, setMetric] = useState<"pitch" | "intensity">("pitch");
 
@@ -36,23 +37,23 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
     summary.pitch_correlation === null
       ? "text-slate-400"
       : summary.pitch_correlation >= 0.55
-      ? "text-emerald-300"
+      ? "text-emerald-600"
       : summary.pitch_correlation >= 0.25
-      ? "text-amber-300"
-      : "text-rose-300";
+      ? "text-amber-600"
+      : "text-rose-600";
 
   return (
     <div className="studio-card p-4 sm:p-5">
       <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-cyan-500/12 text-cyan-300 ring-1 ring-cyan-400/20">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-50 text-sky-600 ring-1 ring-sky-200">
             <Activity className="h-4 w-4" />
           </div>
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">
+            <h3 className="text-sm font-semibold text-slate-900">
               {metric === "pitch" ? "归一化音高曲线 (F0 半音)" : "归一化响度曲线 (相对 dB)"}
             </h3>
-            <p className="text-[11px] text-slate-400">
+            <p className="text-[11px] text-slate-500">
               {mismatch
                 ? "已触发时长异常熔断保护 · 仅在单遍时长比处于 0.65x ~ 1.50x 时渲染对齐曲线"
                 : useDtw
@@ -64,12 +65,12 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
 
         {!mismatch && (
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg border border-white/10 bg-white/[0.03] p-0.5 text-xs">
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
               <button
                 type="button"
                 onClick={() => setMetric("pitch")}
                 className={`rounded-md px-2.5 py-1 font-medium transition ${
-                  metric === "pitch" ? "bg-white/[0.1] text-cyan-300" : "text-slate-400 hover:text-slate-200"
+                  metric === "pitch" ? "bg-white text-sky-700 shadow-sm" : "text-slate-600 hover:text-slate-900"
                 }`}
               >
                 音高 (F0)
@@ -78,7 +79,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
                 type="button"
                 onClick={() => setMetric("intensity")}
                 className={`rounded-md px-2.5 py-1 font-medium transition ${
-                  metric === "intensity" ? "bg-white/[0.1] text-cyan-300" : "text-slate-400 hover:text-slate-200"
+                  metric === "intensity" ? "bg-white text-sky-700 shadow-sm" : "text-slate-600 hover:text-slate-900"
                 }`}
               >
                 响度 (dB)
@@ -90,8 +91,8 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
               onClick={() => setUseDtw((v) => !v)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                 useDtw
-                  ? "border-emerald-400/35 bg-emerald-500/12 text-emerald-300"
-                  : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-slate-200 bg-white text-slate-600 hover:text-slate-900"
               }`}
             >
               <AlignHorizontalSpaceAround className="h-3.5 w-3.5" />
@@ -107,7 +108,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
           <div className="text-[11px] text-slate-500">时长比例 (我 / 参考)</div>
           <div
             className={`mt-1 font-mono text-sm font-semibold tabular-nums ${
-              mismatch ? "text-rose-300" : "text-slate-100"
+              mismatch ? "text-rose-600" : "text-slate-900"
             }`}
           >
             {summary.duration_ratio.toFixed(2)}x
@@ -118,10 +119,10 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
         </div>
         <div className="studio-subcard px-3.5 py-2.5">
           <div className="text-[11px] text-slate-500">音高起伏范围 (半音)</div>
-          <div className="mt-1 font-mono text-sm font-semibold text-slate-100 tabular-nums">
-            <span className="text-cyan-300">{summary.ref_pitch_range_st.toFixed(1)}</span>
-            <span className="mx-1.5 text-slate-600">vs</span>
-            <span className="text-amber-300">{summary.user_pitch_range_st.toFixed(1)}</span>
+          <div className="mt-1 font-mono text-sm font-semibold text-slate-900 tabular-nums">
+            <span className="text-sky-600">{summary.ref_pitch_range_st.toFixed(1)}</span>
+            <span className="mx-1.5 text-slate-300">vs</span>
+            <span className="text-amber-600">{summary.user_pitch_range_st.toFixed(1)}</span>
           </div>
         </div>
         <div className="studio-subcard px-3.5 py-2.5">
@@ -132,7 +133,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
         </div>
         <div className="studio-subcard px-3.5 py-2.5">
           <div className="text-[11px] text-slate-500">平均音高偏差</div>
-          <div className="mt-1 font-mono text-sm font-semibold text-slate-100 tabular-nums">
+          <div className="mt-1 font-mono text-sm font-semibold text-slate-900 tabular-nums">
             {summary.pitch_mae_st !== null ? `${summary.pitch_mae_st.toFixed(1)} 半音` : "—"}
           </div>
         </div>
@@ -140,16 +141,16 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
 
       {/* V1.1 Circuit breaker panel */}
       {mismatch || data.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-xl border border-amber-400/30 bg-amber-500/8 px-6 py-12 text-center">
-          <ShieldAlert className="mb-2.5 h-8 w-8 text-amber-400" />
-          <h4 className="text-sm font-semibold text-amber-200">
+        <div className="flex flex-col items-center justify-center rounded-xl border border-amber-200 bg-amber-50/70 px-6 py-12 text-center">
+          <ShieldAlert className="mb-2.5 h-8 w-8 text-amber-500" />
+          <h4 className="text-sm font-semibold text-amber-900">
             音频遍数或文本长度不匹配，请先截取单遍后再比对
           </h4>
-          <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-amber-200/80">
+          <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-amber-800/90">
             {summary.duration_warning ||
               `当前参考音频 ${summary.ref_duration.toFixed(1)}s，你的录音 ${summary.user_duration.toFixed(1)}s（比例 ${summary.duration_ratio.toFixed(2)}x），已超出合理范围 0.65x ~ 1.50x。`}
           </p>
-          <p className="mt-2 text-[11px] text-slate-400">
+          <p className="mt-2 text-[11px] text-slate-600">
             提示：前往「材料与记录」可将参考原声裁剪为单遍；录音/上传包含多遍时系统也会自动拆分供你选择。
           </p>
         </div>
@@ -166,30 +167,33 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
                   }
                 }}
               >
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis
                   dataKey="t"
                   type="number"
                   domain={["dataMin", "dataMax"]}
                   tickFormatter={(v: number) => `${v.toFixed(1)}s`}
-                  stroke="#475569"
+                  stroke="#94a3b8"
                   fontSize={11}
                 />
                 <YAxis
-                  stroke="#475569"
+                  stroke="#94a3b8"
                   fontSize={11}
                   domain={metric === "pitch" ? [-12, 12] : [-28, 16]}
                   tickFormatter={(v: number) => `${v > 0 ? "+" : ""}${v}`}
                 />
-                <ReferenceLine y={0} stroke="rgba(255,255,255,0.16)" strokeDasharray="4 4" />
+                <ReferenceLine y={0} stroke="#cbd5e1" strokeDasharray="4 4" />
+                {playheadSec !== null && playheadSec !== undefined && playheadSec > 0 && (
+                  <ReferenceLine x={playheadSec} stroke="#0284c7" strokeWidth={1.6} strokeOpacity={0.85} />
+                )}
                 <Tooltip
                   contentStyle={{
-                    backgroundColor: "rgba(11, 15, 24, 0.96)",
-                    borderColor: "rgba(255,255,255,0.14)",
+                    backgroundColor: "#ffffff",
+                    borderColor: "#cbd5e1",
                     borderRadius: "10px",
                     fontSize: "12px",
-                    color: "#f1f5f9",
-                    boxShadow: "0 12px 24px rgba(0,0,0,0.45)",
+                    color: "#0f172a",
+                    boxShadow: "0 10px 24px rgba(15,23,42,0.1)",
                   }}
                   labelFormatter={(v) => `时间点 ${Number(v).toFixed(2)}s（点击跳转波形）`}
                   formatter={(value: number, name: string) => [
@@ -200,8 +204,8 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
                 <Line
                   type="monotone"
                   dataKey={refKey}
-                  stroke="#22d3ee"
-                  strokeWidth={2}
+                  stroke="#0284c7"
+                  strokeWidth={2.1}
                   dot={false}
                   connectNulls={false}
                   isAnimationActive={false}
@@ -209,8 +213,8 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
                 <Line
                   type="monotone"
                   dataKey={userKey}
-                  stroke="#fbbf24"
-                  strokeWidth={1.85}
+                  stroke="#d97706"
+                  strokeWidth={1.9}
                   dot={false}
                   connectNulls={false}
                   isAnimationActive={false}
@@ -218,13 +222,13 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, onSelectTim
               </LineChart>
             </ResponsiveContainer>
           </div>
-          <div className="mt-2 flex items-center justify-center gap-6 text-[11px] text-slate-400">
+          <div className="mt-2 flex items-center justify-center gap-6 text-[11px] text-slate-500">
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-1.5 w-5 rounded-full bg-cyan-400" />
+              <span className="h-1.5 w-5 rounded-full bg-sky-600" />
               参考原声 (Ref)
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-1.5 w-5 rounded-full bg-amber-400" />
+              <span className="h-1.5 w-5 rounded-full bg-amber-600" />
               我的模仿 (Mine)
             </span>
           </div>

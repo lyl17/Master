@@ -30,7 +30,7 @@ from backend.core.prosody_analyzer import (
     extract_word_prosody_features,
 )
 from backend.db import storage
-from backend.plugins import azure_eval, llm_client, siyuan_exporter
+from backend.plugins import azure_eval, groq_asr, llm_client, siyuan_exporter
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT_DIR / ".env")
@@ -183,6 +183,50 @@ async def detect_audio_segments(
         "segments": segments,
         "recommended_index": recommended_index,
     }
+
+
+@app.post("/api/audio/transcribe")
+async def transcribe_audio_endpoint(
+    start_sec: float = Form(-1.0),
+    end_sec: float = Form(-1.0),
+    audio_file: str = Form(""),
+    audio: UploadFile | None = File(None),
+) -> dict[str, Any]:
+    """Transcribe an uploaded or previously detected audio segment using Groq Whisper."""
+    settings = storage.get_all_settings()
+    groq_key = settings.get("groq_api_key", "")
+    groq_model = settings.get("groq_model", "whisper-large-v3-turbo")
+    if not groq_key:
+        raise HTTPException(status_code=400, detail="未配置 Groq API Key，请先前往「插件设置」填写。")
+
+    cleanup_paths: list[Path] = []
+    try:
+        if audio_file:
+            src_path = storage.AUDIO_DIR / Path(audio_file).name
+            if not src_path.exists():
+                raise HTTPException(status_code=404, detail="音频文件不存在，请重新选择")
+            target_wav = src_path
+        elif audio is not None:
+            tmp_name, _ = _save_upload_as_wav(audio, prefix="asr")
+            target_wav = storage.AUDIO_DIR / tmp_name
+            cleanup_paths.append(target_wav)
+        else:
+            raise HTTPException(status_code=400, detail="请先上传音频文件")
+
+        if start_sec >= 0 and end_sec > start_sec:
+            crop_name = f"asr_crop_{uuid.uuid4().hex[:8]}.wav"
+            crop_path = storage.AUDIO_DIR / crop_name
+            trim_wav_segment(target_wav, crop_path, start_sec, end_sec)
+            cleanup_paths.append(crop_path)
+            target_wav = crop_path
+
+        res = groq_asr.transcribe_audio(target_wav, api_key=groq_key, model=groq_model, language="en")
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("message", "Groq 转写失败"))
+        return res
+    finally:
+        for p in cleanup_paths:
+            p.unlink(missing_ok=True)
 
 
 # ---- Materials ----
@@ -573,6 +617,8 @@ def test_connection(body: TestConnectionRequest) -> dict[str, Any]:
             settings.get("azure_speech_key", ""),
             settings.get("azure_speech_region", ""),
         )
+    if p == "groq":
+        return groq_asr.test_groq_connection(settings.get("groq_api_key", ""))
     if p == "siyuan":
         return siyuan_exporter.test_siyuan_connection(
             settings.get("siyuan_url", ""),

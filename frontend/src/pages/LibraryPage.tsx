@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Trash2, Clock, FolderOpen, AlertCircle, Play, Scissors, RefreshCw, Loader2, Check } from "lucide-react";
 import { api } from "../api";
+import { MiniCropWaveform } from "../components/MiniCropWaveform";
 import type { Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
 
 interface LibraryPageProps {
@@ -103,8 +104,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   return (
     <div className="space-y-5">
       {notice && (
-        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-2 rounded-xl border border-emerald-400/35 bg-[#0d1320]/95 px-4 py-2.5 text-xs font-medium text-emerald-300 shadow-2xl">
-          <Check className="h-4 w-4" />
+        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2.5 text-xs font-medium text-emerald-700 shadow-lg">
+          <Check className="h-4 w-4 text-emerald-600" />
           {notice}
         </div>
       )}
@@ -112,8 +113,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       {/* Frequent Mistakes */}
       <div className="studio-card p-5">
         <div className="mb-3 flex items-center gap-2">
-          <AlertCircle className="h-4 w-4 text-amber-400" />
-          <h2 className="text-sm font-semibold text-slate-100">高频薄弱点汇总</h2>
+          <AlertCircle className="h-4 w-4 text-amber-500" />
+          <h2 className="text-sm font-semibold text-slate-900">高频薄弱点汇总</h2>
         </div>
         {mistakes.length === 0 ? (
           <p className="text-xs text-slate-500">完成几次双轨对比后，系统会自动在这里统计你的高频错题与韵律弱项。</p>
@@ -125,10 +126,18 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                 title={m.sample_detail}
                 className="studio-subcard inline-flex items-center gap-2 px-3 py-1.5 text-xs"
               >
-                <span className={m.source === "azure" ? "text-violet-300" : m.source === "phoneme" ? "text-amber-300" : "text-cyan-300"}>
+                <span
+                  className={
+                    m.source === "azure"
+                      ? "font-medium text-violet-700"
+                      : m.source === "phoneme"
+                      ? "font-medium text-amber-700"
+                      : "font-medium text-sky-700"
+                  }
+                >
                   {m.label}
                 </span>
-                <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-amber-300 tabular-nums">
+                <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 ring-1 ring-slate-200 tabular-nums">
                   ×{m.count}
                 </span>
               </div>
@@ -140,24 +149,24 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       {/* Materials */}
       <div className="studio-card p-5">
         <div className="mb-3 flex items-center gap-2">
-          <FolderOpen className="h-4 w-4 text-cyan-400" />
-          <h2 className="text-sm font-semibold text-slate-100">参考材料库 ({materials.length})</h2>
+          <FolderOpen className="h-4 w-4 text-sky-600" />
+          <h2 className="text-sm font-semibold text-slate-900">参考材料库 ({materials.length})</h2>
         </div>
         {materials.length === 0 ? (
           <p className="text-xs text-slate-500">还没有参考材料，去「对比工作台」导入你的第一段音频吧。</p>
         ) : (
           <div className="grid gap-3 md:grid-cols-2">
             {materials.map((m) => (
-              <div key={m.id} className="studio-subcard p-4 transition hover:border-white/15">
+              <div key={m.id} className="studio-subcard p-4 transition hover:border-slate-300">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold text-slate-100">{m.title}</span>
+                      <span className="text-sm font-semibold text-slate-900">{m.title}</span>
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                           m.ref_prosody_cached
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : "bg-white/[0.05] text-slate-400"
+                            ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                            : "bg-slate-200/70 text-slate-600"
                         }`}
                       >
                         {m.ref_prosody_cached ? "词级已缓存" : "未缓存词级"}
@@ -173,7 +182,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                       type="button"
                       disabled={busyId === m.id}
                       onClick={() => openCropPanel(m)}
-                      className="rounded-lg p-1.5 text-slate-400 transition hover:bg-amber-500/15 hover:text-amber-300"
+                      className="rounded-lg p-1.5 text-slate-500 transition hover:bg-amber-50 hover:text-amber-700"
                       title="静音切分 / 裁剪为单遍"
                     >
                       <Scissors className="h-3.5 w-3.5" />
@@ -182,7 +191,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                       type="button"
                       disabled={busyId === m.id}
                       onClick={() => handleRecache(m)}
-                      className="rounded-lg p-1.5 text-slate-400 transition hover:bg-cyan-500/15 hover:text-cyan-300"
+                      className="rounded-lg p-1.5 text-slate-500 transition hover:bg-sky-50 hover:text-sky-700"
                       title="缓存参考原声词级特征（仅消耗 1 次 Azure）"
                     >
                       {busyId === m.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
@@ -190,7 +199,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     <button
                       type="button"
                       onClick={() => handleDeleteMaterial(m.id, m.title)}
-                      className="rounded-lg p-1.5 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-400"
+                      className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
                       title="删除材料"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -198,15 +207,23 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   </div>
                 </div>
                 {m.transcript && (
-                  <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-slate-400">{m.transcript}</p>
+                  <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-slate-600">{m.transcript}</p>
                 )}
 
-                {/* Inline cropper & auto-detected candidate passes */}
                 {cropMatId === m.id && (
-                  <div className="mt-3 rounded-lg border border-amber-400/25 bg-black/40 p-3">
-                    <div className="mb-2 text-[11px] font-medium text-amber-200">
+                  <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/60 p-3">
+                    <div className="mb-2 text-[11px] font-medium text-amber-900">
                       裁剪单遍参考音频（保存后自动清理旧缓存）
                     </div>
+                    <MiniCropWaveform
+                      audioUrl={m.ref_audio_url}
+                      startSec={parseFloat(cropStart) || 0}
+                      endSec={parseFloat(cropEnd) || m.duration}
+                      onRangeChange={(s, e) => {
+                        setCropStart(String(s));
+                        setCropEnd(String(e));
+                      }}
+                    />
                     {cropSegments.length > 1 && (
                       <div className="mb-2 flex flex-wrap gap-1.5">
                         {cropSegments.map((seg) => (
@@ -217,7 +234,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                               setCropStart(String(seg.start_sec));
                               setCropEnd(String(seg.end_sec));
                             }}
-                            className="rounded border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-200 hover:border-amber-400/50"
+                            className="rounded border border-amber-200 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-800 hover:border-amber-400"
                           >
                             第 {seg.index} 遍 ({seg.start_sec}–{seg.end_sec}s)
                           </button>
@@ -245,7 +262,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                         type="button"
                         disabled={busyId === m.id}
                         onClick={() => handleApplyCrop(m)}
-                        className="ml-auto rounded-lg bg-amber-400 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
+                        className="ml-auto rounded-lg bg-amber-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-600"
                       >
                         确认裁剪
                       </button>
@@ -261,8 +278,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       {/* Practice Sessions */}
       <div className="studio-card p-5">
         <div className="mb-3 flex items-center gap-2">
-          <Clock className="h-4 w-4 text-emerald-400" />
-          <h2 className="text-sm font-semibold text-slate-100">历史练习记录 ({sessions.length})</h2>
+          <Clock className="h-4 w-4 text-emerald-600" />
+          <h2 className="text-sm font-semibold text-slate-900">历史练习记录 ({sessions.length})</h2>
         </div>
         {sessions.length === 0 ? (
           <p className="text-xs text-slate-500">暂无练习记录。</p>
@@ -271,17 +288,17 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             {sessions.map((s) => (
               <div
                 key={s.id}
-                className="studio-subcard flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition hover:border-white/15"
+                className="studio-subcard flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition hover:border-slate-300"
               >
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-slate-100">{s.material_title}</span>
+                    <span className="text-sm font-semibold text-slate-900">{s.material_title}</span>
                     {s.azure?.enabled && (
-                      <span className="rounded-md bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-300 tabular-nums">
+                      <span className="rounded-md bg-violet-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 ring-1 ring-violet-200 tabular-nums">
                         准确 {s.azure.accuracy_score ?? "-"} · 韵律 {s.azure.prosody_score ?? "-"}
                       </span>
                     )}
-                    <span className="rounded-md bg-cyan-500/12 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 tabular-nums">
+                    <span className="rounded-md bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-700 ring-1 ring-sky-200 tabular-nums">
                       DTW {s.prosody.summary.pitch_correlation?.toFixed(2) ?? "—"}
                     </span>
                   </div>
@@ -294,7 +311,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenSession(s)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/35 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-300 transition hover:bg-cyan-500/20"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
                   >
                     <Play className="h-3.5 w-3.5" />
                     打开
@@ -302,7 +319,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   <button
                     type="button"
                     onClick={() => handleDeleteSession(s.id, s.material_title)}
-                    className="rounded-lg p-1.5 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-400"
+                    className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
                     title="删除这条记录"
                   >
                     <Trash2 className="h-4 w-4" />
