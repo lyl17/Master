@@ -7,19 +7,21 @@ def generate_text(
     prompt: str,
     settings: dict[str, str],
     system_instruction: str = "你是专业的美音纠音与口语模仿教练，回答简洁清晰、抓大放小，使用中文 Markdown 输出。",
+    allow_fallback: bool = True,
 ) -> dict[str, Any]:
     """
     Generate text using configured LLM provider (Gemini via google-genai or OpenAI-compatible).
-    Falls back cleanly with an explanatory error if unconfigured.
+    When allow_fallback=False (e.g. connectivity tests), strictly tests the requested provider.
     """
     provider = (settings.get("llm_provider") or "gemini").lower()
     gemini_key = settings.get("gemini_api_key") or ""
     openai_key = settings.get("openai_api_key") or ""
 
-    if provider == "gemini" and not gemini_key and openai_key:
-        provider = "openai"
-    elif provider == "openai" and not openai_key and gemini_key:
-        provider = "gemini"
+    if allow_fallback:
+        if provider == "gemini" and not gemini_key and openai_key:
+            provider = "openai"
+        elif provider == "openai" and not openai_key and gemini_key:
+            provider = "gemini"
 
     if provider == "gemini":
         if not gemini_key:
@@ -77,6 +79,7 @@ def test_llm_connection(settings: dict[str, str], provider: str = "gemini") -> d
         "请只回复两个字：已通",
         test_cfg,
         system_instruction="你是一个连通性测试助手。",
+        allow_fallback=False,
     )
     if res.get("ok"):
         return {

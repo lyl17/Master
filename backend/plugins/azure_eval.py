@@ -14,7 +14,7 @@ def evaluate_pronunciation(
 ) -> dict[str, Any]:
     """
     Run Azure Speech Pronunciation Assessment on a 16kHz mono PCM WAV file.
-    V1.1 enables IPA phoneme alphabet, NBestPhonemeCount=5, miscue detection, and prosody assessment.
+    Distinguishes normal end-of-stream vs cancellation/timeout and preserves nulls for missing scores.
     """
     if not speech_key or not speech_region:
         return {"enabled": False, "reason": "未配置 Azure Speech Key 或 Region，已自动降级为纯本地韵律模式。"}
@@ -27,6 +27,7 @@ def evaluate_pronunciation(
     except ImportError:
         return {"enabled": False, "reason": "未安装 azure-cognitiveservices-speech 依赖包。"}
 
+    recognizer = None
     try:
         speech_config = speechsdk.SpeechConfig(subscription=speech_key, region=speech_region)
         speech_config.speech_recognition_language = "en-US"
@@ -47,6 +48,8 @@ def evaluate_pronunciation(
 
         raw_results: list[dict[str, Any]] = []
         done = False
+        completion_reason = "running"
+        cancel_detail = ""
 
         def on_recognized(evt: Any) -> None:
             if evt.result.reason == speechsdk.ResultReason.RecognizedSpeech:
@@ -59,24 +62,53 @@ def evaluate_pronunciation(
                     except json.JSONDecodeError:
                         pass
 
-        def on_stop(_evt: Any) -> None:
-            nonlocal done
+        def on_stopped(_evt: Any) -> None:
+            nonlocal done, completion_reason
+            if completion_reason == "running":
+                completion_reason = "completed"
+            done = True
+
+        def on_canceled(evt: Any) -> None:
+            nonlocal done, completion_reason, cancel_detail
+            details = getattr(evt, "cancellation_details", None)
+            reason = getattr(details, "reason", None)
+            if reason == speechsdk.CancellationReason.EndOfStream:
+                completion_reason = "completed"
+            else:
+                completion_reason = "canceled_error"
+                cancel_detail = str(getattr(details, "error_details", "") or reason)
             done = True
 
         recognizer.recognized.connect(on_recognized)
-        recognizer.session_stopped.connect(on_stop)
-        recognizer.canceled.connect(on_stop)
+        recognizer.session_stopped.connect(on_stopped)
+        recognizer.canceled.connect(on_canceled)
 
         recognizer.start_continuous_recognition()
         timeout_sec = 50.0
-        elapsed = 0.0
-        while not done and elapsed < timeout_sec:
+        start_mono = time.monotonic()
+        while not done and (time.monotonic() - start_mono) < timeout_sec:
             time.sleep(0.15)
-            elapsed += 0.15
-        recognizer.stop_continuous_recognition()
+        if not done:
+            completion_reason = "timeout"
 
+        if completion_reason == "canceled_error":
+            return {
+                "enabled": False,
+                "completion_reason": completion_reason,
+                "reason": f"Azure 评估被中断：{cancel_detail or '未知错误'}",
+            }
+        if completion_reason == "timeout":
+            return {
+                "enabled": False,
+                "completion_reason": completion_reason,
+                "reason": "Azure 评估超时，请检查网络连接或缩短音频长度后重试。",
+            }
         if not raw_results:
-            return {"enabled": False, "reason": "Azure 未识别到有效语音内容，请检查录音音量或区域配置。"}
+            return {
+                "enabled": False,
+                "completion_reason": "no_speech",
+                "reason": "Azure 未识别到有效语音内容，请检查录音音量或区域配置。",
+            }
 
         words: list[dict[str, Any]] = []
         acc_list: list[float] = []
@@ -106,36 +138,36 @@ def evaluate_pronunciation(
                 wpa = w.get("PronunciationAssessment") or {}
                 offset_ticks = float(w.get("Offset") or 0)
                 dur_ticks = float(w.get("Duration") or 0)
-                offset_ms = round(offset_ticks / 10_000.0, 1)
-                duration_ms = round(dur_ticks / 10_000.0, 1)
                 phonemes = []
                 for p in w.get("Phonemes") or []:
                     ppa = p.get("PronunciationAssessment") or {}
+                    raw_ph_score = ppa.get("AccuracyScore")
                     nbest_ph = []
                     for np_item in (ppa.get("NBestPhonemes") or []):
+                        raw_ns = np_item.get("Score")
                         nbest_ph.append(
                             {
                                 "phoneme": np_item.get("Phoneme", ""),
-                                "score": round(float(np_item.get("Score", 0)), 1),
+                                "score": round(float(raw_ns), 1) if raw_ns is not None else None,
                             }
                         )
                     phonemes.append(
                         {
                             "phoneme": p.get("Phoneme", ""),
-                            "accuracy_score": round(float(ppa.get("AccuracyScore", 0)), 1),
+                            "accuracy_score": round(float(raw_ph_score), 1) if raw_ph_score is not None else None,
                             "nbest_phonemes": nbest_ph,
                         }
                     )
+                raw_w_score = wpa.get("AccuracyScore")
                 words.append(
                     {
+                        "idx": len(words),
                         "word": w.get("Word", ""),
-                        "offset_ms": offset_ms,
-                        "duration_ms": duration_ms,
+                        "offset_ms": round(offset_ticks / 10_000.0, 1),
+                        "duration_ms": round(dur_ticks / 10_000.0, 1),
                         "offset_sec": round(offset_ticks / 10_000_000.0, 3),
                         "duration_sec": round(dur_ticks / 10_000_000.0, 3),
-                        "accuracy_score": round(float(wpa["AccuracyScore"]), 1)
-                        if wpa.get("AccuracyScore") is not None
-                        else None,
+                        "accuracy_score": round(float(raw_w_score), 1) if raw_w_score is not None else None,
                         "error_type": wpa.get("ErrorType", "None"),
                         "phonemes": phonemes,
                     }
@@ -146,7 +178,10 @@ def evaluate_pronunciation(
 
         return {
             "enabled": True,
+            "completion_reason": "completed",
+            "miscue_note": "continuous_mode",
             "phoneme_alphabet": "IPA",
+            "sdk_version": getattr(speechsdk, "__version__", ""),
             "recognized_text": " ".join(recognized_text_parts).strip(),
             "accuracy_score": avg(acc_list),
             "fluency_score": avg(flu_list),
@@ -155,7 +190,13 @@ def evaluate_pronunciation(
             "words": words,
         }
     except Exception as exc:
-        return {"enabled": False, "reason": f"Azure 评估调用失败：{exc}"}
+        return {"enabled": False, "completion_reason": "exception", "reason": f"Azure 评估调用失败：{exc}"}
+    finally:
+        if recognizer is not None:
+            try:
+                recognizer.stop_continuous_recognition()
+            except Exception:
+                pass
 
 
 def test_azure_connection(speech_key: str, speech_region: str) -> dict[str, Any]:

@@ -44,6 +44,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ start_sec, end_sec }),
     }),
+  updateMaterial: (id: number, body: { title?: string; transcript?: string; tags?: string }) =>
+    req<Material>(`/api/materials/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   analyzeMaterialRef: (id: number) => req<Material>(`/api/materials/${id}/analyze-ref`, { method: "POST" }),
   deleteMaterial: (id: number) => req<{ ok: boolean }>(`/api/materials/${id}`, { method: "DELETE" }),
 
@@ -58,6 +64,12 @@ export const api = {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+    }),
+  updateSessionVerdict: (id: number, issue_id: string, verdict: "improved" | "retry" | "false_positive" | null) =>
+    req<PracticeSession>(`/api/sessions/${id}/verdict`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ issue_id, verdict }),
     }),
 
   // Prompt & AI

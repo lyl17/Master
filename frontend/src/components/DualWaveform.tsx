@@ -20,11 +20,12 @@ interface DualWaveformProps {
   userUrl: string;
   refDuration: number;
   userDuration: number;
+  shortcutsDisabled?: boolean;
   onTimeUpdate?: (track: "ref" | "user", time: number) => void;
 }
 
 export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformProps>(
-  ({ refUrl, userUrl, refDuration, userDuration, onTimeUpdate }, ref) => {
+  ({ refUrl, userUrl, refDuration, userDuration, shortcutsDisabled = false, onTimeUpdate }, ref) => {
     const refContainer = useRef<HTMLDivElement | null>(null);
     const userContainer = useRef<HTMLDivElement | null>(null);
     const refWs = useRef<WaveSurfer | null>(null);
@@ -34,10 +35,18 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
     const [playingTrack, setPlayingTrack] = useState<"ref" | "user" | "ab" | null>(null);
     const [playbackRate, setPlaybackRate] = useState<number>(1.0);
+    const [loopAb, setLoopAb] = useState<boolean>(false);
+    const loopAbRef = useRef<boolean>(false);
     const [refTime, setRefTime] = useState(0);
     const [userTime, setUserTime] = useState(0);
     const [abRange, setAbRange] = useState<{ start: number; end: number } | null>(null);
     const abStopRef = useRef<number | null>(null);
+    const playSeqRef = useRef(0);
+    const lastExactPairRef = useRef<{ rs: number; re: number; us: number; ue: number } | null>(null);
+
+    useEffect(() => {
+      loopAbRef.current = loopAb;
+    }, [loopAb]);
 
     const clearAbTimer = () => {
       if (abStopRef.current) {
@@ -47,14 +56,22 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
     };
 
     const stopAll = () => {
+      playSeqRef.current += 1;
       clearAbTimer();
       refWs.current?.pause();
       userWs.current?.pause();
       setPlayingTrack(null);
     };
 
+    const isInternalRegionRef = useRef(false);
+
     useEffect(() => {
       if (!refContainer.current || !userContainer.current) return;
+
+      // Reset stale exact pair & selection when switching sessions/tracks!
+      lastExactPairRef.current = null;
+      setAbRange(null);
+      setPlayingTrack(null);
 
       const rPlugin = RegionsPlugin.create();
       const uPlugin = RegionsPlugin.create();
@@ -99,10 +116,17 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
         rPlugin.getRegions().forEach((r) => {
           if (r.id !== region.id) r.remove();
         });
+        if (!isInternalRegionRef.current) {
+          // User manually dragged a new region: drop old exact pair endpoints!
+          lastExactPairRef.current = null;
+        }
         setAbRange({ start: region.start, end: region.end });
       });
 
       rPlugin.on("region-updated", (region) => {
+        if (!isInternalRegionRef.current) {
+          lastExactPairRef.current = null;
+        }
         setAbRange({ start: region.start, end: region.end });
       });
 
@@ -153,8 +177,9 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
       }
     };
 
-    const playABSegmentPair = (rStart: number, rEnd: number, uStart: number, uEnd: number) => {
+    const playABSegmentPair = (rStart: number, rEnd: number, uStart: number, uEnd: number, exact = false) => {
       stopAll();
+      const seq = playSeqRef.current;
       const ws1 = refWs.current;
       const ws2 = userWs.current;
       if (!ws1 || !ws2) return;
@@ -167,41 +192,64 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
       const us = Math.max(0, Math.min(d2 - 0.1, uStart));
       const ue = Math.min(d2, Math.max(us + 0.25, uEnd));
 
+      if (exact) {
+        lastExactPairRef.current = { rs, re, us, ue };
+      }
+
+      isInternalRegionRef.current = true;
       refRegions.current?.clearRegions();
       userRegions.current?.clearRegions();
       refRegions.current?.addRegion({ start: rs, end: re, color: "rgba(2, 132, 199, 0.16)" });
       userRegions.current?.addRegion({ start: us, end: ue, color: "rgba(217, 119, 6, 0.16)" });
+      isInternalRegionRef.current = false;
       setAbRange({ start: rs, end: re });
 
       setPlayingTrack("ab");
       ws1.seekTo(Math.max(0, Math.min(1, rs / d1)));
-      ws1.play();
+      ws1.play().catch(() => {});
 
       abStopRef.current = window.setTimeout(() => {
+        if (playSeqRef.current !== seq) return;
         ws1.pause();
         abStopRef.current = window.setTimeout(() => {
+          if (playSeqRef.current !== seq) return;
           ws2.seekTo(Math.max(0, Math.min(1, us / d2)));
-          ws2.play();
+          ws2.play().catch(() => {});
           abStopRef.current = window.setTimeout(() => {
+            if (playSeqRef.current !== seq) return;
             ws2.pause();
-            setPlayingTrack(null);
+            if (loopAbRef.current) {
+              abStopRef.current = window.setTimeout(() => {
+                if (playSeqRef.current !== seq || !loopAbRef.current) return;
+                playABSegmentPair(rs, re, us, ue, exact);
+              }, 320);
+            } else {
+              setPlayingTrack(null);
+            }
           }, ((ue - us) / playbackRate) * 1000 + 80);
         }, 260);
       }, ((re - rs) / playbackRate) * 1000 + 80);
     };
 
     const playABCompare = () => {
+      // Reuse exact word/issue endpoints when available instead of global ratio guess!
+      if (lastExactPairRef.current) {
+        const { rs, re, us, ue } = lastExactPairRef.current;
+        playABSegmentPair(rs, re, us, ue, true);
+        return;
+      }
       const d1 = refWs.current?.getDuration() || refDuration || 1;
       const d2 = userWs.current?.getDuration() || userDuration || 1;
       const start = abRange ? abRange.start : 0;
       const end = abRange ? Math.min(abRange.end, d1) : d1;
       const uStart = Math.min(d2 * (start / d1), Math.max(0, d2 - 0.3));
       const uEnd = Math.min(d2, Math.max(uStart + 0.4, d2 * (end / d1)));
-      playABSegmentPair(start, end, uStart, uEnd);
+      playABSegmentPair(start, end, uStart, uEnd, false);
     };
 
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
+        if (shortcutsDisabled) return;
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
         if (e.code === "Space" && e.shiftKey) {
@@ -258,7 +306,8 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           refStart - contextPad,
           refEnd + contextPad,
           userStart - contextPad,
-          userEnd + contextPad
+          userEnd + contextPad,
+          true
         );
       },
       seekBoth: (timeSec: number) => {
@@ -272,6 +321,7 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
     const clearRegion = () => {
       refRegions.current?.clearRegions();
       userRegions.current?.clearRegions();
+      lastExactPairRef.current = null;
       setAbRange(null);
     };
 
@@ -316,6 +366,20 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
             >
               <ArrowLeftRight className="h-3.5 w-3.5" />
               {abRange ? `A/B (${abRange.start.toFixed(1)}–${abRange.end.toFixed(1)}s)` : "A/B 对比"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setLoopAb((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                loopAb
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-slate-200 bg-white text-slate-600 hover:text-slate-900"
+              }`}
+              title="开启后 A/B 会循环连播，直到点击停止或按 Esc"
+            >
+              <Repeat className="h-3.5 w-3.5" />
+              循环：{loopAb ? "开" : "关"}
             </button>
 
             {playingTrack && (

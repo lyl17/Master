@@ -4,10 +4,8 @@ import json
 import re
 from typing import Any
 
-# Common American English vowel IPA symbols (for vowel micro-deviation detection)
 IPA_VOWEL_CHARS = set("iɪeɛæɑɒɔʊuʌəɜɚɝɐɨʉɯɤoœøa")
 
-# Common American English reduction / dialect variants where Azure lexicon often over-penalizes
 REDUCTION_HINT_WORDS = {
     "towards": "美音常省去 /əw/ 读作 /tɔːrdz/，Azure 易按全音严判",
     "toward": "美音常省去 /əw/ 读作 /tɔːrd/，Azure 易按全音严判",
@@ -34,55 +32,107 @@ def _is_vowel_phoneme(ph: str) -> bool:
 
 def _extract_vowel_micro_issues(
     words: list[dict[str, Any]],
-    ref_word_map: dict[str, dict[str, Any]],
+    pair_by_user_idx: dict[int, dict[str, Any]],
+    ref_azure: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
-    V1.1 rule: Even when a word's total score >= 75, flag it if any vowel phoneme
-    scores < 72 OR if NBestPhonemes[0] deviates from the target phoneme.
+    V1.1.1 hardened rule:
+      - Removed the buggy `top_sc >= 20` shortcut!
+      - If ref_azure is available on the exact aligned ref_idx, compute RELATIVE margin:
+          delta_m = (user_alt - user_target) - (ref_alt - ref_target)
+          delta_a = ref_ph_score - user_ph_score
+        Only flag when ref is solid (>= 80), delta_a >= 15, user margin >= 10, delta_m >= 15.
+      - Without ref_azure, require genuine vowel score < 72 OR (alt_score - ph_score >= 12).
     """
+    ref_words_raw = (ref_azure.get("words") or []) if (ref_azure and ref_azure.get("enabled")) else []
     issues: list[dict[str, Any]] = []
-    for w in words:
+
+    for u_idx, w in enumerate(words):
         err = w.get("error_type") or "None"
         if err in ("Omission", "Insertion"):
             continue
         acc = w.get("accuracy_score")
         if acc is None or acc < 75:
-            # Already captured as a word-level pronunciation issue
             continue
 
         word_str = w.get("word", "")
         norm = _norm(word_str)
         u_start = round(float(w.get("offset_sec", 0.0)), 3)
         u_end = round(u_start + float(w.get("duration_sec", 0.3)), 3)
-        rw = ref_word_map.get(norm)
-        r_start = rw["ref_start_sec"] if rw else u_start
-        r_end = rw["ref_end_sec"] if rw else u_end
+        pair = pair_by_user_idx.get(u_idx)
+        r_idx = pair["ref_idx"] if pair else None
+        r_start = pair["ref_start_sec"] if pair else u_start
+        r_end = pair["ref_end_sec"] if pair else u_end
+        pair_id = pair["pair_id"] if pair else f"u-{u_idx}"
+
+        ref_w = ref_words_raw[r_idx] if (r_idx is not None and 0 <= r_idx < len(ref_words_raw)) else None
+        ref_phonemes = (ref_w.get("phonemes") or []) if ref_w else []
 
         best_deviation: dict[str, Any] | None = None
-        for p in (w.get("phonemes") or []):
+        for p_idx, p in enumerate(w.get("phonemes") or []):
             target_ph = (p.get("phoneme") or "").strip()
             ph_score = p.get("accuracy_score")
             nbest = p.get("nbest_phonemes") or []
-            if not target_ph or ph_score is None:
+            if not target_ph or ph_score is None or not _is_vowel_phoneme(target_ph):
                 continue
 
-            is_vowel = _is_vowel_phoneme(target_ph)
-            top_cand = nbest[0] if nbest else None
-            top_ph = (top_cand.get("phoneme") or "").strip() if top_cand else ""
-            top_sc = float(top_cand.get("score", 0)) if top_cand else 0.0
+            # Find strongest non-target alternative AND target score INSIDE NBest (same scale!)
+            alt_item = next(
+                (item for item in nbest if item.get("phoneme") and item["phoneme"] != target_ph and item.get("score") is not None),
+                None,
+            )
+            tgt_nbest_item = next(
+                (item for item in nbest if item.get("phoneme") == target_ph and item.get("score") is not None),
+                None,
+            )
+            alt_ph = alt_item["phoneme"].strip() if alt_item else None
+            alt_sc = float(alt_item["score"]) if alt_item else None
+            # Only compute margin between two NBest confidence scores (never alt_sc - accuracy_score!)
+            user_margin = (
+                round(alt_sc - float(tgt_nbest_item["score"]), 1)
+                if (alt_sc is not None and tgt_nbest_item is not None)
+                else None
+            )
 
-            deviated = bool(top_ph and top_ph != target_ph and (top_sc > float(ph_score) or top_sc >= 20))
-            low_vowel = is_vowel and float(ph_score) < 72.0
+            # Relative comparison against reference phoneme if aligned cleanly
+            use_relative = False
+            delta_m = None
+            delta_a = None
+            if ref_phonemes and p_idx < len(ref_phonemes):
+                rp = ref_phonemes[p_idx]
+                if (rp.get("phoneme") or "").strip() == target_ph and rp.get("accuracy_score") is not None:
+                    ref_ph_score = float(rp["accuracy_score"])
+                    delta_a = round(ref_ph_score - float(ph_score), 1)
+                    if alt_ph and user_margin is not None:
+                        r_nbest = rp.get("nbest_phonemes") or []
+                        r_alt = next((x for x in r_nbest if x.get("phoneme") == alt_ph and x.get("score") is not None), None)
+                        r_tgt = next((x for x in r_nbest if x.get("phoneme") == target_ph and x.get("score") is not None), None)
+                        if r_alt is not None and r_tgt is not None:
+                            ref_margin = float(r_alt["score"]) - float(r_tgt["score"])
+                            delta_m = round(user_margin - ref_margin, 1)
+                            use_relative = True
 
-            if low_vowel or (is_vowel and deviated):
-                severity_score = (100.0 - float(ph_score)) + (12.0 if deviated else 0.0)
-                if best_deviation is None or severity_score > best_deviation["rank"]:
+            flagged = False
+            if use_relative and delta_m is not None and delta_a is not None:
+                if float(ref_phonemes[p_idx]["accuracy_score"]) >= 80.0 and delta_a >= 15.0 and (user_margin or 0) >= 10.0 and delta_m >= 15.0:
+                    flagged = True
+            else:
+                low_vowel = float(ph_score) < 72.0
+                strong_shift = (user_margin is not None and user_margin >= 12.0 and float(ph_score) < 82.0)
+                if low_vowel or strong_shift:
+                    flagged = True
+
+            if flagged:
+                rank_val = (100.0 - float(ph_score)) + (12.0 if (delta_m or 0) >= 15 else 0.0)
+                if best_deviation is None or rank_val > best_deviation["rank"]:
                     best_deviation = {
-                        "rank": severity_score,
+                        "rank": rank_val,
                         "target": target_ph,
                         "score": ph_score,
-                        "actual": top_ph if (top_ph and top_ph != target_ph) else None,
-                        "actual_score": top_sc if (top_ph and top_ph != target_ph) else None,
+                        "actual": alt_ph if (user_margin is not None and user_margin >= 10.0) else None,
+                        "actual_score": alt_sc if (user_margin is not None and user_margin >= 10.0) else None,
+                        "delta_m": delta_m,
+                        "delta_a": delta_a,
                         "nbest": nbest[:3],
                     }
 
@@ -91,18 +141,21 @@ def _extract_vowel_micro_issues(
             p_score = int(best_deviation["score"])
             actual = best_deviation["actual"]
             if actual:
-                title = f"元音微偏：{word_str}（/{target}/ 得分 {p_score}，偏近 /{actual}/）"
+                title = f"元音微偏：{word_str}（/{target}/ {p_score}，疑似偏近 /{actual}/）"
                 detail = (
-                    f"单词总分 {int(acc)} 及格，但核心元音 /{target}/ 仅 {p_score} 分，"
-                    f"NBest 第一候选实际偏向 /{actual}/。建议重点对比舌位与口型。"
+                    f"单词总分 {int(acc)} 及格，但元音 /{target}/ 得分 {p_score}，"
+                    f"候选置信分偏向 /{actual}/（仅作假设，请结合双轨 A/B 试听确认）。"
                 )
             else:
-                title = f"元音微偏：{word_str}（/{target}/ 得分 {p_score}）"
-                detail = f"单词总分 {int(acc)} 及格，但元音 /{target}/ 仅 {p_score} 分，建议对比原声把元音发饱满。"
+                title = f"元音待回听：{word_str}（/{target}/ 得分 {p_score}）"
+                detail = f"单词总分 {int(acc)} 及格，但元音 /{target}/ 仅 {p_score} 分，建议对比原声试听。"
 
             issues.append(
                 {
-                    "id": f"ph-micro-{norm}-{u_start}",
+                    "id": f"ph-micro-{pair_id}",
+                    "pair_id": pair_id,
+                    "ref_idx": r_idx,
+                    "user_idx": u_idx,
                     "source": "phoneme",
                     "category": "phoneme_micro",
                     "severity": "medium",
@@ -121,6 +174,8 @@ def _extract_vowel_micro_issues(
                         "score": best_deviation["score"],
                         "actual": actual,
                         "actual_score": best_deviation["actual_score"],
+                        "delta_m": best_deviation["delta_m"],
+                        "delta_a": best_deviation["delta_a"],
                         "nbest": best_deviation["nbest"],
                     },
                 }
@@ -134,50 +189,60 @@ def filter_top_issues(
     azure_result: dict[str, Any] | None = None,
     word_alignment: list[dict[str, Any]] | None = None,
     word_prosody_issues: list[dict[str, Any]] | None = None,
+    ref_azure: dict[str, Any] | None = None,
+    prosody_summary: dict[str, Any] | None = None,
     top_k: int = 5,
 ) -> list[dict[str, Any]]:
     """
-    V1.1 unified Top 5 ranking & strict deduplication across 4 categories:
-      1. Omission / Insertion / severe mispronunciation (word score < 60)
-      2. Word-level stress / weak-form prosody deviation (anchored via Parselmouth + Azure)
-      3. Word pronunciation needing polish (60 <= score < 78)
-      4. Vowel / single-phoneme micro-deviation (word score >= 75, vowel < 72 or NBest shifted)
-    Deduplicates strictly by (word.lower(), category) AND avoids duplicate words in Top 5.
+    V1.1.1 unified Top 5 ranking:
+      - Returns [] immediately when quality_status == 'invalid' or duration_mismatch == True
+      - Indexes EVERY card by exact pair_id / ref_idx / user_idx (fixes repeated word bug!)
+      - Uses relative NBest comparison against ref_azure when cached
+      - Strict deduplication by (word.lower(), category) and avoids duplicate words in Top 5
     """
-    ref_word_map: dict[str, dict[str, Any]] = {}
+    if prosody_summary:
+        if prosody_summary.get("duration_mismatch") or prosody_summary.get("quality_status") == "invalid":
+            return []
+
+    pair_by_user_idx: dict[int, dict[str, Any]] = {}
     for pair in (word_alignment or []):
-        k = pair.get("norm") or _norm(pair.get("word", ""))
-        if k and k not in ref_word_map:
-            ref_word_map[k] = pair
+        u_idx = pair.get("user_idx")
+        if u_idx is not None:
+            pair_by_user_idx[int(u_idx)] = pair
 
     candidates: list[dict[str, Any]] = []
 
     if azure_result and azure_result.get("enabled") and azure_result.get("words"):
-        for w in azure_result["words"]:
+        for u_idx, w in enumerate(azure_result["words"]):
             err = w.get("error_type") or "None"
             acc = w.get("accuracy_score")
             word = w.get("word", "")
             norm = _norm(word)
             u_start = round(float(w.get("offset_sec", 0.0)), 3)
             u_end = round(u_start + float(w.get("duration_sec", 0.3)), 3)
-            rw = ref_word_map.get(norm)
-            r_start = rw["ref_start_sec"] if rw else u_start
-            r_end = rw["ref_end_sec"] if rw else u_end
+            pair = pair_by_user_idx.get(u_idx)
+            r_idx = pair["ref_idx"] if pair else None
+            r_start = pair["ref_start_sec"] if pair else u_start
+            r_end = pair["ref_end_sec"] if pair else u_end
+            pair_id = pair["pair_id"] if pair else f"u-{u_idx}"
 
             if err == "Omission":
                 candidates.append(
                     {
-                        "id": f"az-omit-{norm}-{u_start}",
+                        "id": f"az-omit-{pair_id}",
+                        "pair_id": pair_id,
+                        "ref_idx": r_idx,
+                        "user_idx": u_idx,
                         "source": "azure",
                         "category": "omission",
-                        "severity": "high",
-                        "score": 100.0,
+                        "severity": "medium",
+                        "score": 86.0,
                         "start_sec": r_start,
                         "end_sec": r_end,
                         "user_start_sec": u_start,
                         "user_end_sec": u_end,
-                        "title": f"漏词：{word}",
-                        "detail": "Azure 检测到该单词可能被吞掉或未读出，点击回听前后上下文确认。",
+                        "title": f"疑似漏词：{word}",
+                        "detail": "连续识别模式下漏词检测仅供参考，请点击回听前后上下文确认。",
                         "word": word,
                         "error_type": err,
                         "accuracy_score": acc,
@@ -186,17 +251,20 @@ def filter_top_issues(
             elif err == "Insertion":
                 candidates.append(
                     {
-                        "id": f"az-ins-{norm}-{u_start}",
+                        "id": f"az-ins-{pair_id}",
+                        "pair_id": pair_id,
+                        "ref_idx": r_idx,
+                        "user_idx": u_idx,
                         "source": "azure",
                         "category": "insertion",
                         "severity": "medium",
-                        "score": 88.0,
+                        "score": 82.0,
                         "start_sec": r_start,
                         "end_sec": r_end,
                         "user_start_sec": u_start,
                         "user_end_sec": u_end,
-                        "title": f"多读/加音：{word}",
-                        "detail": "Azure 检测到原稿中不存在的音节或单词。",
+                        "title": f"疑似多读：{word}",
+                        "detail": "检测到原稿之外的音节或单词，请点击回听确认。",
                         "word": word,
                         "error_type": err,
                         "accuracy_score": acc,
@@ -211,9 +279,9 @@ def filter_top_issues(
                 ph_desc_parts = []
                 for p in weak_phonemes[:3]:
                     nbest = p.get("nbest_phonemes") or []
-                    top_alt = nbest[0]["phoneme"] if nbest and nbest[0].get("phoneme") != p.get("phoneme") else None
-                    if top_alt:
-                        ph_desc_parts.append(f"/{p['phoneme']}/ ({int(p['accuracy_score'])}, 偏近/{top_alt}/)")
+                    alt = next((x for x in nbest if x.get("phoneme") and x["phoneme"] != p.get("phoneme") and x.get("score") is not None), None)
+                    if alt and float(alt["score"]) - float(p["accuracy_score"]) >= 10.0:
+                        ph_desc_parts.append(f"/{p['phoneme']}/ ({int(p['accuracy_score'])}, 疑似偏近/{alt['phoneme']}/)")
                     else:
                         ph_desc_parts.append(f"/{p['phoneme']}/ ({int(p['accuracy_score'])})")
                 detail = f"单词发音得分 {int(acc)}。"
@@ -227,7 +295,10 @@ def filter_top_issues(
                     base_score *= 0.65
                 candidates.append(
                     {
-                        "id": f"az-word-{norm}-{u_start}",
+                        "id": f"az-word-{pair_id}",
+                        "pair_id": pair_id,
+                        "ref_idx": r_idx,
+                        "user_idx": u_idx,
                         "source": "azure",
                         "category": "pronunciation_severe" if (acc < 60 and not hint) else "pronunciation",
                         "severity": "medium" if hint else ("high" if acc < 60 else "medium"),
@@ -245,17 +316,13 @@ def filter_top_issues(
                     }
                 )
 
-        # Category 4: Vowel / phoneme micro-deviation even when word score >= 75
-        candidates.extend(_extract_vowel_micro_issues(azure_result["words"], ref_word_map))
+        candidates.extend(_extract_vowel_micro_issues(azure_result["words"], pair_by_user_idx, ref_azure=ref_azure))
 
-    # Category 2: Word-level stress / weak-form prosody deviations
     if word_prosody_issues:
         candidates.extend(word_prosody_issues)
     elif not (azure_result and azure_result.get("enabled")):
-        # Pure-local fallback when Azure is not active
         candidates.extend(prosody_issues)
 
-    # Sort highest priority first, then strictly deduplicate
     candidates.sort(key=lambda x: x.get("score", 0.0), reverse=True)
 
     seen_pair: set[tuple[str, str]] = set()
@@ -286,16 +353,13 @@ def build_coaching_prompt(
     azure_result: dict[str, Any] | None = None,
     word_alignment: list[dict[str, Any]] | None = None,
 ) -> str:
-    """
-    V1.1 upgraded coaching prompt: embeds structured JSON diagnostic payload containing
-    word-level delta_db / delta_st / dur_ratio and Azure NBestPhonemes substitutions.
-    """
-    # Collect word-level prosody evidence for flagged or high-delta words
+    """V1.1.1 coaching prompt with quality status, duration mismatch flags, and strict evidence rules."""
     word_prosody_evidence = []
     for p in (word_alignment or []):
         if p.get("diagnosis") or (p.get("delta_db") is not None and abs(p["delta_db"]) >= 2.5):
             word_prosody_evidence.append(
                 {
+                    "pair_id": p.get("pair_id"),
                     "word": p.get("word"),
                     "is_function_word": p.get("is_function_word"),
                     "ref_rel_db": p.get("ref_rel_db"),
@@ -307,7 +371,6 @@ def build_coaching_prompt(
                 }
             )
 
-    # Collect NBest phoneme deviations
     phoneme_evidence = []
     if azure_result and azure_result.get("enabled"):
         for w in (azure_result.get("words") or []):
@@ -316,7 +379,9 @@ def build_coaching_prompt(
                 nbest = ph.get("nbest_phonemes") or []
                 target = ph.get("phoneme", "")
                 sc = ph.get("accuracy_score")
-                if (sc is not None and sc < 75) or (nbest and nbest[0].get("phoneme") != target):
+                top_alt = next((x for x in nbest if x.get("phoneme") and x["phoneme"] != target and x.get("score") is not None), None)
+                margin_ok = bool(top_alt and sc is not None and float(top_alt["score"]) - float(sc) >= 10.0)
+                if (sc is not None and sc < 72) or margin_ok:
                     dev_list.append(
                         {
                             "target_ipa": target,
@@ -336,7 +401,10 @@ def build_coaching_prompt(
 
     diagnostic_payload = {
         "material": title,
+        "quality_status": prosody_summary.get("quality_status", "ok"),
+        "duration_mismatch": bool(prosody_summary.get("duration_mismatch")),
         "duration_ratio": prosody_summary.get("duration_ratio"),
+        "duration_warning": prosody_summary.get("duration_warning"),
         "pitch_range_st": {
             "ref": prosody_summary.get("ref_pitch_range_st"),
             "user": prosody_summary.get("user_pitch_range_st"),
@@ -349,8 +417,9 @@ def build_coaching_prompt(
         }
         if azure_result and azure_result.get("enabled")
         else None,
-        "top_5_issues": [
+        "top_issues": [
             {
+                "pair_id": i.get("pair_id"),
                 "source": i.get("source"),
                 "category": i.get("category"),
                 "word": i.get("word"),
@@ -366,9 +435,13 @@ def build_coaching_prompt(
 
     payload_json = json.dumps(diagnostic_payload, ensure_ascii=False, indent=2)
 
-    return f"""你是一位经验丰富的美音教练，擅长用简单直白、抓大放小的方法帮中文母语者快速纠音。
+    return f"""你是一位经验丰富且非常克制的美音教练。注意：你只读到了文字和客观声学 JSON，并没有直接听到录音。
 
-请严格基于以下【材料原稿】与【客观声学对比 JSON 证据】（包含词级 `delta_db` / `delta_st` / `dur_ratio` 与 Azure IPA `NBestPhonemes` 实际替代音素），为我输出一份精炼、可立刻照着练的纠音点评。不要凭空猜测，若属于常见美音弱读/省略（如 `towards`、`gonna`），请客观说明而非误判为错误。
+请严格遵守以下规则：
+1. 若 `quality_status` 为 `invalid` 或 `duration_mismatch` 为 `true`，**不要给出具体纠音结论**，只提示需要重录或截取单遍。
+2. 只依据可行动证据给 **0–2 个最优先的练习点**（允许 0 个），不要吹毛求疵。
+3. `NBestPhonemes` 只是候选置信分，**不要把它断言为已证实的舌位错误**；只作试听假设。
+4. 常见美音弱读/省略（如 `towards`、`gonna`）请客观说明而非误判为错误。
 
 ### 练习材料：{title}
 > {transcript.strip() or "（未填写原稿，请仅依据韵律指标给出建议）"}
@@ -379,10 +452,9 @@ def build_coaching_prompt(
 ```
 
 ### 请按以下结构输出 Markdown：
-1. **一句话总评**（先肯定优势，再点出最影响听感的 1 个核心差距）
-2. **Top 3–5 优先纠音点**（引用 JSON 中的 `delta_db`/`delta_st` 或 `target_ipa -> nbest` 实际偏差 → 给出正确嘴型/重音/弱读感觉 → 1 个 5 秒钟就能跟读的对比小口诀）
-3. **重音与弱读标注重排**（把原稿抄一遍，用**大写加粗**标出核心重音词，用 `_` 标出关键连读/弱读位置）
-4. **下一轮录音前的 1 个唯一目标**
+1. **一句话总评**（证据是否充分 + 当前最值得抓的 1 个重点）
+2. **0–2 个优先纠音点**（引用 JSON 中的 `delta_db`/`delta_st` 或 `target_ipa → nbest` 假设 → 一个 5 秒练法 → 一次复测标准）
+3. **重音与弱读标注重排**（区分「建议重音」与「实测偏差」）
 """
 
 
@@ -396,23 +468,23 @@ def build_next_story_prompt(
         for m in recent_mistakes:
             if m not in weak_points:
                 weak_points.append(m)
-    weak_text = "\n".join(f"- {w}" for w in weak_points[:8]) or "- 重音起伏、功能词弱读、连读节奏"
+    weak_text = "\n".join(f"- {w}" for w in weak_points[:4]) or "- 重音起伏、功能词弱读、连读节奏"
 
     return f"""你是一位美音口语私教。请根据我最近练习中暴露的薄弱点，为我写一段**适合朗读模仿的 30 秒微故事（约 65–85 个英文词）**。
 
 ### 参考风格（上一篇材料）：
 > {transcript.strip() or "（无）"}
 
-### 需要重点埋入并反复训练的薄弱点：
+### 需要重点埋入的 1–2 个训练目标：
 {weak_text}
 
 ### 要求：
 1. 地道美式日常口语风格，情绪自然有起伏，方便我练重音和语调。
-2. 自然融入上述薄弱发音/词组/弱读节奏，每个重点至少出现 2 次。
+2. 自然融入核心训练目标（复现 2 次即可，不要硬塞）。
 3. 输出格式：
-   - **微故事正文**（纯英文，方便我直接丢进 ElevenLabs 或找参考音）
+   - **微故事正文**（纯英文，方便导入 ElevenLabs 或找参考音）
    - **中文大意**
-   - **刻意埋点说明**（列出你埋了哪些训练目标及朗读提示）
+   - **刻意埋点说明**
 """
 
 
@@ -446,6 +518,7 @@ def build_siyuan_markdown(
         f"> {transcript.strip() or '（未填写）'}",
         "",
         "## 声学对比摘要",
+        f"- **质量状态**：`{prosody_summary.get('quality_status', 'ok')}`",
         f"- **时长对比**：参考 `{prosody_summary.get('ref_duration', 0):.2f}s` vs 我 `{prosody_summary.get('user_duration', 0):.2f}s`（`{prosody_summary.get('duration_ratio', 1.0):.2f}x`）",
         f"- **音高动态范围**：参考 `{prosody_summary.get('ref_pitch_range_st', 0):.1f}` 半音 vs 我 `{prosody_summary.get('user_pitch_range_st', 0):.1f}` 半音",
         f"- **DTW 音高相关性**：`{prosody_summary.get('pitch_correlation', 'N/A')}`（MAE `{prosody_summary.get('pitch_mae_st', 'N/A')}` 半音）{azure_line}",

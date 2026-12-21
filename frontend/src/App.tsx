@@ -14,6 +14,7 @@ export default function App() {
   const [sessions, setSessions] = useState<PracticeSession[]>([]);
   const [activeSession, setActiveSession] = useState<PracticeSession | null>(null);
   const [settings, setSettings] = useState<PublicSettings | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
   const [backendOk, setBackendOk] = useState<boolean | null>(null);
 
   const loadAll = useCallback(async () => {
@@ -35,6 +36,8 @@ export default function App() {
       });
     } catch {
       setBackendOk(false);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -42,12 +45,21 @@ export default function App() {
     loadAll();
   }, [loadAll]);
 
-  const handleSessionChange = (s: PracticeSession) => {
+  const handleActivateSession = (s: PracticeSession) => {
     setActiveSession(s);
     setSessions((prev) => {
       const exists = prev.some((item) => item.id === s.id);
       return exists ? prev.map((item) => (item.id === s.id ? s : item)) : [s, ...prev];
     });
+  };
+
+  // Update cached session metadata (e.g., debounced auto-save or verdict) WITHOUT switching activeSession
+  const handleUpdateSessionCache = (s: PracticeSession) => {
+    setSessions((prev) => {
+      const exists = prev.some((item) => item.id === s.id);
+      return exists ? prev.map((item) => (item.id === s.id ? s : item)) : [s, ...prev];
+    });
+    setActiveSession((cur) => (cur && cur.id === s.id ? s : cur));
   };
 
   const navItems: { id: Page; label: string; icon: React.ReactNode }[] = [
@@ -135,10 +147,12 @@ export default function App() {
 
         {page === "studio" && (
           <StudioPage
+            loading={loading}
             materials={materials}
             activeSession={activeSession}
             settings={settings}
-            onSessionChange={handleSessionChange}
+            onActivateSession={handleActivateSession}
+            onUpdateSessionCache={handleUpdateSessionCache}
             onMaterialCreated={(m) => setMaterials((prev) => [m, ...prev])}
             onGoSettings={() => setPage("settings")}
           />

@@ -20,8 +20,10 @@ def _now_iso() -> str:
 def get_conn() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
@@ -74,7 +76,12 @@ def init_db() -> None:
         sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
         if "word_alignment_json" not in sess_cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN word_alignment_json TEXT")
+        if "issue_verdicts_json" not in sess_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN issue_verdicts_json TEXT")
 
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_material_created ON sessions(material_id, created_at DESC, id DESC)"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -210,6 +217,15 @@ def list_materials() -> list[dict[str, Any]]:
         conn.close()
 
 
+def count_sessions_for_material(material_id: int) -> int:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM sessions WHERE material_id=?", (material_id,)).fetchone()
+        return int(row["cnt"]) if row else 0
+    finally:
+        conn.close()
+
+
 def get_material(material_id: int) -> dict[str, Any] | None:
     conn = get_conn()
     try:
@@ -254,17 +270,36 @@ def save_material_ref_cache(
     material_id: int,
     ref_words: list[dict[str, Any]] | None,
     ref_azure: dict[str, Any] | None,
+    expected_transcript: str | None = None,
 ) -> dict[str, Any] | None:
+    """
+    Save reference word cache. If expected_transcript is provided, only write when the
+    material's transcript still matches so a slow stale Azure response never overwrites newer edits.
+    """
     conn = get_conn()
     try:
-        conn.execute(
-            "UPDATE materials SET ref_words_json=?, ref_azure_json=? WHERE id=?",
-            (
-                json.dumps(ref_words, ensure_ascii=False) if ref_words is not None else None,
-                json.dumps(ref_azure, ensure_ascii=False) if ref_azure is not None else None,
-                material_id,
-            ),
-        )
+        if expected_transcript is not None:
+            cur = conn.execute(
+                "UPDATE materials SET ref_words_json=?, ref_azure_json=? WHERE id=? AND transcript=?",
+                (
+                    json.dumps(ref_words, ensure_ascii=False) if ref_words is not None else None,
+                    json.dumps(ref_azure, ensure_ascii=False) if ref_azure is not None else None,
+                    material_id,
+                    expected_transcript,
+                ),
+            )
+            if cur.rowcount == 0:
+                row = conn.execute("SELECT * FROM materials WHERE id=?", (material_id,)).fetchone()
+                return _material_to_dict(row) if row else None
+        else:
+            conn.execute(
+                "UPDATE materials SET ref_words_json=?, ref_azure_json=? WHERE id=?",
+                (
+                    json.dumps(ref_words, ensure_ascii=False) if ref_words is not None else None,
+                    json.dumps(ref_azure, ensure_ascii=False) if ref_azure is not None else None,
+                    material_id,
+                ),
+            )
         conn.commit()
         row = conn.execute("SELECT * FROM materials WHERE id=?", (material_id,)).fetchone()
         return _material_to_dict(row) if row else None
@@ -279,11 +314,20 @@ def delete_material(material_id: int) -> bool:
         if not mat:
             return False
         sess_rows = conn.execute("SELECT user_audio_file FROM sessions WHERE material_id=?", (material_id,)).fetchall()
+        ref_file = mat["ref_audio_file"]
         conn.execute("DELETE FROM sessions WHERE material_id=?", (material_id,))
         conn.execute("DELETE FROM materials WHERE id=?", (material_id,))
+        # Only unlink ref_audio_file if NO other forked material still references it
+        still_used = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM materials WHERE ref_audio_file=?",
+            (ref_file,),
+        ).fetchone()["cnt"]
         conn.commit()
 
-        for fname in [mat["ref_audio_file"], *[r["user_audio_file"] for r in sess_rows]]:
+        files_to_remove = [r["user_audio_file"] for r in sess_rows]
+        if still_used == 0:
+            files_to_remove.append(ref_file)
+        for fname in files_to_remove:
             p = AUDIO_DIR / fname
             if p.exists():
                 p.unlink(missing_ok=True)
@@ -434,10 +478,41 @@ def delete_session(session_id: int) -> bool:
         conn.close()
 
 
+def update_session_verdict(session_id: int, issue_id: str, verdict: str | None) -> dict[str, Any] | None:
+    """Atomically read-modify-write user verdict inside BEGIN IMMEDIATE so concurrent clicks never clobber."""
+    conn = get_conn()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT issue_verdicts_json FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if not row:
+            conn.execute("ROLLBACK")
+            return None
+        verdicts: dict[str, str] = json.loads(row["issue_verdicts_json"]) if row["issue_verdicts_json"] else {}
+        if verdict in ("improved", "retry", "false_positive"):
+            verdicts[issue_id] = verdict
+        else:
+            verdicts.pop(issue_id, None)
+        conn.execute(
+            "UPDATE sessions SET issue_verdicts_json=? WHERE id=?",
+            (json.dumps(verdicts, ensure_ascii=False), session_id),
+        )
+        conn.execute("COMMIT")
+        return get_session(session_id)
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
 def get_frequent_mistakes(limit: int = 12) -> list[dict[str, Any]]:
     conn = get_conn()
     try:
-        rows = conn.execute("SELECT top_issues_json FROM sessions ORDER BY created_at DESC LIMIT 40").fetchall()
+        rows = conn.execute("SELECT top_issues_json, issue_verdicts_json FROM sessions ORDER BY created_at DESC LIMIT 40").fetchall()
     finally:
         conn.close()
 
@@ -445,9 +520,13 @@ def get_frequent_mistakes(limit: int = 12) -> list[dict[str, Any]]:
     for r in rows:
         try:
             issues = json.loads(r["top_issues_json"])
+            verdicts = json.loads(r["issue_verdicts_json"]) if r["issue_verdicts_json"] else {}
         except Exception:
             continue
         for item in issues:
+            # Exclude user-confirmed false positives from mistake stats
+            if verdicts.get(item.get("id", "")) == "false_positive":
+                continue
             key = item.get("word") or item.get("title") or ""
             if not key:
                 continue
@@ -466,6 +545,7 @@ def get_frequent_mistakes(limit: int = 12) -> list[dict[str, Any]]:
 
 
 def _session_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    verdicts_raw = row["issue_verdicts_json"] if "issue_verdicts_json" in row.keys() else None
     return {
         "id": row["id"],
         "material_id": row["material_id"],
@@ -479,6 +559,7 @@ def _session_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "azure": json.loads(row["azure_json"]) if row["azure_json"] else None,
         "word_alignment": json.loads(row["word_alignment_json"]) if row["word_alignment_json"] else [],
         "top_issues": json.loads(row["top_issues_json"]),
+        "issue_verdicts": json.loads(verdicts_raw) if verdicts_raw else {},
         "feedback_md": row["feedback_md"],
         "next_story_md": row["next_story_md"],
         "notes": row["notes"],

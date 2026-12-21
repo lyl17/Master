@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Trash2, Clock, FolderOpen, AlertCircle, Play, Scissors, RefreshCw, Loader2, Check } from "lucide-react";
+import { Trash2, Clock, FolderOpen, AlertCircle, Play, Scissors, RefreshCw, Loader2, Check, Pencil } from "lucide-react";
 import { api } from "../api";
 import { MiniCropWaveform } from "../components/MiniCropWaveform";
 import type { Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
@@ -22,6 +22,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [cropSegments, setCropSegments] = useState<SegmentInfo[]>([]);
   const [cropStart, setCropStart] = useState("0");
   const [cropEnd, setCropEnd] = useState("0");
+  const [editMatId, setEditMatId] = useState<number | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editTranscript, setEditTranscript] = useState("");
   const [busyId, setBusyId] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -77,10 +80,44 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     }
     setBusyId(m.id);
     try {
-      await api.cropMaterial(m.id, s, e);
+      const res = await api.cropMaterial(m.id, s, e);
       setCropMatId(null);
       onRefresh();
-      showNotice(`已将「${m.title}」裁剪为单遍 (${(e - s).toFixed(1)}s) 并重建缓存`);
+      if (res.forked_from_id) {
+        showNotice(`已保留历史记录并另存为新单遍材料「${res.title}」`);
+      } else {
+        showNotice(`已将「${m.title}」裁剪为单遍 (${(e - s).toFixed(1)}s) 并重建缓存`);
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openEditPanel = (m: Material) => {
+    if (editMatId === m.id) {
+      setEditMatId(null);
+      return;
+    }
+    setCropMatId(null);
+    setEditMatId(m.id);
+    setEditTitle(m.title);
+    setEditTranscript(m.transcript);
+  };
+
+  const handleSaveEdit = async (m: Material) => {
+    setBusyId(m.id);
+    try {
+      const updated = await api.updateMaterial(m.id, {
+        title: editTitle.trim() || m.title,
+        transcript: editTranscript.trim(),
+      });
+      setEditMatId(null);
+      onRefresh();
+      if (updated.forked_from_id) {
+        showNotice(`已保留历史记录，并另存修订稿材料「${updated.title}」`);
+      } else {
+        showNotice(`已更新「${updated.title}」的原稿与词级缓存`);
+      }
     } finally {
       setBusyId(null);
     }
@@ -181,6 +218,15 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     <button
                       type="button"
                       disabled={busyId === m.id}
+                      onClick={() => openEditPanel(m)}
+                      className="rounded-lg p-1.5 text-slate-500 transition hover:bg-sky-50 hover:text-sky-700"
+                      title="编辑标题 / 修正原稿（如将 going to 改为 gonna）"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === m.id}
                       onClick={() => openCropPanel(m)}
                       className="rounded-lg p-1.5 text-slate-500 transition hover:bg-amber-50 hover:text-amber-700"
                       title="静音切分 / 裁剪为单遍"
@@ -206,8 +252,47 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     </button>
                   </div>
                 </div>
-                {m.transcript && (
+                {m.transcript && editMatId !== m.id && (
                   <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-slate-600">{m.transcript}</p>
+                )}
+
+                {editMatId === m.id && (
+                  <div className="mt-3 space-y-2 rounded-lg border border-sky-200 bg-white p-3">
+                    <input
+                      type="text"
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      className="studio-input w-full px-2.5 py-1.5 text-xs font-medium"
+                      placeholder="材料标题"
+                    />
+                    <textarea
+                      rows={4}
+                      value={editTranscript}
+                      onChange={(e) => setEditTranscript(e.target.value)}
+                      className="studio-input w-full px-2.5 py-1.5 text-xs leading-relaxed"
+                      placeholder="修正原稿（口语缩读按实际发音写 gonna / wanna）"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-slate-400">修改原稿后将自动重建词级缓存</span>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditMatId(null)}
+                          className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] text-slate-500 hover:bg-slate-50"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === m.id}
+                          onClick={() => handleSaveEdit(m)}
+                          className="rounded-lg bg-sky-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-sky-500"
+                        >
+                          保存修改
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
 
                 {cropMatId === m.id && (

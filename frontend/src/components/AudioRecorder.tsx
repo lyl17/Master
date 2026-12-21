@@ -3,10 +3,17 @@ import { Mic, Square, Play, Trash2 } from "lucide-react";
 
 interface AudioRecorderProps {
   onRecorded: (file: File) => void;
+  onCleared?: () => void;
+  onRecordingStateChange?: (recording: boolean) => void;
   disabled?: boolean;
 }
 
-export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabled }) => {
+export const AudioRecorder: React.FC<AudioRecorderProps> = ({
+  onRecorded,
+  onCleared,
+  onRecordingStateChange,
+  disabled,
+}) => {
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [level, setLevel] = useState(0);
@@ -113,6 +120,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
       recorder.start();
       startLevelMeter(stream);
       setRecording(true);
+      onRecordingStateChange?.(true);
       setSeconds(0);
       timerRef.current = window.setInterval(() => setSeconds((s) => s + 1), 1000);
     } catch {
@@ -129,6 +137,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
       mediaRecorderRef.current.stop();
     }
     setRecording(false);
+    onRecordingStateChange?.(false);
     cleanupMeter();
   };
 
@@ -136,6 +145,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({ onRecorded, disabl
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     setPreviewUrl(null);
     setSeconds(0);
+    onCleared?.();
   };
 
   const formatTime = (s: number) => {
