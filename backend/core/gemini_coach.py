@@ -400,3 +400,323 @@ def recommend_best_clips(
         "model": res.get("model"),
         "picks": picks,
     }
+
+
+def drill_sentence_audio_coach(
+    ref_wav: Path,
+    user_wav: Path,
+    reference_text: str,
+    azure_result: dict[str, Any] | None,
+    settings: dict[str, str],
+) -> dict[str, Any] | None:
+    """
+    Fast single-sentence / thought-group native-audio coaching from Gemini,
+    anchored on Azure word/phoneme scores + both 2-8s audio slices.
+    """
+    if not settings.get("gemini_api_key"):
+        return None
+
+    ref_bytes, ref_mime = _encode_compact_audio(ref_wav, max_sec=20.0)
+    usr_bytes, usr_mime = _encode_compact_audio(user_wav, max_sec=25.0)
+
+    az_summary = ""
+    if azure_result and azure_result.get("enabled"):
+        low_words = []
+        for w in (azure_result.get("words") or []):
+            sc = w.get("accuracy_score")
+            if w.get("error_type") == "Omission" or (sc is not None and sc < 85):
+                low_words.append(f"{w.get('word')}({sc if sc is not None else w.get('error_type')})")
+        az_summary = (
+            f"Azure 总分：准确 {azure_result.get('accuracy_score')}, "
+            f"流利 {azure_result.get('fluency_score')}, 韵律 {azure_result.get('prosody_score')}；"
+            f"偏低词：{', '.join(low_words) or '无明显低分词'}"
+        )
+
+    prompt = f"""你是严格务实的美音教练。请亲耳听完这两段短句音频（音频1 = 标准原声，音频2 = 学习者单句跟读），结合 Azure 线索给出**极精炼、直接可改**的单句点评。
+
+### 目标短句：
+> {reference_text}
+
+### Azure 线索：
+{az_summary or "（无 Azure 数据，请纯靠听觉判断）"}
+
+### {PERSONAL_PROFILE_TEXT}
+
+### 要求：
+1. 不客套，直接说真话；只用上面这句里的词举例。
+2. 严格只输出一个 ```json 代码块：
+```json
+{{
+  "verdict": "一句话总评这句像不像原声（语气/连读/清晰度）",
+  "fixes": [
+    "具体到某个词或连读的 1 句口腔/节奏改法（最多 2 条）"
+  ],
+  "pass_ready": true
+}}
+```
+"""
+
+    res = llm_client.generate_text(
+        prompt,
+        settings,
+        system_instruction="你是顶尖美音单句私教，用大白话在 20 秒内帮学生改准这一句。",
+        audio_parts=[
+            (ref_bytes, ref_mime, "音频1-这句原声"),
+            (usr_bytes, usr_mime, "音频2-学习者这句跟读"),
+        ],
+    )
+    if not res.get("ok"):
+        return {"ok": False, "message": res.get("message", "Gemini 单句点评失败")}
+    return {
+        "ok": True,
+        "model": res.get("model"),
+        "parsed": _extract_json(res.get("text", "")),
+        "raw_text": res.get("text", ""),
+    }
+
+
+def generate_voice_coach_demo(
+    mode: str,
+    target_kind: str,
+    text: str,
+    context: str,
+    diagnosis_summary: str,
+    tips: list[str],
+    settings: dict[str, str],
+    out_dir: Path,
+    phoneme_issues: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Generate a human-like spoken coaching demonstration using Gemini native TTS
+    (`gemini-3.8-flash-tts`), combining concrete visualizable lip-shape + tongue-position
+    cues for mispronounced words/phonemes in `bilingual` or `english` mode.
+    """
+    import hashlib
+    import wave
+
+    api_key = (settings.get("gemini_api_key") or "").strip()
+    if not api_key:
+        return {"ok": False, "message": "请先在「插件设置」配置 Gemini API Key。"}
+
+    norm_mode = "english" if mode == "english" else "bilingual"
+    norm_kind = "word" if target_kind == "word" else "sentence"
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return {"ok": False, "message": "缺少需要示范的英文内容。"}
+
+    clean_ctx = (context or "").strip()
+    clean_diag = (diagnosis_summary or "").strip()
+    clean_tips = [str(t).strip() for t in (tips or []) if str(t).strip()][:3]
+    clean_ph = [str(p).strip() for p in (phoneme_issues or []) if str(p).strip()][:4]
+
+    cache_payload = json.dumps(
+        {
+            "v": 2,
+            "mode": norm_mode,
+            "kind": norm_kind,
+            "text": clean_text,
+            "context": clean_ctx[:160],
+            "diag": clean_diag[:240],
+            "tips": clean_tips,
+            "ph": clean_ph,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(cache_payload.encode("utf-8")).hexdigest()[:16]
+    wav_name = f"coach_tts_{digest}.wav"
+    wav_path = out_dir / wav_name
+    meta_path = out_dir / f"coach_tts_{digest}.json"
+
+    if wav_path.exists() and wav_path.stat().st_size > 1000 and meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            return {
+                "ok": True,
+                "audio_url": f"/api/audio/{wav_name}",
+                "script": meta.get("script", ""),
+                "lip_shape": meta.get("lip_shape", ""),
+                "tongue_pos": meta.get("tongue_pos", ""),
+                "model": meta.get("model", "gemini-3.8-flash-tts"),
+                "mode": norm_mode,
+                "cached": True,
+            }
+        except Exception:
+            pass
+
+    # Step 1: Generate concrete lip-shape + tongue-position cues AND a TTS-ready spoken script
+    tips_text = "\n".join(f"- {t}" for t in clean_tips) if clean_tips else "无"
+    ph_text = "\n".join(f"- {p}" for p in clean_ph) if clean_ph else "无"
+
+    if norm_kind == "word":
+        if norm_mode == "bilingual":
+            script_prompt = f"""你是一位极擅长用“唇形 + 舌位 + 体感画面”教中国人纠音的美式英语私教。请针对单词 "{clean_text}" 给出**形象的唇形和舌位指导**，并写一段 **14~22 秒的直接口播稿**。
+原句上下文：{clean_ctx or "无"}
+学生读错的线索：{clean_diag or ph_text}
+补充提示：{tips_text}
+
+严格只输出一个 ```json 代码块：
+```json
+{{
+  "lip_shape": "1 句极形象的唇形与下巴动作（例如：先张大嘴竖塞两指，再迅速收圆往前噘）",
+  "tongue_pos": "1 句极形象的舌位与触点（例如：舌尖轻抵下门牙后，结尾舌尖稳稳顶住上门牙后牙龈）",
+  "spoken_script": "纯口语朗读稿（95字以内）：先指出学生哪里读偏了 -> 用画面感大白话讲清嘴唇和舌头怎么摆 -> 慢速夸张拆解读一遍这个词 -> 再用自然美音读两遍{('并带入原句短语读一遍' if clean_ctx else '')}。严禁出现任何音标斜杠 /.../、星号或括号动作说明！"
+}}
+```"""
+        else:
+            script_prompt = f"""You are an American English pronunciation coach famous for vivid, physical lip-shape and tongue-position coaching. Coach the word "{clean_text}".
+Context: {clean_ctx or "None"}
+Error clues: {clean_diag or ph_text}
+Notes: {tips_text}
+
+Output ONLY a ```json block:
+```json
+{{
+  "lip_shape": "1 crisp vivid cue for lips/jaw (in concise Chinese or English)",
+  "tongue_pos": "1 crisp vivid cue for tongue placement/contact",
+  "spoken_script": "Pure natural American English spoken script (under 55 words): briefly name what to adjust in lips and tongue using vivid everyday imagery -> demonstrate the word slowly with exaggerated mouth movement -> say it naturally twice{(' and once in the short phrase' if clean_ctx else '')}. NO IPA symbols, NO slashes, NO markdown, NO brackets."
+}}
+```"""
+    else:
+        if norm_mode == "bilingual":
+            script_prompt = f"""你是一位极擅长用“唇形 + 舌位 + 体感画面”教中国人纠音的美式英语私教。请结合下面这句的真实错音线索，给出最关键的**唇形与舌位纠偏**，并写一段 **16~26 秒的直接口播稿**。
+目标句子："{clean_text}"
+听音总评：{clean_diag or "注意核心词口型、弱读和连读"}
+音素与错词线索：
+{ph_text}
+重点改法：
+{tips_text}
+
+严格只输出一个 ```json 代码块：
+```json
+{{
+  "lip_shape": "针对本句最容易读偏的词，用 1 句形象大白话说明嘴唇/下巴怎么动",
+  "tongue_pos": "针对本句最容易读偏的音，用 1 句形象大白话说明舌尖/舌根放哪儿",
+  "spoken_script": "纯口语朗读稿（130字以内）：先挑出最需要改的 1 个错词或弱读，用极形象的唇形和舌位画面讲清怎么摆口型 -> 慢速夸张示范那个词/短语一遍 -> 最后说“来，按这个口型跟我完整读一遍地道美音：”然后用自然松弛的美音完整读一遍目标句子。严禁出现任何音标斜杠 /.../、星号或括号动作说明！"
+}}
+```"""
+        else:
+            script_prompt = f"""You are an American English pronunciation coach famous for vivid lip-shape and tongue-position coaching. Coach this sentence using the learner's real error clues:
+Target sentence: "{clean_text}"
+Diagnosis: {clean_diag or "Focus on vowel mouth shape, tongue placement, weak forms, and smooth linking."}
+Error clues:
+{ph_text}
+Key fixes:
+{tips_text}
+
+Output ONLY a ```json block:
+```json
+{{
+  "lip_shape": "1 vivid lip/jaw cue for the key trouble word",
+  "tongue_pos": "1 vivid tongue-position cue for the key trouble sound",
+  "spoken_script": "Pure natural American English spoken script (under 70 words): pinpoint the #1 trouble word or linking spot with a vivid lip-and-tongue cue -> demonstrate that phrase slowly -> say 'Now put it into the whole sentence naturally:' followed by the full sentence. NO IPA symbols, NO slashes, NO markdown, NO brackets."
+}}
+```"""
+
+    # Use fast text model for script generation so total latency stays crisp
+    script_settings = dict(settings)
+    script_settings["llm_provider"] = "gemini"
+    if not script_settings.get("gemini_model"):
+        script_settings["gemini_model"] = "gemini-3.8-flash"
+    script_res = llm_client.generate_text(
+        script_prompt,
+        script_settings,
+        system_instruction="你只输出严格合法的 JSON，spoken_script 里绝对不能出现任何音标符号、Markdown 或括号舞台指示。",
+    )
+    if not script_res.get("ok") or not (script_res.get("text") or "").strip():
+        return {"ok": False, "message": script_res.get("message") or "生成私教示范脚本失败"}
+
+    parsed_meta = _extract_json(script_res["text"]) or {}
+    lip_shape = str(parsed_meta.get("lip_shape") or "").strip()
+    tongue_pos = str(parsed_meta.get("tongue_pos") or "").strip()
+    raw_script = str(parsed_meta.get("spoken_script") or script_res["text"]).strip()
+
+    spoken_script = re.sub(r"[`*#_~]+", "", raw_script).strip()
+    spoken_script = re.sub(r"/[^/\s]{1,24}/", "", spoken_script).strip()
+
+    # Step 2: Synthesize with Gemini native TTS on v1beta
+    try:
+        from google import genai
+        from google.genai import types
+    except Exception as exc:
+        return {"ok": False, "message": f"缺少 google-genai SDK：{exc}"}
+
+    client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+    style_prefix = (
+        "Speak as a warm, clear, authentic General American English pronunciation coach. "
+        "Switch smoothly between natural Mandarin Chinese explanations and crisp, idiomatic American English demonstrations, "
+        "slowing down clearly when demonstrating mouth shape and pausing briefly before each English demonstration:\n\n"
+        if norm_mode == "bilingual"
+        else "Speak as a warm, clear, authentic General American English pronunciation coach with natural rhythm, exaggerated clarity during slow breakdowns, and smooth authentic American flow on full demonstrations:\n\n"
+    )
+
+    tts_models = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts"]
+    last_err = ""
+    used_model = ""
+    audio_bytes: bytes = b""
+    audio_mime: str = ""
+
+    for cand in tts_models:
+        try:
+            cfg = types.GenerateContentConfig(
+                response_modalities=["AUDIO"],
+                speech_config=types.SpeechConfig(
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore")
+                    )
+                ),
+            )
+            resp = client.models.generate_content(
+                model=cand,
+                contents=style_prefix + spoken_script,
+                config=cfg,
+            )
+            parts = resp.candidates[0].content.parts if resp.candidates else []
+            for p in parts:
+                if getattr(p, "inline_data", None) and p.inline_data.data:
+                    audio_bytes = p.inline_data.data
+                    audio_mime = (p.inline_data.mime_type or "").lower()
+                    used_model = cand
+                    break
+            if audio_bytes:
+                break
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+
+    if not audio_bytes:
+        return {"ok": False, "message": f"Gemini 语音合成失败：{last_err[:200]}"}
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if "wav" in audio_mime or audio_bytes[:4] == b"RIFF":
+        wav_path.write_bytes(audio_bytes)
+    else:
+        # Raw 24kHz 16-bit mono PCM (audio/L16;codec=pcm;rate=24000)
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(audio_bytes)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "script": spoken_script,
+                "lip_shape": lip_shape,
+                "tongue_pos": tongue_pos,
+                "model": used_model,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    return {
+        "ok": True,
+        "audio_url": f"/api/audio/{wav_name}",
+        "script": spoken_script,
+        "lip_shape": lip_shape,
+        "tongue_pos": tongue_pos,
+        "model": used_model,
+        "mode": norm_mode,
+        "cached": False,
+    }

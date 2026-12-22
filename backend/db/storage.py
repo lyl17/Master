@@ -88,6 +88,16 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS word_dictionary_cache (
+                word_key TEXT PRIMARY KEY,
+                word TEXT NOT NULL,
+                ipa TEXT NOT NULL DEFAULT '',
+                pos TEXT NOT NULL DEFAULT '',
+                meaning_cn TEXT NOT NULL DEFAULT '',
+                tip TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
             """
         )
         # Non-destructive column migrations for existing databases
@@ -1009,6 +1019,57 @@ def delete_saved_import_source(source_id: int) -> bool:
         cur = conn.execute("DELETE FROM saved_import_sources WHERE id=?", (source_id,))
         conn.commit()
         return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def get_cached_word_dict(word_key: str) -> dict[str, Any] | None:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT word_key, word, ipa, pos, meaning_cn, tip, updated_at FROM word_dictionary_cache WHERE word_key=?",
+            (word_key.lower().strip(),),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def save_cached_word_dict(
+    word_key: str,
+    word: str,
+    ipa: str,
+    pos: str,
+    meaning_cn: str,
+    tip: str = "",
+) -> dict[str, Any]:
+    now = _now_iso()
+    k = word_key.lower().strip()
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            INSERT INTO word_dictionary_cache (word_key, word, ipa, pos, meaning_cn, tip, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(word_key) DO UPDATE SET
+                ipa=excluded.ipa,
+                pos=excluded.pos,
+                meaning_cn=excluded.meaning_cn,
+                tip=excluded.tip,
+                updated_at=excluded.updated_at
+            """,
+            (k, word, ipa, pos, meaning_cn, tip, now),
+        )
+        conn.commit()
+        return {
+            "word_key": k,
+            "word": word,
+            "ipa": ipa,
+            "pos": pos,
+            "meaning_cn": meaning_cn,
+            "tip": tip,
+            "updated_at": now,
+        }
     finally:
         conn.close()
 

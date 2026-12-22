@@ -504,3 +504,46 @@ export interface TransferEvalParsed {
   pronunciation_carryover?: string;
   more_native_version?: string;
 }
+
+export interface WordDictLookupResponse {
+  word: string;
+  ipa: string;
+  pos: string;
+  meaning_cn: string;
+  tip: string;
+  cached: boolean;
+  audio_url: string | null;
+}
+
+export interface DrillCompareResponse {
+  ok: boolean;
+  ref_audio_url: string;
+  user_audio_url: string;
+  ref_duration: number;
+  user_duration: number;
+  reference_text: string;
+  prosody_summary: ProsodySummary;
+  azure: AzureResult | null;
+  top_issues: IssueItem[];
+  gemini_feedback?: {
+    ok: boolean;
+    model?: string;
+    message?: string;
+    parsed?: {
+      verdict?: string;
+      fixes?: string[];
+      pass_ready?: boolean;
+    } | null;
+  } | null;
+}
+
+export interface VoiceCoachDemoResponse {
+  ok: boolean;
+  audio_url: string;
+  script: string;
+  lip_shape?: string;
+  tongue_pos?: string;
+  model: string;
+  mode: "bilingual" | "english";
+  cached: boolean;
+}

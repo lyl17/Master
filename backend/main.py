@@ -29,6 +29,8 @@ from backend.core.audio_utils import (
 from backend.core.prompt_builder import (
     build_coaching_prompt,
     build_next_story_prompt,
+    build_siyuan_chapter_header,
+    build_siyuan_drill_section,
     build_siyuan_markdown,
     filter_top_issues,
 )
@@ -38,7 +40,11 @@ from backend.core.prosody_analyzer import (
     extract_word_prosody_features,
 )
 from backend.core import gemini_coach
-from backend.core.study_guide import build_deterministic_guide, generate_ai_reading_guide
+from backend.core.study_guide import (
+    apply_ai_intonation_calibration,
+    build_deterministic_guide,
+    generate_ai_reading_guide,
+)
 from backend.db import storage
 from backend.plugins import azure_eval, azure_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
 
@@ -605,12 +611,145 @@ def refresh_material_guide(material_id: int, body: GuideRefreshRequest | None = 
             )
             if ai_res.get("ok"):
                 guide["ai_guide"] = ai_res
+                apply_ai_intonation_calibration(guide, ai_res)
             elif not guide.get("groups"):
                 raise HTTPException(status_code=400, detail=ai_res.get("message", "生成原声导读失败"))
     elif prev_ai:
         guide["ai_guide"] = prev_ai
+        apply_ai_intonation_calibration(guide, prev_ai)
     storage.save_material_guide(material_id, guide)
     return guide
+
+
+@app.post("/api/materials/{material_id}/drill-compare")
+def drill_compare_phrase(
+    material_id: int,
+    start_sec: float = Form(...),
+    end_sec: float = Form(...),
+    reference_text: str = Form(...),
+    use_azure: bool = Form(True),
+    audio: UploadFile = File(...),
+) -> dict[str, Any]:
+    """
+    Lightweight sentence / thought-group drill comparison (no DB session clutter):
+    Slices the reference material to [start_sec, end_sec], runs local prosody + Azure word/phoneme scoring,
+    and returns instant playable A/B audio URLs + per-word IPA scores + top 3 issues.
+    """
+    from backend.core.ipa_dict import enrich_azure_words_with_ipa
+
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="参考材料不存在")
+    ref_src = storage.AUDIO_DIR / mat["ref_audio_file"]
+    if not ref_src.exists():
+        raise HTTPException(status_code=404, detail="参考音频文件丢失")
+    if end_sec <= start_sec or start_sec < 0:
+        raise HTTPException(status_code=400, detail="无效的句段起止时间")
+
+    pad_s = max(0.0, start_sec - 0.10)
+    pad_e = min(float(mat.get("duration") or end_sec + 0.15), end_sec + 0.14)
+    ref_slice_name = f"tmp_drill_ref_{uuid.uuid4().hex[:10]}.wav"
+    ref_slice_wav = storage.AUDIO_DIR / ref_slice_name
+    try:
+        trim_wav_segment(ref_src, ref_slice_wav, pad_s, pad_e, pad_sec=0.0)
+        ref_dur = get_audio_duration(ref_slice_wav)
+    except (ValueError, RuntimeError) as exc:
+        ref_slice_wav.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"截取参考句段失败：{exc}")
+
+    try:
+        usr_wav_name, usr_dur = _save_upload_as_wav(audio, prefix="tmp_drill_usr")
+    except RuntimeError as exc:
+        ref_slice_wav.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc))
+    usr_wav = storage.AUDIO_DIR / usr_wav_name
+
+    # Validate user recording quality only (do NOT block short-sentence Azure scoring on 1.5x duration ratio,
+    # because 0.7s of leading/trailing silence on a 2.5s phrase easily exceeds 1.5x!)
+    usr_quality = validate_audio_quality(usr_wav)
+    prosody = analyze_dual_tracks(ref_slice_wav, usr_wav)
+    summary = prosody["summary"]
+
+    settings = storage.get_all_settings()
+    azure_ready = bool(settings.get("azure_speech_key") and settings.get("azure_speech_region"))
+    azure_result: dict[str, Any] | None = None
+    word_alignment: list[dict[str, Any]] = []
+    word_prosody_issues: list[dict[str, Any]] = []
+
+    if not usr_quality["ok"]:
+        azure_result = {
+            "enabled": False,
+            "reason": usr_quality.get("message") or "未检测到有效人声，请靠近麦克风重录。",
+        }
+    elif use_azure and azure_ready and reference_text.strip():
+        azure_result = azure_eval.evaluate_pronunciation(
+            wav_path=usr_wav,
+            reference_text=reference_text.strip(),
+            speech_key=settings["azure_speech_key"],
+            speech_region=settings["azure_speech_region"],
+        )
+        # Reuse cached ref_words inside [start_sec, end_sec] (zero extra Azure quota on reference!)
+        cached_ref_words = [
+            w for w in (mat.get("ref_words") or [])
+            if float(w.get("offset_sec", 0.0)) >= start_sec - 0.15
+            and float(w.get("offset_sec", 0.0)) <= end_sec + 0.15
+        ]
+        if azure_result.get("enabled") and azure_result.get("words") and cached_ref_words:
+            shifted_ref = [
+                {
+                    **rw,
+                    "offset_sec": max(0.0, round(float(rw.get("offset_sec", 0.0)) - pad_s, 3)),
+                    "end_sec": max(0.0, round(float(rw.get("end_sec", 0.0)) - pad_s, 3)),
+                }
+                for rw in cached_ref_words
+            ]
+            user_words = extract_word_prosody_features(usr_wav, azure_result["words"])
+            word_alignment, word_prosody_issues = align_and_diagnose_word_prosody(shifted_ref, user_words)
+
+        azure_result = enrich_azure_words_with_ipa(azure_result, ref_azure=mat.get("ref_azure"), word_alignment=word_alignment)
+    elif use_azure:
+        azure_result = {
+            "enabled": False,
+            "reason": "未配置 Azure Speech Key，当前仅显示 Gemini 听音点评。",
+        }
+
+    top_issues = filter_top_issues(
+        prosody_issues=prosody["prosody_issues"],
+        azure_result=azure_result,
+        word_alignment=word_alignment,
+        word_prosody_issues=word_prosody_issues,
+        ref_azure=mat.get("ref_azure"),
+        prosody_summary=summary,
+        top_k=5,
+        focus_k=3,
+    )
+
+    # Also run fast Gemini single-sentence native-audio coaching when Gemini key is configured
+    gemini_feedback: dict[str, Any] | None = None
+    if usr_quality["ok"] and settings.get("gemini_api_key"):
+        try:
+            gemini_feedback = gemini_coach.drill_sentence_audio_coach(
+                ref_wav=ref_slice_wav,
+                user_wav=usr_wav,
+                reference_text=reference_text.strip(),
+                azure_result=azure_result,
+                settings=settings,
+            )
+        except Exception:
+            gemini_feedback = None
+
+    return {
+        "ok": True,
+        "ref_audio_url": f"/api/audio/{ref_slice_name}",
+        "user_audio_url": f"/api/audio/{usr_wav_name}",
+        "ref_duration": ref_dur,
+        "user_duration": usr_dur,
+        "reference_text": reference_text.strip(),
+        "prosody_summary": summary,
+        "azure": azure_result,
+        "top_issues": top_issues,
+        "gemini_feedback": gemini_feedback,
+    }
 
 
 @app.post("/api/materials/{material_id}/transfer-challenge")
@@ -1046,15 +1185,29 @@ def get_session_prompt(session_id: int, body: PromptRequest) -> dict[str, Any]:
             recent_mistakes=recent,
         )
     elif body.kind == "siyuan_md":
-        text = build_siyuan_markdown(
+        mat = storage.get_material(s["material_id"])
+        habits = storage.get_phoneme_habit_stats(limit=6).get("habits", [])
+        mistakes = storage.get_frequent_mistakes(limit=8)
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        header_md = build_siyuan_chapter_header(
+            date_str=date_str,
+            title=s["material_title"],
+            transcript=s["material_transcript"],
+            common_habits=habits,
+            frequent_mistakes=mistakes,
+            guide=mat.get("study_guide") if mat else None,
+        )
+        section_md = build_siyuan_markdown(
             title=s["material_title"],
             transcript=s["material_transcript"],
             prosody_summary=s["prosody"]["summary"],
-            top_issues=s["top_issues"],
+            top_issues=_filter_non_false_positive_issues(s),
             feedback_markdown=s["feedback_md"],
             next_story_markdown=s["next_story_md"],
             azure_result=s["azure"],
+            time_label=datetime.now().strftime("%H:%M"),
         )
+        text = header_md + "\n\n---\n\n" + section_md
     else:
         mat = storage.get_material(s["material_id"])
         text = build_coaching_prompt(
@@ -1285,27 +1438,101 @@ def push_siyuan(session_id: int) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="练习记录不存在")
 
     settings = storage.get_all_settings()
-    md = build_siyuan_markdown(
+    mat = storage.get_material(s["material_id"])
+    habits = storage.get_phoneme_habit_stats(limit=6).get("habits", [])
+    mistakes = storage.get_frequent_mistakes(limit=8)
+    now = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    time_str = now.strftime("%H:%M")
+
+    header_md = build_siyuan_chapter_header(
+        date_str=date_str,
+        title=s["material_title"],
+        transcript=s["material_transcript"],
+        common_habits=habits,
+        frequent_mistakes=mistakes,
+        guide=mat.get("study_guide") if mat else None,
+    )
+    section_md = build_siyuan_markdown(
         title=s["material_title"],
         transcript=s["material_transcript"],
         prosody_summary=s["prosody"]["summary"],
-        top_issues=s["top_issues"],
+        top_issues=_filter_non_false_positive_issues(s),
         feedback_markdown=s["feedback_md"],
         next_story_markdown=s["next_story_md"],
         azure_result=s["azure"],
+        time_label=time_str,
     )
-    date_str = datetime.now().strftime("%Y-%m-%d")
     safe_title = s["material_title"].replace("/", "-").strip()
     doc_path = f"/英语模仿纠音/{date_str} {safe_title}"
-    res = siyuan_exporter.push_markdown_to_siyuan(
+    res = siyuan_exporter.upsert_section_to_siyuan(
         base_url=settings.get("siyuan_url", ""),
         token=settings.get("siyuan_token", ""),
         notebook_id=settings.get("siyuan_notebook_id", ""),
         doc_path=doc_path,
-        markdown=md,
+        header_markdown=header_md,
+        section_markdown=section_md,
     )
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("message", "推送思源笔记失败"))
+    return res
+
+
+class PushDrillSiYuanRequest(BaseModel):
+    sentence_text: str
+    azure_result: dict[str, Any] | None = None
+    top_issues: list[dict[str, Any]] = []
+    gemini_verdict: str = ""
+    gemini_fixes: list[str] = []
+    lip_shape: str = ""
+    tongue_pos: str = ""
+    coach_script: str = ""
+
+
+@app.post("/api/materials/{material_id}/push-siyuan-drill")
+def push_siyuan_drill(material_id: int, body: PushDrillSiYuanRequest) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="参考材料不存在")
+
+    settings = storage.get_all_settings()
+    habits = storage.get_phoneme_habit_stats(limit=6).get("habits", [])
+    mistakes = storage.get_frequent_mistakes(limit=8)
+    now = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    time_str = now.strftime("%H:%M")
+
+    header_md = build_siyuan_chapter_header(
+        date_str=date_str,
+        title=mat["title"],
+        transcript=mat.get("transcript", ""),
+        common_habits=habits,
+        frequent_mistakes=mistakes,
+        guide=mat.get("study_guide"),
+    )
+    section_md = build_siyuan_drill_section(
+        sentence_text=body.sentence_text,
+        azure_result=body.azure_result,
+        top_issues=body.top_issues,
+        gemini_verdict=body.gemini_verdict,
+        gemini_fixes=body.gemini_fixes,
+        lip_shape=body.lip_shape,
+        tongue_pos=body.tongue_pos,
+        coach_script=body.coach_script,
+        time_label=time_str,
+    )
+    safe_title = mat["title"].replace("/", "-").strip()
+    doc_path = f"/英语模仿纠音/{date_str} {safe_title}"
+    res = siyuan_exporter.upsert_section_to_siyuan(
+        base_url=settings.get("siyuan_url", ""),
+        token=settings.get("siyuan_token", ""),
+        notebook_id=settings.get("siyuan_notebook_id", ""),
+        doc_path=doc_path,
+        header_markdown=header_md,
+        section_markdown=section_md,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "同步思源笔记失败"))
     return res
 
 
@@ -1338,6 +1565,106 @@ def tts_minimal_pair(body: TTSPairRequest) -> dict[str, Any]:
         "cached": res["cached"],
         "voice": res["voice"],
     }
+
+
+@app.get("/api/dictionary/lookup")
+def dictionary_lookup(word: str, context: str = "") -> dict[str, Any]:
+    """
+    Fast American English dictionary lookup with SQLite caching:
+    - Authoritative Cambridge-style US IPA from local CMUdict
+    - Concise Chinese meaning & pronunciation tip via Gemini (fallback: free dictionaryapi.dev)
+    - Optional pre-cached Azure US TTS audio URL when Azure is configured
+    """
+    import re
+    import httpx
+    from backend.core.ipa_dict import word_to_ipa
+
+    clean = re.sub(r"^[^a-zA-Z']+|[^a-zA-Z']+$", "", (word or "").strip())
+    if not clean:
+        raise HTTPException(status_code=400, detail="请提供有效的英文单词")
+    key = clean.lower()
+    local_ipa = word_to_ipa(clean) or ""
+    settings = storage.get_all_settings()
+
+    cached = storage.get_cached_word_dict(key)
+    if cached and cached.get("meaning_cn"):
+        result = {
+            "word": clean,
+            "ipa": local_ipa or cached.get("ipa") or "",
+            "pos": cached.get("pos") or "",
+            "meaning_cn": cached.get("meaning_cn") or "",
+            "tip": cached.get("tip") or "",
+            "cached": True,
+        }
+    else:
+        pos = ""
+        meaning_cn = ""
+        tip = ""
+        # 1. Try Gemini (fast, accurate Chinese meaning + US pronunciation tip)
+        if settings.get("gemini_api_key") or settings.get("openai_api_key"):
+            ctx_line = f"\n语境句：{context.strip()[:240]}" if context.strip() else ""
+            prompt = (
+                f"请给出英文单词 \"{clean}\" 的简明中文释义和美音发音小贴士。{ctx_line}\n"
+                "严格只输出一个 JSON 对象，不要其他文字：\n"
+                '{"pos":"词性缩写如 adj./v./n.","meaning_cn":"1-3个最常用中文义项（如有语境句把语境义放第一）","tip":"15字以内美音重音/连读/易错提醒，无坑可留空"}'
+            )
+            ai_res = llm_client.generate_text(prompt, settings)
+            if ai_res.get("ok"):
+                parsed = gemini_coach._extract_json(ai_res.get("text", ""))
+                if parsed:
+                    pos = str(parsed.get("pos") or "").strip()
+                    meaning_cn = str(parsed.get("meaning_cn") or "").strip()
+                    tip = str(parsed.get("tip") or "").strip()
+
+        # 2. Free fallback (dictionaryapi.dev) if LLM not configured or failed
+        if not meaning_cn:
+            try:
+                resp = httpx.get(
+                    f"https://api.dictionaryapi.dev/api/v2/entries/en/{key}",
+                    timeout=6.0,
+                )
+                if resp.status_code == 200:
+                    arr = resp.json()
+                    if isinstance(arr, list) and arr:
+                        meanings = arr[0].get("meanings") or []
+                        if meanings:
+                            pos = str(meanings[0].get("partOfSpeech") or "")
+                            defs = meanings[0].get("definitions") or []
+                            if defs:
+                                meaning_cn = str(defs[0].get("definition") or "")
+            except Exception:
+                pass
+
+        if meaning_cn:
+            storage.save_cached_word_dict(key, clean, local_ipa, pos, meaning_cn, tip)
+
+        result = {
+            "word": clean,
+            "ipa": local_ipa,
+            "pos": pos,
+            "meaning_cn": meaning_cn or "暂无释义（配置 Gemini API Key 可获得精准中文释义）",
+            "tip": tip,
+            "cached": False,
+        }
+
+    # Attach instant cached Azure US TTS URL if Azure Speech is configured
+    audio_url: str | None = None
+    if settings.get("azure_speech_key") and settings.get("azure_speech_region"):
+        try:
+            tts = azure_tts.synthesize_minimal_pair(
+                a=clean,
+                b=None,
+                speech_key=settings["azure_speech_key"],
+                speech_region=settings["azure_speech_region"],
+                output_dir=storage.AUDIO_DIR,
+            )
+            if tts.get("ok") and tts.get("filename"):
+                audio_url = f"/api/audio/{tts['filename']}"
+        except Exception:
+            pass
+
+    result["audio_url"] = audio_url
+    return result
 
 
 # ---- Settings & Plugin Diagnostics ----
@@ -1961,6 +2288,38 @@ def import_clip(body: ImportClipRequest) -> dict[str, Any]:
         "audio_url": f"/api/audio/{wav_name}",
         "material": mat,
     }
+
+
+# ---- Gemini Native TTS Voice Coach Demo (Bilingual / English-only) ----
+class VoiceCoachDemoRequest(BaseModel):
+    mode: str = "bilingual"  # "bilingual" | "english"
+    target_kind: str = "sentence"  # "sentence" | "word"
+    text: str
+    context: str = ""
+    diagnosis_summary: str = ""
+    tips: list[str] = []
+    phoneme_issues: list[str] = []
+
+
+@app.post("/api/coach/voice-demo")
+def api_coach_voice_demo(body: VoiceCoachDemoRequest) -> dict[str, Any]:
+    from backend.core.gemini_coach import generate_voice_coach_demo
+
+    settings = storage.get_all_settings()
+    res = generate_voice_coach_demo(
+        mode=body.mode,
+        target_kind=body.target_kind,
+        text=body.text,
+        context=body.context,
+        diagnosis_summary=body.diagnosis_summary,
+        tips=body.tips,
+        settings=settings,
+        out_dir=storage.AUDIO_DIR,
+        phoneme_issues=body.phoneme_issues,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message") or "语音示范生成失败")
+    return res
 
 
 # ---- Serve built frontend statically for fast single-process daily usage ----

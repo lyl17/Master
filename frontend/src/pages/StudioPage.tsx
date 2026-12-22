@@ -94,6 +94,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const [playheadSec, setPlayheadSec] = useState<number | null>(null);
   const [refPlayheadSec, setRefPlayheadSec] = useState<number | null>(null);
+  const [refPausedAt, setRefPausedAt] = useState<number>(0);
   const [refPlaybackRate, setRefPlaybackRate] = useState<0.8 | 1.0>(1.0);
   const [guideActiveGroupIdx, setGuideActiveGroupIdx] = useState<number | null>(null);
   const [rightTab, setRightTab] = useState<"issues" | "feedback" | "story">("issues");
@@ -118,11 +119,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [controlsOpen, setControlsOpen] = useState(false);
   const [showNewMat, setShowNewMat] = useState(false);
   const [importTab, setImportTab] = useState<"local" | "link">("local");
-  const [transcriptView, setTranscriptView] = useState<"compare" | "guide">("compare");
   const [activeGuide, setActiveGuide] = useState<StudyGuide | null>(null);
   const [guideLoading, setGuideLoading] = useState(false);
   const [guideAiLoading, setGuideAiLoading] = useState(false);
   const [showProsodyCurve, setShowProsodyCurve] = useState(false);
+  const [showWaveform, setShowWaveform] = useState(false);
+  const [showCompareSection, setShowCompareSection] = useState(true);
 
   const [inspectedWordIdx, setInspectedWordIdx] = useState<number | null>(null);
 
@@ -394,6 +396,42 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     return activeSession?.word_alignment?.find((p) => p.user_idx === uIdx);
   };
 
+  const playABClip = (rS: number, rE: number, uS: number, uE: number, pad = 0.35) => {
+    if (waveformRef.current) {
+      waveformRef.current.playABWordPair(rS, rE, uS, uE, pad);
+      return;
+    }
+    if (!activeSession) return;
+    stopSegmentPreview();
+    const refStart = Math.max(0, rS - pad);
+    const refEnd = Math.min(activeSession.ref_duration, Math.max(refStart + 0.3, rE + pad));
+    const usrStart = Math.max(0, uS - pad);
+    const usrEnd = Math.min(activeSession.user_duration, Math.max(usrStart + 0.3, uE + pad));
+
+    const playSegment = (url: string, start: number, end: number, onDone?: () => void) => {
+      const audio = new Audio(url);
+      segPreviewAudioRef.current = audio;
+      setPlayingPreviewKey("ab-clip");
+      audio.currentTime = start;
+      audio.play().catch(() => {
+        setPlayingPreviewKey(null);
+      });
+      const durMs = Math.max(300, (end - start) * 1000 + 80);
+      segPreviewTimerRef.current = window.setTimeout(() => {
+        audio.pause();
+        if (onDone) {
+          segPreviewTimerRef.current = window.setTimeout(onDone, 220);
+        } else {
+          setPlayingPreviewKey(null);
+        }
+      }, durMs);
+    };
+
+    playSegment(activeSession.ref_audio_url, refStart, refEnd, () => {
+      playSegment(activeSession.user_audio_url, usrStart, usrEnd);
+    });
+  };
+
   const activateIssue = (item: IssueItem) => {
     setActiveIssueId(item.id);
     if (item.user_idx !== undefined && item.user_idx !== null) {
@@ -401,7 +439,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     }
     const uS = item.user_start_sec ?? item.start_sec;
     const uE = item.user_end_sec ?? item.end_sec;
-    waveformRef.current?.playABWordPair(item.start_sec, item.end_sec, uS, uE, 0.4);
+    playABClip(item.start_sec, item.end_sec, uS, uE, 0.4);
   };
 
   const activateWord = (w: AzureWord, uIdx: number) => {
@@ -415,7 +453,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     const rE = pair?.ref_end_sec ?? w.offset_sec + w.duration_sec;
     const uS = pair?.user_start_sec ?? w.offset_sec;
     const uE = pair?.user_end_sec ?? w.offset_sec + w.duration_sec;
-    waveformRef.current?.playABWordPair(rS, rE, uS, uE, 0.4);
+    playABClip(rS, rE, uS, uE, 0.4);
   };
 
   const thoughtGroups = React.useMemo(() => {
@@ -441,9 +479,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const rE = Math.max(...refPairs.map((p) => p.ref_end_sec));
       const uS = Math.min(...refPairs.map((p) => p.user_start_sec));
       const uE = Math.max(...refPairs.map((p) => p.user_end_sec));
-      waveformRef.current?.playABWordPair(rS, rE, uS, uE, 0.2);
+      playABClip(rS, rE, uS, uE, 0.2);
+    } else if (waveformRef.current) {
+      waveformRef.current.seekAndPlayRef(grp.startSec, grp.endSec);
     } else {
-      waveformRef.current?.seekAndPlayRef(grp.startSec, grp.endSec);
+      previewDetectedSegment(activeSession.ref_audio_url, grp.startSec, grp.endSec, `tg-${groupIdx}`);
     }
   };
 
@@ -502,15 +542,25 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         return;
       }
 
-      // Pre-practice Study Guide shortcuts (!activeSession)
-      if (!activeSession) {
-        if (!selectedMaterial) return;
+      // Unified Study Guide shortcuts (Study Guide is always primary on top)
+      if (selectedMaterial) {
         if ((e.key === "r" || e.key === "R") && !e.metaKey && !e.ctrlKey && !e.altKey) {
           e.preventDefault();
           recorderRef.current?.toggleRecording();
           return;
         }
         if (isRecording) return;
+        if (activeSession && ["1", "2", "3", "4", "5"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (rightTab === "issues") {
+            const idx = Number(e.key) - 1;
+            const item = filteredIssues[idx];
+            if (item) {
+              e.preventDefault();
+              activateIssue(item);
+              return;
+            }
+          }
+        }
         const groups = activeGuide?.groups ?? [];
         if (e.key === "ArrowRight" && groups.length > 0) {
           e.preventDefault();
@@ -522,18 +572,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           const prev = guideActiveGroupIdx === null ? 0 : Math.max(0, guideActiveGroupIdx - 1);
           setGuideActiveGroupIdx(prev);
           playGuideGroup(groups[prev]);
-        } else if (e.key === " " && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        } else if (e.key === " " && !e.metaKey && !e.ctrlKey && !e.altKey && !showWaveform) {
           e.preventDefault();
           if (guideActiveGroupIdx !== null && groups[guideActiveGroupIdx]) {
             playGuideGroup(groups[guideActiveGroupIdx]);
           } else {
-            previewDetectedSegment(
-              selectedMaterial.ref_audio_url,
-              0,
-              selectedMaterial.duration,
-              "prepractice-ref-full",
-              { rate: refPlaybackRate, trackPlayhead: true }
-            );
+            toggleFullRefPlayback(false);
           }
         } else if ((e.key === "e" || e.key === "E") && !e.metaKey && !e.ctrlKey && !e.altKey) {
           e.preventDefault();
@@ -543,24 +587,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             openEchoForFull();
           }
         }
-        return;
-      }
-
-      if (isRecording) return;
-      if (["1", "2", "3", "4", "5"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        if (rightTab !== "issues") return;
-        const idx = Number(e.key) - 1;
-        const item = filteredIssues[idx];
-        if (item) {
-          e.preventDefault();
-          activateIssue(item);
-        }
-      } else if (e.key === "ArrowLeft" && thoughtGroups.length > 0) {
-        e.preventDefault();
-        playThoughtGroup(Math.max(0, activeGroupIdx - 1));
-      } else if (e.key === "ArrowRight" && thoughtGroups.length > 0) {
-        e.preventDefault();
-        playThoughtGroup(Math.min(thoughtGroups.length - 1, activeGroupIdx + 1));
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -569,16 +595,39 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const selectedMaterial = materials.find((m) => m.id === Number(selectedMaterialId));
 
-  const targetGuideMatId = activeSession ? activeSession.material_id : Number(selectedMaterialId) || null;
+  const targetGuideMatId = Number(selectedMaterialId) || activeSession?.material_id || null;
   const targetGuideMat = materials.find((m) => m.id === targetGuideMatId) ?? null;
+
+  const toggleFullRefPlayback = (forceRestart = false) => {
+    if (!selectedMaterial) return;
+    const key = "prepractice-ref-full";
+    if (!forceRestart && playingPreviewKey === key && segPreviewAudioRef.current) {
+      // Pause in place and remember exact timestamp so next click resumes!
+      const pausedAt = Number(segPreviewAudioRef.current.currentTime.toFixed(2));
+      stopSegmentPreview();
+      setRefPausedAt(pausedAt);
+      setRefPlayheadSec(pausedAt);
+      return;
+    }
+    const startAt =
+      !forceRestart && refPausedAt > 0.2 && refPausedAt < selectedMaterial.duration - 0.5
+        ? refPausedAt
+        : 0;
+    setRefPausedAt(0);
+    previewDetectedSegment(
+      selectedMaterial.ref_audio_url,
+      startAt,
+      selectedMaterial.duration,
+      key,
+      { rate: refPlaybackRate, trackPlayhead: true }
+    );
+  };
 
   useEffect(() => {
     setActiveGuide(null);
     setGuideActiveGroupIdx(null);
+    setRefPausedAt(0);
     if (!targetGuideMatId) return;
-    // In pre-practice mode (!activeSession), ALWAYS load the study guide immediately!
-    // In activeSession mode, load when user switches to the "guide" tab.
-    if (activeSession && transcriptView !== "guide") return;
 
     let cancelled = false;
     setGuideLoading(true);
@@ -590,7 +639,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         // Automatically trigger Gemini Layer 2 reading guide once for newly prepared materials
         const hasGemini = Boolean(settings?.configured.gemini);
         if (
-          !activeSession &&
           hasGemini &&
           !g.ai_guide?.ok &&
           g.groups.length > 0 &&
@@ -621,24 +669,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [targetGuideMatId, activeSession?.id, transcriptView, settings?.configured.gemini]);
-
-  const loadOrOpenGuide = async (matId: number) => {
-    setTranscriptView("guide");
-    if (activeGuide && guideLoading) return;
-    setGuideLoading(true);
-    try {
-      const g = await api.getMaterialGuide(matId);
-      setActiveGuide(g);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载预习总谱失败");
-    } finally {
-      setGuideLoading(false);
-    }
-  };
+  }, [targetGuideMatId, settings?.configured.gemini]);
 
   const handleRefreshGuide = async (withAi: boolean) => {
-    const matId = activeSession?.material_id ?? selectedMaterial?.id;
+    const matId = selectedMaterial?.id ?? activeSession?.material_id;
     if (!matId) return;
     if (withAi) setGuideAiLoading(true);
     else setGuideLoading(true);
@@ -656,10 +690,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const playGuideGroup = (g: GuideGroup) => {
-    if (activeSession && waveformRef.current) {
-      waveformRef.current.seekAndPlayRef(Math.max(0, g.start_sec - 0.08), g.end_sec + 0.12);
-      return;
-    }
     const mat = targetGuideMat ?? selectedMaterial;
     if (!mat) return;
     previewDetectedSegment(
@@ -672,10 +702,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const playGuideRange = (startSec: number, endSec: number, key: string) => {
-    if (activeSession && waveformRef.current) {
-      waveformRef.current.seekAndPlayRef(startSec, endSec);
-      return;
-    }
     const mat = targetGuideMat ?? selectedMaterial;
     if (!mat) return;
     previewDetectedSegment(mat.ref_audio_url, startSec, endSec, key, {
@@ -837,16 +863,18 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const session = await api.compareAudio(form);
       onActivateSession(session);
       setOptionsOpen(false);
-      window.scrollTo(0, 0);
+      setShowCompareSection(true);
       setFeedbackDraft(session.feedback_md || "");
       setStoryDraft(session.next_story_md || "");
       setUserFile(null);
       setUserDetect(null);
       setControlsOpen(false);
-      setTranscriptView("compare");
       setIssueScope("focus");
       setIssueCategory("all");
       setRightTab("issues");
+      requestAnimationFrame(() =>
+        document.getElementById("latest-compare")?.scrollIntoView({ behavior: "smooth", block: "start" })
+      );
       showToast(
         session.prosody.summary.duration_mismatch
           ? "已保存记录，但检测到时长不匹配（已熔断 DTW 曲线）"
@@ -923,16 +951,18 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const session = await api.compareAudio(form);
       onActivateSession(session);
       setOptionsOpen(false);
-      window.scrollTo(0, 0);
+      setShowCompareSection(true);
       setFeedbackDraft(session.feedback_md || "");
       setStoryDraft(session.next_story_md || "");
       setUserFile(null);
       setUserDetect(null);
       setControlsOpen(false);
-      setTranscriptView("compare");
       setIssueScope("focus");
       setIssueCategory("all");
       setRightTab("issues");
+      requestAnimationFrame(() =>
+        document.getElementById("latest-compare")?.scrollIntoView({ behavior: "smooth", block: "start" })
+      );
       showToast(
         session.prosody.summary.duration_mismatch
           ? "已保存记录，但检测到时长不匹配（已熔断 DTW 曲线）"
@@ -1215,9 +1245,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const activeIssueUserIdx =
     activeSession?.top_issues.find((i) => i.id === activeIssueId)?.user_idx ?? null;
 
-  const preparing = !activeSession && Boolean(selectedMaterial);
-  const importing = showNewMat && (controlsOpen || !activeSession);
-  const showCapture = activeSession ? controlsOpen : optionsOpen || !selectedMaterial;
+  const preparing = Boolean(selectedMaterial);
+  const importing = showNewMat;
+  const showCapture = optionsOpen || !selectedMaterial;
   const materialPicker = (
     <select
       aria-label="参考材料"
@@ -1287,16 +1317,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
       {materials.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          {activeSession ? (
-            <h2 className="studio-title min-w-0 basis-full truncate sm:flex-1" title={activeSession.material_title}>
-              {activeSession.material_title}
-            </h2>
-          ) : (
-            <div className="flex min-w-0 basis-full items-center gap-3 sm:max-w-xl sm:flex-1">
-              <h2 className="studio-title shrink-0">预习总谱</h2>
-              {materialPicker}
-            </div>
-          )}
+          <div className="flex min-w-0 basis-full items-center gap-3 sm:max-w-xl sm:flex-1">
+            <h2 className="studio-title shrink-0">预习总谱</h2>
+            {materialPicker}
+          </div>
           <div className="flex flex-wrap items-center gap-2">
             {geminiReady && (activeSession || selectedMaterial) && (
               <button
@@ -1308,11 +1332,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 <MessageSquareText className="size-3.5" /> 脱稿挑战
               </button>
             )}
-            {activeSession && (
-              <button type="button" disabled={isRecording} onClick={openEchoForFull} className="studio-action">
-                <Headphones className="size-4" /> Echo 跟读
-              </button>
-            )}
             <button type="button" disabled={isRecording} aria-expanded={importing}
               onClick={() => {
                 setControlsOpen(!importing);
@@ -1322,25 +1341,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               {importing ? <ChevronUp className="size-4" /> : <Plus className="size-4" />}
               {importing ? "收起导入" : "导入材料"}
             </button>
-            {activeSession ? (
-              <button type="button" disabled={isRecording} aria-expanded={controlsOpen && !importing}
-                onClick={() => { setShowNewMat(false); setControlsOpen(!controlsOpen || importing); }}
-                className="studio-action bg-sky-600 text-white hover:bg-sky-700">
-                <RotateCcw className="size-3.5" />
-                {isRecording ? "录音中…" : controlsOpen && !importing ? "收起录音栏" : "重录 / 新对比"}
-              </button>
-            ) : (
-              <button type="button" aria-expanded={showCapture && !importing} disabled={isRecording}
-                onClick={() => { setOptionsOpen(importing || !optionsOpen); setShowNewMat(false); }}
-                className="studio-action">
-                <SlidersHorizontal className="size-3.5" /> 录音选项与上传
-              </button>
-            )}
+            <button type="button" aria-expanded={showCapture && !importing} disabled={isRecording}
+              onClick={() => { setOptionsOpen(importing || !optionsOpen); setShowNewMat(false); }}
+              className="studio-action">
+              <SlidersHorizontal className="size-3.5" /> 录音选项与上传
+            </button>
           </div>
         </div>
       )}
 
-      {(controlsOpen || !activeSession) && (
+      {(importing || showCapture) && (
         <>
             {showNewMat && (
               <div hidden={isRecording} className="studio-card p-3 sm:p-5">
@@ -1745,124 +1755,211 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         </>
       )}
 
-      {/* Main Studio Stage */}
-      {!activeSession ? (
-        materials.length === 0 ? null : selectedMaterial ? (
-          <div hidden={importing && !isRecording} className="studio-card p-3 sm:p-5">
-            <StudyGuideCard
-              guide={activeGuide}
-              loading={guideLoading}
-              aiLoading={guideAiLoading}
-              geminiReady={geminiReady}
-              showIpa={showIpa}
-              onToggleIpa={toggleShowIpa}
-              playheadSec={refPlayheadSec}
-              activeGroupIdx={guideActiveGroupIdx}
-              onActiveGroupChange={setGuideActiveGroupIdx}
-              onRefreshLocal={() => handleRefreshGuide(false)}
-              onGenerateAi={() => handleRefreshGuide(true)}
-              onPlayGroup={playGuideGroup}
-              onEchoGroup={echoGuideGroup}
-              onPlayRange={playGuideRange}
-            />
+      {/* Main Studio Stage: Study Guide ALWAYS stays on top */}
+      {materials.length === 0 ? null : selectedMaterial ? (
+        <div hidden={importing && !isRecording} className="studio-card p-3 sm:p-5">
+          <StudyGuideCard
+            materialId={selectedMaterial.id}
+            guide={activeGuide}
+            loading={guideLoading}
+            aiLoading={guideAiLoading}
+            geminiReady={geminiReady}
+            showIpa={showIpa}
+            onToggleIpa={toggleShowIpa}
+            playheadSec={refPlayheadSec}
+            activeGroupIdx={guideActiveGroupIdx}
+            onActiveGroupChange={setGuideActiveGroupIdx}
+            onRefreshLocal={() => handleRefreshGuide(false)}
+            onGenerateAi={() => handleRefreshGuide(true)}
+            onPlayGroup={playGuideGroup}
+            onEchoGroup={echoGuideGroup}
+            onPlayRange={playGuideRange}
+          />
 
-            <div className="practice-dock" data-recording={isRecording} role="group" aria-label="练习控制">
-              <div className="dock-transport flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    previewDetectedSegment(
-                      selectedMaterial.ref_audio_url,
-                      0,
-                      selectedMaterial.duration,
-                      "prepractice-ref-full",
-                      { rate: refPlaybackRate, trackPlayhead: true }
-                    )
-                  }
-                  disabled={isRecording}
-                  className={`studio-action ${
-                    playingPreviewKey === "prepractice-ref-full"
-                      ? "bg-sky-700 text-white"
-                      : "bg-sky-600 text-white hover:bg-sky-700"
-                  }`}
-                >
-                  {playingPreviewKey === "prepractice-ref-full" ? <Square className="size-3 fill-current" /> : <Play className="size-3.5 fill-current" />}
-                  {playingPreviewKey === "prepractice-ref-full" ? "停止" : "听原声"}
-                </button>
-                <button
-                  type="button"
-                  disabled={isRecording}
-                  onClick={() => setRefPlaybackRate((r) => (r === 1.0 ? 0.8 : 1.0))}
-                  className="studio-action tabular-nums" title="切换原声倍速"
-                >
-                  {refPlaybackRate.toFixed(1)}×
-                </button>
-                <button type="button" disabled={isRecording} onClick={openEchoForFull} className="studio-action">
-                  <Headphones className="size-4" /> Echo
-                </button>
-                {recorder}
-              </div>
-
-              <div className="dock-tools flex flex-wrap items-center gap-3">
-                {comparing || detectingUser ? (
-                  <span role="status" className="flex items-center gap-1 text-xs text-sky-700">
-                    <Loader2 className="size-4 animate-spin" />{comparing ? "正在对齐双轨…" : "正在检测录音…"}
-                  </span>
-                ) : userFile && !isRecording && !importing ? (
-                  <button type="button" className="studio-action" onClick={() => {
-                    setOptionsOpen(true);
-                    requestAnimationFrame(() => document.getElementById("capture")?.scrollIntoView());
-                  }}>
-                    <span className="hidden sm:inline">查看录音并对比</span>
-                    <span className="sm:hidden">去对比</span>
-                  </button>
+          <div className="practice-dock" data-recording={isRecording} role="group" aria-label="练习控制">
+            <div className="dock-transport flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => toggleFullRefPlayback(false)}
+                disabled={isRecording}
+                className={`studio-action ${
+                  playingPreviewKey === "prepractice-ref-full"
+                    ? "bg-sky-700 text-white"
+                    : "bg-sky-600 text-white hover:bg-sky-700"
+                }`}
+              >
+                {playingPreviewKey === "prepractice-ref-full" ? (
+                  <Square className="size-3 fill-current" />
                 ) : (
-                  <span className="hidden text-xs text-slate-500 lg:inline">
-                    {isRecording ? "R 停止录音" : "← → 切意群　Space 播放　E 跟读　R 录音"}
-                  </span>
+                  <Play className="size-3.5 fill-current" />
                 )}
+                {playingPreviewKey === "prepractice-ref-full"
+                  ? "暂停"
+                  : refPausedAt > 0.2
+                  ? `继续 ${Math.floor(refPausedAt / 60)}:${String(Math.floor(refPausedAt % 60)).padStart(2, "0")}`
+                  : "听原声"}
+              </button>
+              {refPausedAt > 0.2 && playingPreviewKey !== "prepractice-ref-full" && (
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => toggleFullRefPlayback(true)}
+                  title="从头重听原声"
+                  className="studio-action px-2"
+                >
+                  <RotateCcw className="size-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isRecording}
+                onClick={() => setRefPlaybackRate((r) => (r === 1.0 ? 0.8 : 1.0))}
+                className="studio-action tabular-nums" title="切换原声倍速"
+              >
+                {refPlaybackRate.toFixed(1)}×
+              </button>
+              <button type="button" disabled={isRecording} onClick={openEchoForFull} className="studio-action">
+                <Headphones className="size-4" /> Echo
+              </button>
+              {recorder}
+            </div>
+
+            <div className="dock-tools flex flex-wrap items-center gap-2">
+              {comparing || detectingUser ? (
+                <span role="status" className="flex items-center gap-1 text-xs text-sky-700">
+                  <Loader2 className="size-4 animate-spin" />{comparing ? "正在对齐双轨…" : "正在检测录音…"}
+                </span>
+              ) : userFile && !isRecording && !importing ? (
+                <button type="button" className="studio-action" onClick={() => {
+                  setOptionsOpen(true);
+                  requestAnimationFrame(() => document.getElementById("capture")?.scrollIntoView());
+                }}>
+                  <span className="hidden sm:inline">查看录音并对比</span>
+                  <span className="sm:hidden">去对比</span>
+                </button>
+              ) : activeSession ? (
                 <button
                   type="button"
                   onClick={() => {
-                    setControlsOpen(true);
-                    setShowNewMat(true);
-                    setImportTab("link");
-                    window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+                    setShowCompareSection(true);
+                    requestAnimationFrame(() =>
+                      document.getElementById("latest-compare")?.scrollIntoView({ behavior: "smooth", block: "start" })
+                    );
                   }}
-                  disabled={isRecording}
-                  title="继续切片" aria-label="继续切片" className="studio-action"
+                  className="studio-action border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                 >
-                  <Scissors className="size-4" />
-                  <span className="hidden sm:inline">继续切片</span>
+                  最新对比 ↓
                 </button>
-              </div>
+              ) : (
+                <span className="hidden text-xs text-slate-500 lg:inline">
+                  {isRecording ? "R 停止录音" : "← → 切意群　Space 播放　E 跟读　R 录音"}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setControlsOpen(true);
+                  setShowNewMat(true);
+                  setImportTab("link");
+                  window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+                }}
+                disabled={isRecording}
+                title="继续切片" aria-label="继续切片" className="studio-action"
+              >
+                <Scissors className="size-4" />
+                <span className="hidden sm:inline">继续切片</span>
+              </button>
             </div>
           </div>
-        ) : (
-          <div className="studio-card flex flex-col items-center justify-center px-6 py-14 text-center">
-            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-sky-50 text-sky-600 ring-1 ring-sky-200">
-              <FileAudio className="h-5 w-5" />
-            </div>
-            <h3 className="text-sm font-semibold text-slate-900">选择一段参考材料开始预习与练习</h3>
-          </div>
-        )
+        </div>
       ) : (
+        <div className="studio-card flex flex-col items-center justify-center px-6 py-14 text-center">
+          <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-sky-50 text-sky-600 ring-1 ring-sky-200">
+            <FileAudio className="h-5 w-5" />
+          </div>
+          <h3 className="text-sm font-semibold text-slate-900">选择一段参考材料开始预习与练习</h3>
+        </div>
+      )}
+
+      {/* Latest Take Comparison — cleanly displayed BELOW Study Guide */}
+      {activeSession && (
+        <section
+          id="latest-compare"
+          hidden={importing && !isRecording}
+          className="space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200/80 bg-white px-4 py-2.5 shadow-2xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-sm font-semibold text-slate-900">最新一次模仿对比</span>
+              {activeSession.azure?.enabled && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+                  <span className={`rounded-full border px-2 py-0.5 font-medium ${scoreTone(activeSession.azure.accuracy_score)}`}>
+                    准确 {activeSession.azure.accuracy_score ?? "-"}
+                  </span>
+                  <span className={`rounded-full border px-2 py-0.5 font-medium ${scoreTone(activeSession.azure.fluency_score)}`}>
+                    流利 {activeSession.azure.fluency_score ?? "-"}
+                  </span>
+                  <span className={`rounded-full border px-2 py-0.5 font-medium ${scoreTone(activeSession.azure.prosody_score)}`}>
+                    韵律 {activeSession.azure.prosody_score ?? "-"}
+                  </span>
+                  <span className={`rounded-full border px-2 py-0.5 font-medium ${scoreTone(activeSession.azure.completeness_score)}`}>
+                    完整 {activeSession.azure.completeness_score ?? "-"}
+                  </span>
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isRecording}
+                onClick={() => setShowWaveform((v) => !v)}
+                className={`studio-action text-xs ${
+                  showWaveform ? "border-sky-300 bg-sky-50 text-sky-700" : ""
+                }`}
+              >
+                <AudioLines className="size-3.5" />
+                {showWaveform ? "收起双轨波形" : "展开双轨波形"}
+              </button>
+              <button
+                type="button"
+                disabled={isRecording || reanalyzing}
+                onClick={handleReanalyze}
+                title="复用已缓存的音频与 Azure 数据重跑最新诊断规则"
+                className="studio-action text-xs"
+              >
+                <RefreshCw className={`size-3.5 ${reanalyzing ? "animate-spin" : ""}`} />
+                重跑诊断
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCompareSection((v) => !v)}
+                className="studio-action text-xs"
+              >
+                {showCompareSection ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                {showCompareSection ? "收起" : "展开"}
+              </button>
+            </div>
+          </div>
+
+          {showCompareSection && (
         <div
           ref={(node) => { if (node) node.inert = isRecording; }}
           className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12"
         >
           {/* LEFT MAIN STAGE */}
           <div className="min-w-0 space-y-4 lg:col-span-7 xl:col-span-8">
-            <DualWaveform
-              ref={waveformRef}
-              refUrl={activeSession.ref_audio_url}
-              userUrl={activeSession.user_audio_url}
-              refDuration={activeSession.ref_duration}
-              userDuration={activeSession.user_duration}
-              shortcutsDisabled={echoOpen || isRecording}
-              onTimeUpdate={handleTimeUpdate}
-              onTightLoopChange={setTightLoopActive}
-            />
+            {showWaveform && (
+              <DualWaveform
+                ref={waveformRef}
+                refUrl={activeSession.ref_audio_url}
+                userUrl={activeSession.user_audio_url}
+                refDuration={activeSession.ref_duration}
+                userDuration={activeSession.user_duration}
+                shortcutsDisabled={echoOpen || isRecording}
+                onTimeUpdate={handleTimeUpdate}
+                onTightLoopChange={setTightLoopActive}
+              />
+            )}
 
             <div className="flex flex-wrap items-center gap-2 lg:hidden">
               {(["issues", "feedback", "story"] as const).map((tab, i) => (
@@ -1879,38 +1976,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               <div className="studio-card p-4 sm:p-5">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-slate-900">对照原稿</span>
+                    <span className="text-sm font-semibold text-slate-900">逐词纠音对照</span>
                     <div className="studio-segments">
-                      <button
-                        type="button"
-                        onClick={() => setTranscriptView("compare")}
-                        aria-pressed={transcriptView === "compare"} className="text-slate-600 hover:text-slate-900"
-                      >
-                        纠音对比
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => loadOrOpenGuide(activeSession.material_id)}
-                        aria-pressed={transcriptView === "guide"} className="text-slate-600 hover:text-slate-900"
-                      >
-                        预习总谱
-                      </button>
+                      {FADE_LEVEL_ORDER.map((lv) => (
+                        <button
+                          key={lv}
+                          type="button"
+                          onClick={() => setFadeLevel(lv)}
+                          aria-pressed={fadeLevel === lv} className="text-slate-600 hover:text-slate-900"
+                        >
+                          {FADE_LEVEL_LABELS[lv]}
+                        </button>
+                      ))}
                     </div>
-                    {transcriptView === "compare" && (
-                      <div className="studio-segments">
-                        {FADE_LEVEL_ORDER.map((lv) => (
-                          <button
-                            key={lv}
-                            type="button"
-                            onClick={() => setFadeLevel(lv)}
-                            aria-pressed={fadeLevel === lv} className="text-slate-600 hover:text-slate-900"
-                          >
-                            {FADE_LEVEL_LABELS[lv]}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {(transcriptView === "guide" || (activeSession.azure?.enabled && activeSession.azure.words?.some((w) => w.phonemes?.length))) && (
+                    {activeSession.azure?.enabled && activeSession.azure.words?.some((w) => w.phonemes?.length) && (
                       <button
                         type="button"
                         onClick={toggleShowIpa}
@@ -1927,39 +2006,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       </button>
                     )}
                   </div>
-                  {activeSession.azure?.enabled && (
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 tabular-nums">
-                      <span className="font-medium">
-                        准确 {activeSession.azure.accuracy_score ?? "-"}
-                      </span>
-                      <span className="font-medium">
-                        流利 {activeSession.azure.fluency_score ?? "-"}
-                      </span>
-                      <span className="font-medium">
-                        韵律 {activeSession.azure.prosody_score ?? "-"}
-                      </span>
-                      <span className="font-medium">
-                        完整 {activeSession.azure.completeness_score ?? "-"}
-                      </span>
-                    </div>
-                  )}
                 </div>
 
-                {transcriptView === "guide" ? (
-                  <StudyGuideCard
-                    guide={activeGuide}
-                    loading={guideLoading}
-                    aiLoading={guideAiLoading}
-                    geminiReady={geminiReady}
-                    showIpa={showIpa}
-                    playheadSec={playheadSec}
-                    onRefreshLocal={() => handleRefreshGuide(false)}
-                    onGenerateAi={() => handleRefreshGuide(true)}
-                    onPlayGroup={playGuideGroup}
-                    onEchoGroup={echoGuideGroup}
-                    onPlayRange={playGuideRange}
-                  />
-                ) : fadeLevel === "hidden" ? (
+                {fadeLevel === "hidden" ? (
                   <button
                     type="button"
                     onClick={() => setFadeLevel("full")}
@@ -2763,6 +2812,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             </div>
           </div>
         </div>
+          )}
+        </section>
       )}
 
       {/* Fullscreen Echo Focus Trainer */}

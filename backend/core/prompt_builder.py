@@ -882,6 +882,218 @@ def build_next_story_prompt(
 """
 
 
+def _render_coaching_feedback_md(feedback_markdown: str) -> str:
+    """Convert structured 4-field Gemini coaching JSON into clean readable Markdown for SiYuan."""
+    raw = (feedback_markdown or "").strip()
+    if not raw:
+        return "_（尚未生成 AI 点评）_"
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, re.I)
+    cand = m.group(1).strip() if m else (raw if raw.startswith("{") else "")
+    if cand:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and isinstance(obj.get("cards"), list):
+                lines: list[str] = []
+                summary = str(obj.get("summary") or "").strip()
+                if summary:
+                    lines.append(f"> **总评**：{summary}")
+                    lines.append("")
+                for idx, card in enumerate(obj["cards"], 1):
+                    if not isinstance(card, dict):
+                        continue
+                    target = str(card.get("target") or f"要点 {idx}").strip()
+                    lines.append(f"#### {idx}. `{target}`")
+                    if card.get("auditory_gap"):
+                        lines.append(f"- **听感偏差**：{card['auditory_gap']}")
+                    if card.get("physical_anchor"):
+                        lines.append(f"- **👄 唇舌与体感动作**：{card['physical_anchor']}")
+                    if card.get("l1_pitfall"):
+                        lines.append(f"- **🇨🇳 中文习惯排雷**：{card['l1_pitfall']}")
+                    pairs = card.get("minimal_pairs") or []
+                    if pairs:
+                        pair_txts = []
+                        for p in pairs:
+                            if isinstance(p, dict):
+                                a = str(p.get("a") or "").strip()
+                                b = str(p.get("b") or "").strip()
+                                contrast = str(p.get("contrast") or "").strip()
+                                if a and b:
+                                    pair_txts.append(f"`{a}` ↔ `{b}`" + (f"（{contrast}）" if contrast else ""))
+                            elif isinstance(p, str) and p.strip():
+                                pair_txts.append(f"`{p.strip()}`")
+                        if pair_txts:
+                            lines.append(f"- **🔁 最小对立词自测**：{' ； '.join(pair_txts)}")
+                    if card.get("disagreement"):
+                        lines.append(f"- **补充说明**：{card['disagreement']}")
+                    lines.append("")
+                return "\n".join(lines).strip()
+        except Exception:
+            pass
+    return raw
+
+
+def _format_phoneme_and_word_issues(
+    top_issues: list[dict[str, Any]],
+    azure_result: dict[str, Any] | None = None,
+) -> list[str]:
+    """
+    Extract ONLY phoneme/pronunciation/word issues (explicitly excluding prosody/DTW noise).
+    """
+    lines: list[str] = []
+    # 1. Explicit phoneme & pronunciation issues (excluding prosody)
+    non_prosody = [
+        i for i in (top_issues or [])
+        if i.get("source") in ("azure", "phoneme") or i.get("category") in ("epenthesis_stop", "phoneme_micro", "pronunciation", "pronunciation_severe")
+    ]
+    for it in non_prosody[:10]:
+        lines.append(f"- **{it.get('title', '发音问题')}**：{it.get('detail', '')}")
+
+    # 2. Low-scoring words & phonemes directly from Azure if not already covered
+    if azure_result and azure_result.get("enabled"):
+        low_word_items: list[str] = []
+        for w in (azure_result.get("words") or []):
+            word = str(w.get("word") or "").strip()
+            if not word:
+                continue
+            sc = w.get("accuracy_score")
+            err = w.get("error_type") or "None"
+            low_phs = [
+                f"`/{p.get('phoneme')}/` ({int(round(float(p['accuracy_score'])))}分)"
+                for p in (w.get("phonemes") or [])
+                if p.get("accuracy_score") is not None and float(p["accuracy_score"]) < 80
+            ]
+            if err == "Omission":
+                low_word_items.append(f"`{word}`（漏读）")
+            elif (sc is not None and float(sc) < 85) or low_phs:
+                ipa = f" `/{w['canonical_ipa'].strip('/')}/`" if w.get("canonical_ipa") else ""
+                sc_str = f" {int(round(float(sc)))}分" if sc is not None else ""
+                ph_str = f" · 偏低音标：{'、'.join(low_phs)}" if low_phs else ""
+                low_word_items.append(f"`{word}`{ipa}{sc_str}{ph_str}")
+        if low_word_items:
+            lines.append("- **低分词与音标明细**：" + " ； ".join(low_word_items[:12]))
+
+    return lines
+
+
+def build_siyuan_chapter_header(
+    date_str: str,
+    title: str,
+    transcript: str,
+    common_habits: list[dict[str, Any]] | None = None,
+    frequent_mistakes: list[dict[str, Any]] | None = None,
+    guide: dict[str, Any] | None = None,
+) -> str:
+    """
+    Top section of a daily chapter note:
+    1) Cross-section common phoneme/word weaknesses (front and center!)
+    2) Original passage transcript
+    3) Native reading guide key traps (if available)
+    """
+    parts = [f"# {date_str} · {title}", ""]
+
+    # Cross-section common issues FIRST so learner sees recurring patterns across chapters
+    common_lines: list[str] = []
+    for h in (common_habits or [])[:5]:
+        t_ipa = h.get("target_ipa") or ""
+        a_ipa = h.get("actual_ipa") or ""
+        cnt = h.get("count") or 0
+        examples = h.get("examples") or []
+        ex_str = f"（常见词：{', '.join(f'`{e}`' for e in examples[:4])}）" if examples else ""
+        if t_ipa and a_ipa:
+            common_lines.append(f"- **音标偏移 `/{t_ipa}/ → /{a_ipa}/`**（近期 {cnt} 次）{ex_str}")
+        elif t_ipa:
+            common_lines.append(f"- **薄弱音标 `/{t_ipa}/`**（近期 {cnt} 次）{ex_str}")
+
+    for m in (frequent_mistakes or [])[:5]:
+        cat = str(m.get("category") or "")
+        if "stress" in cat or "pitch" in cat or "prosody" in cat:
+            continue
+        label = str(m.get("label") or "").strip()
+        cnt = m.get("count") or 0
+        if label:
+            common_lines.append(f"- **高频问题**：{label}（累计 {cnt} 次）")
+
+    if common_lines:
+        parts.extend(["## 跨部分共性问题（优先盯死）", *common_lines, ""])
+
+    parts.extend(
+        [
+            "## 原稿片段",
+            f"> {transcript.strip() or '（未填写）'}",
+            "",
+        ]
+    )
+
+    # Optional Study Guide native overview & key pronunciation traps
+    ai_parsed = ((guide or {}).get("ai_guide") or {}).get("parsed") or {}
+    if isinstance(ai_parsed, dict):
+        traps = ai_parsed.get("key_traps") or []
+        focus_words = ai_parsed.get("focus_words") or []
+        if traps or focus_words:
+            parts.append("## 本段重点词汇与发音陷阱")
+            for t in traps[:5]:
+                if isinstance(t, dict) and t.get("phrase"):
+                    tp = t.get("type") or "要点"
+                    parts.append(f"- **[{tp}] `{t['phrase']}`**：{t.get('tip', '')}")
+            if focus_words:
+                fw_txts = [
+                    f"`{fw.get('word', '')}` {fw.get('ipa', '')}" + (f"（{fw.get('drill', '')}）" if fw.get("drill") else "")
+                    for fw in focus_words[:5]
+                    if isinstance(fw, dict) and fw.get("word")
+                ]
+                if fw_txts:
+                    parts.append("- **先练难词**：" + " ； ".join(fw_txts))
+            parts.append("")
+
+    return "\n".join(parts).strip()
+
+
+def build_siyuan_drill_section(
+    sentence_text: str,
+    azure_result: dict[str, Any] | None,
+    top_issues: list[dict[str, Any]],
+    gemini_verdict: str = "",
+    gemini_fixes: list[str] | None = None,
+    lip_shape: str = "",
+    tongue_pos: str = "",
+    coach_script: str = "",
+    time_label: str = "",
+) -> str:
+    """Clean Markdown section for a single-sentence drill synced to SiYuan (no prosody metrics)."""
+    snippet = sentence_text.strip()
+    short_head = snippet[:42] + ("..." if len(snippet) > 42 else "")
+    stamp = f"（{time_label}）" if time_label else ""
+    parts = [f"### 句句精练 · {short_head}{stamp}", "", f"> {snippet}", ""]
+
+    if azure_result and azure_result.get("enabled"):
+        acc = azure_result.get("accuracy_score", "-")
+        flu = azure_result.get("fluency_score", "-")
+        parts.append(f"- **词级准确 / 流利**：准确 `{acc}` · 流利 `{flu}`")
+
+    pw_lines = _format_phoneme_and_word_issues(top_issues, azure_result)
+    if pw_lines:
+        parts.extend(["", "#### 音标与单词问题", *pw_lines])
+
+    if gemini_verdict or (gemini_fixes and len(gemini_fixes) > 0):
+        parts.extend(["", "#### AI 听音点评与改法"])
+        if gemini_verdict:
+            parts.append(f"- **总评**：{gemini_verdict.strip()}")
+        for fx in (gemini_fixes or []):
+            if str(fx).strip():
+                parts.append(f"- **改进动作**：{str(fx).strip()}")
+
+    if lip_shape or tongue_pos or coach_script:
+        parts.extend(["", "#### 唇形与舌位指导"])
+        if lip_shape:
+            parts.append(f"- **👄 唇形**：{lip_shape.strip()}")
+        if tongue_pos:
+            parts.append(f"- **👅 舌位**：{tongue_pos.strip()}")
+        if coach_script:
+            parts.append(f"- **🎙️ 私教示范要点**：{coach_script.strip()}")
+
+    return "\n".join(parts).strip()
+
+
 def build_siyuan_markdown(
     title: str,
     transcript: str,
@@ -890,42 +1102,33 @@ def build_siyuan_markdown(
     feedback_markdown: str,
     next_story_markdown: str = "",
     azure_result: dict[str, Any] | None = None,
+    time_label: str = "",
 ) -> str:
-    focus_issues = [i for i in top_issues if i.get("is_focus", True)][:6] or top_issues[:6]
-    issue_lines = "\n".join(
-        f"- **[{i.get('source', 'prosody').upper()}] {i['title']}** ({i['start_sec']:.2f}s–{i['end_sec']:.2f}s)：{i['detail']}"
-        for i in focus_issues
-    ) or "- 暂无显著异常点"
+    """
+    Clean full-take review section for SiYuan:
+    - Excludes DTW/prosody metrics & prosody-only items.
+    - Focuses on phoneme/word issues + full structured AI coaching feedback.
+    """
+    stamp = f" · {time_label}" if time_label else ""
+    parts = [f"### 整段复盘{stamp}", ""]
 
-    azure_line = ""
     if azure_result and azure_result.get("enabled"):
-        azure_line = (
-            f"\n- **Azure 评分**：准确度 `{azure_result.get('accuracy_score', '-')}` / "
-            f"流利度 `{azure_result.get('fluency_score', '-')}` / "
-            f"韵律度 `{azure_result.get('prosody_score', '-')}` / "
-            f"完整度 `{azure_result.get('completeness_score', '-')}`"
+        parts.append(
+            f"- **词级评分**：准确 `{azure_result.get('accuracy_score', '-')}` · "
+            f"流利 `{azure_result.get('fluency_score', '-')}` · "
+            f"完整 `{azure_result.get('completeness_score', '-')}`"
         )
+        parts.append("")
 
-    parts = [
-        f"# 英语模仿纠音记录：{title}",
-        "",
-        "## 原稿",
-        f"> {transcript.strip() or '（未填写）'}",
-        "",
-        "## 声学对比摘要",
-        f"- **质量状态**：`{prosody_summary.get('quality_status', 'ok')}`",
-        f"- **时长对比**：参考 `{prosody_summary.get('ref_duration', 0):.2f}s` vs 我 `{prosody_summary.get('user_duration', 0):.2f}s`（`{prosody_summary.get('duration_ratio', 1.0):.2f}x`）",
-        f"- **音高动态范围**：参考 `{prosody_summary.get('ref_pitch_range_st', 0):.1f}` 半音 vs 我 `{prosody_summary.get('user_pitch_range_st', 0):.1f}` 半音",
-        f"- **DTW 音高相关性**：`{prosody_summary.get('pitch_correlation', 'N/A')}`（MAE `{prosody_summary.get('pitch_mae_st', 'N/A')}` 半音）{azure_line}",
-        "",
-        "## 核心问题 Top 5",
-        issue_lines,
-        "",
-        "## 深度点评与复盘",
-        feedback_markdown.strip() or "_（尚未填写点评）_",
-    ]
+    pw_lines = _format_phoneme_and_word_issues(top_issues, azure_result)
+    parts.append("#### 音标与单词问题")
+    parts.extend(pw_lines if pw_lines else ["- 本次无明显音标或单词错误"])
+    parts.append("")
+
+    parts.append("#### AI 教练深度点评")
+    parts.append(_render_coaching_feedback_md(feedback_markdown))
 
     if next_story_markdown.strip():
-        parts.extend(["", "## 下期定制练习稿", next_story_markdown.strip()])
+        parts.extend(["", "#### 下期定制练习稿", next_story_markdown.strip()])
 
     return "\n".join(parts).strip() + "\n"

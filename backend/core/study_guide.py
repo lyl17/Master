@@ -875,21 +875,24 @@ def generate_ai_reading_guide(
 
 ### 要求（请严格遵守）：
 1. **只用本段原稿里实际出现的词举例**，禁止生造段外无关例词（如不要拿段外词对比）。
-2. 明确区分 **「原声里确实这样读」** 和 **「一般美音规则提醒」**，不要瞎编原声里不存在的缩读。
-3. **重点盯防学习者的 4 大高频弱点**（如本段出现对应词，请在 `key_traps` 或 `focus_words` 里点出来）：
+2. **语调与调核实听校准（核心！）**：Parselmouth 只看 F0 斜率，经常把列举/未完结时的“高位悬挂升调”（如 `getting pregnant↗, finding love↗, landing a new job↘`）误标成降调 `↘`。请以你**亲耳听到的真实语调**为准，在 `group_notes` 中为每个意群明确给出：
+   - `tone`: `"rise"`（升调/悬停上扬） / `"fall"`（降调落地） / `"level"`（平稳延续）
+   - `nucleus_word`: 该意群中真正承担语调转折或最核心强调的那个单词（必须是该意群里的原词）
+3. 明确区分 **「原声里确实这样读」** 和 **「一般美音规则提醒」**，不要瞎编原声里不存在的缩读。
+4. **重点盯防学习者的 4 大高频弱点**（如本段出现对应词，请在 `key_traps` 或 `focus_words` 里点出来）：
    - ⭐ 元音后 R 化不卷舌（含弱读 `/ər/` 如 `for`，以及美音 `/ɪr/` 实际偏紧长 `/iːr/`）
    - ⭐ `/z/` 容易读成 `/dz/`（但拼写自带 d 如 `words/needs` 读 `/dz/` 是对的）
    - ⭐ Light L 舌尖不到位 / Dark L 读成“欧”或丢掉
    - ⭐ 双元音 `/aɪ/` 开口度与滑音不够（以及 `/eɪ/ /oʊ/ /aʊ/` 滑音到位、`/æ/` 张口度、短松 `/ʊ/` 放松偏央元音 `/ə/` 不撅嘴）
-4. 音标严格使用剑桥美音规范：卷舌元音用 `ər / ɜːr / ɑːr / ɔːr`（不用 `ɚ / ɝ`），Flap T 用 `/t̬/`（不用 `ɾ`）。
-5. 禁止堆砌纯语言学黑话，用可感知的口腔动作大白话（如“停住不爆破”“轻弹成 d”“舌尖顶住上齿龈”“捏鼻子自查”）。
-6. 如果原声里有自然思考填充词（如 `and uh`、`um`），请明确标注「不用刻意模仿」。
-7. 严格只输出一个 ```json 代码块，格式如下：
+5. 音标严格使用剑桥美音规范：卷舌元音用 `ər / ɜːr / ɑːr / ɔːr`（不用 `ɚ / ɝ`），Flap T 用 `/t̬/`（不用 `ɾ`）。
+6. 禁止堆砌纯语言学黑话，用可感知的口腔动作大白话（如“停住不爆破”“轻弹成 d”“舌尖顶住上齿龈”“捏鼻子自查”）。
+7. 如果原声里有自然思考填充词（如 `and uh`、`um`），请明确标注「不用刻意模仿」。
+8. 严格只输出一个 ```json 代码块，格式如下：
 ```json
 {{
   "overall_feel": "一句话概括原声的整体语气、语速和起伏特征",
   "group_notes": [
-    {{"group": 1, "tip": "这个意群怎么读才像原声（1 句大白话）", "source": "heard"}}
+    {{"group": 1, "tone": "rise|fall|level", "nucleus_word": "本意群核心调核词", "tip": "这个意群怎么读才像原声（1 句大白话）", "source": "heard"}}
   ],
   "key_traps": [
     {{"phrase": "词组或单词", "type": "失爆/连读/闪音/易错元音/无需模仿", "tip": "具体做法（1 句）"}}
@@ -945,3 +948,76 @@ def generate_ai_reading_guide(
         "raw_text": raw_text,
         "parsed": parsed,
     }
+
+
+def apply_ai_intonation_calibration(
+    guide: dict[str, Any],
+    ai_guide: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Use Gemini's native-audio perceived `tone` (rise/fall/level) and `nucleus_word`
+    per thought group to calibrate Parselmouth's raw F0 slope arrows — fixing classic
+    acoustic false negatives like listing rise-rise-fall (`pregnant↗, love↗, job↘`).
+    """
+    if not guide or not ai_guide or not ai_guide.get("ok"):
+        return guide
+    parsed = ai_guide.get("parsed")
+    if not isinstance(parsed, dict):
+        return guide
+    notes = parsed.get("group_notes")
+    if not isinstance(notes, list):
+        return guide
+
+    groups = guide.get("groups") or []
+    words = guide.get("words") or []
+    tone_map = {
+        "rise": ("rise", "↗", "升调上扬"),
+        "fall": ("fall", "↘", "降调落地"),
+        "level": ("level", "→", "平稳延续"),
+    }
+
+    for item in notes:
+        if not isinstance(item, dict):
+            continue
+        try:
+            g_idx = int(item.get("group", 0)) - 1
+        except Exception:
+            continue
+        if not (0 <= g_idx < len(groups)):
+            continue
+        grp = groups[g_idx]
+        w_indices = grp.get("word_indices") or []
+
+        # 1. Calibrate nucleus word if Gemini identified a word inside this group
+        raw_nuc = _norm(str(item.get("nucleus_word") or ""))
+        if raw_nuc and w_indices:
+            matched_idx = None
+            for wi in w_indices:
+                if 0 <= wi < len(words) and _norm(str(words[wi].get("word") or "")) == raw_nuc:
+                    matched_idx = wi
+            if matched_idx is not None:
+                for wi in w_indices:
+                    if 0 <= wi < len(words):
+                        words[wi]["is_nucleus"] = wi == matched_idx
+                grp["nucleus_word_idx"] = matched_idx
+                grp["nucleus_word"] = words[matched_idx].get("word", grp.get("nucleus_word", ""))
+
+        # 2. Calibrate intonation arrow & label using Gemini's perceived tone
+        raw_tone = str(item.get("tone") or "").strip().lower()
+        if raw_tone in tone_map:
+            t_key, arrow, label = tone_map[raw_tone]
+            inton = dict(grp.get("intonation") or {})
+            inton["tone"] = t_key
+            inton["arrow"] = arrow
+            inton["label"] = f"{label}（Gemini 实听校准）"
+            inton["source"] = "gemini_heard"
+            grp["intonation"] = inton
+            nuc_w = grp.get("nucleus_word") or ""
+            if t_key == "rise":
+                grp["tone_label"] = f"从 {nuc_w} 上扬" if nuc_w else "升调上扬"
+            elif t_key == "fall":
+                grp["tone_label"] = f"从 {nuc_w} 降调" if nuc_w else "降调落地"
+            else:
+                grp["tone_label"] = "平稳延续"
+
+    return guide

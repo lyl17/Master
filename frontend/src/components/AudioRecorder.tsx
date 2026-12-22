@@ -11,6 +11,7 @@ interface AudioRecorderProps {
   onCleared?: () => void;
   onRecordingStateChange?: (recording: boolean) => void;
   disabled?: boolean;
+  hidePreview?: boolean;
 }
 
 export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(({
@@ -18,6 +19,7 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
   onCleared,
   onRecordingStateChange,
   disabled,
+  hidePreview = false,
 }, ref) => {
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
@@ -240,7 +242,7 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
           </div>
         )}
 
-        {previewUrl && !recording && (
+        {previewUrl && !recording && !hidePreview && (
           <div className="recording-preview flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
             <audio aria-label="试听我的录音" ref={previewRef} src={previewUrl} controls className="h-7 w-44" />
             <button

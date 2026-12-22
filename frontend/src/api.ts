@@ -1,5 +1,6 @@
 import type {
   DetectSegmentsResponse,
+  DrillCompareResponse,
   FullAudioReviewParsed,
   Material,
   HabitStatsResponse,
@@ -18,6 +19,8 @@ import type {
   TranscribeResponse,
   TransferChallengeParsed,
   TransferEvalParsed,
+  VoiceCoachDemoResponse,
+  WordDictLookupResponse,
 } from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -217,6 +220,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ a, b }),
     }),
+  lookupWord: (word: string, context?: string) =>
+    req<WordDictLookupResponse>(
+      `/api/dictionary/lookup?word=${encodeURIComponent(word)}${
+        context ? `&context=${encodeURIComponent(context)}` : ""
+      }`
+    ),
   pushSiYuan: (sessionId: number) =>
     req<{ ok: boolean; message: string; doc_id?: string }>(`/api/sessions/${sessionId}/push-siyuan`, {
       method: "POST",
@@ -243,6 +252,46 @@ export const api = {
     req<{ ok: boolean; model?: string; parsed: TransferEvalParsed | null }>(
       `/api/materials/${materialId}/transfer-eval`,
       { method: "POST", body: form }
+    ),
+  drillCompare: (materialId: number, form: FormData) =>
+    req<DrillCompareResponse>(`/api/materials/${materialId}/drill-compare`, {
+      method: "POST",
+      body: form,
+    }),
+  generateVoiceCoachDemo: (payload: {
+    mode: "bilingual" | "english";
+    target_kind: "sentence" | "word";
+    text: string;
+    context?: string;
+    diagnosis_summary?: string;
+    tips?: string[];
+    phoneme_issues?: string[];
+  }) =>
+    req<VoiceCoachDemoResponse>("/api/coach/voice-demo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  pushDrillToSiYuan: (
+    materialId: number,
+    payload: {
+      sentence_text: string;
+      azure_result?: unknown;
+      top_issues?: unknown[];
+      gemini_verdict?: string;
+      gemini_fixes?: string[];
+      lip_shape?: string;
+      tongue_pos?: string;
+      coach_script?: string;
+    }
+  ) =>
+    req<{ ok: boolean; message: string; doc_id?: string; appended?: boolean }>(
+      `/api/materials/${materialId}/push-siyuan-drill`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
     ),
 
   // Mistakes & Habits
