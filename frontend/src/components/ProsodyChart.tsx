@@ -43,7 +43,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec
       : "text-rose-600";
 
   return (
-    <div className="studio-card p-4 sm:p-5">
+    <div className="min-w-0 p-3 sm:p-5">
       <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-50 text-sky-600 ring-1 ring-sky-200">
@@ -122,7 +122,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec
           <div className="mt-1 font-mono text-sm font-semibold text-slate-900 tabular-nums">
             <span className="text-sky-600">{summary.ref_pitch_range_st.toFixed(1)}</span>
             <span className="mx-1.5 text-slate-300">vs</span>
-            <span className="text-amber-600">{summary.user_pitch_range_st.toFixed(1)}</span>
+            <span className="text-teal-700">{summary.user_pitch_range_st.toFixed(1)}</span>
           </div>
         </div>
         <div className="studio-subcard px-3.5 py-2.5">
@@ -189,7 +189,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec
                 />
                 <ReferenceLine y={0} stroke="#cbd5e1" strokeDasharray="4 4" />
                 {playheadSec !== null && playheadSec !== undefined && playheadSec > 0 && (
-                  <ReferenceLine x={playheadSec} stroke="#0284c7" strokeWidth={1.6} strokeOpacity={0.85} />
+                  <ReferenceLine x={playheadSec} stroke="#2363c6" strokeWidth={1.6} strokeOpacity={0.85} />
                 )}
                 <Tooltip
                   contentStyle={{
@@ -209,7 +209,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec
                 <Line
                   type="monotone"
                   dataKey={refKey}
-                  stroke="#0284c7"
+                  stroke="#2363c6"
                   strokeWidth={2.1}
                   dot={false}
                   connectNulls={false}
@@ -218,7 +218,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec
                 <Line
                   type="monotone"
                   dataKey={userKey}
-                  stroke="#d97706"
+                  stroke="#087d80"
                   strokeWidth={1.9}
                   dot={false}
                   connectNulls={false}
@@ -233,7 +233,7 @@ export const ProsodyChart: React.FC<ProsodyChartProps> = ({ prosody, playheadSec
               参考原声 (Ref)
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-1.5 w-5 rounded-full bg-amber-600" />
+              <span className="h-1.5 w-5 rounded-full bg-teal-700" />
               我的模仿 (Mine)
             </span>
           </div>

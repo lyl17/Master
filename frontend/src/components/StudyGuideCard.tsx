@@ -1,6 +1,34 @@
 import React, { useState } from "react";
-import { Play, Headphones, Sparkles, RefreshCw, Loader2, ChevronDown, ChevronUp } from "lucide-react";
-import type { GuideGroup, StudyGuide } from "../types";
+import {
+  Play,
+  Headphones,
+  Sparkles,
+  RefreshCw,
+  Loader2,
+  ChevronDown,
+  ChevronUp,
+  Volume2,
+  Eye,
+  EyeOff,
+} from "lucide-react";
+import type { GuideGroup, GuideWord, StudyGuide } from "../types";
+import { splitIpaPrimaryStress, splitWordPrimaryStress } from "../utils/syllableStress";
+
+type GuideDisplayMode = "full" | "stress_only" | "blind";
+type IpaDisplayMode = "key" | "all" | "off";
+
+const TRIVIAL_IPA_WORDS = new Set([
+  "a", "an", "the", "to", "of", "in", "on", "at", "by", "as", "if", "or", "so",
+  "up", "do", "go", "no", "be", "me", "my", "we", "he", "us", "am", "is", "it",
+  "i", "its", "it's", "i'm", "i've", "you", "you're", "you've", "and", "but",
+  "for", "not", "are", "was", "has", "had", "can", "get", "got", "one", "all",
+  "out", "her", "his", "our", "she", "him", "who", "how", "why", "way", "day",
+  "too", "now", "see", "new", "big", "old", "own", "man", "end", "put", "set",
+  "that", "this", "they", "them", "with", "from", "have", "been", "will", "just",
+  "when", "what", "some", "more", "than", "then", "into", "over", "also", "back",
+  "only", "come", "make", "like", "time", "very", "your", "good", "well", "know",
+  "take", "want", "need", "work", "mean", "even", "love", "job", "there's", "hey",
+]);
 
 interface StudyGuideCardProps {
   guide: StudyGuide | null;
@@ -8,10 +36,60 @@ interface StudyGuideCardProps {
   aiLoading: boolean;
   geminiReady: boolean;
   showIpa: boolean;
+  onToggleIpa?: () => void;
+  playheadSec?: number | null;
+  activeGroupIdx?: number | null;
+  onActiveGroupChange?: (idx: number | null) => void;
   onRefreshLocal: () => void;
   onGenerateAi: () => void;
   onPlayGroup: (g: GuideGroup) => void;
   onEchoGroup: (g: GuideGroup) => void;
+  onPlayRange?: (startSec: number, endSec: number, key: string) => void;
+}
+
+function normWord(w: string): string {
+  return (w || "").toLowerCase().replace(/[^a-z']/g, "");
+}
+
+function findPhraseRange(
+  phrase: string,
+  words: GuideWord[]
+): { start: number; end: number } | null {
+  if (!phrase || !words.length) return null;
+  const candidates = phrase
+    .split(/[\/|,]/)
+    .map((part) =>
+      part
+        .trim()
+        .split(/\s+/)
+        .map(normWord)
+        .filter(Boolean)
+    )
+    .filter((toks) => toks.length > 0);
+
+  const normList = words.map((w) => normWord(w.word));
+
+  for (const toks of candidates) {
+    const n = toks.length;
+    for (let i = 0; i <= normList.length - n; i++) {
+      let ok = true;
+      for (let j = 0; j < n; j++) {
+        if (normList[i + j] !== toks[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        const slice = words.slice(i, i + n);
+        const starts = slice.map((w) => w.start_sec).filter((v): v is number => typeof v === "number");
+        const ends = slice.map((w) => w.end_sec).filter((v): v is number => typeof v === "number");
+        if (starts.length > 0 && ends.length > 0) {
+          return { start: Math.min(...starts), end: Math.max(...ends) };
+        }
+      }
+    }
+  }
+  return null;
 }
 
 export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
@@ -20,14 +98,50 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
   aiLoading,
   geminiReady,
   showIpa,
+  onToggleIpa,
+  playheadSec = null,
+  activeGroupIdx: controlledGroupIdx,
+  onActiveGroupChange,
   onRefreshLocal,
   onGenerateAi,
   onPlayGroup,
   onEchoGroup,
+  onPlayRange,
 }) => {
   const [hoveredGroupIdx, setHoveredGroupIdx] = useState<number | null>(null);
   const [showGroupNotes, setShowGroupNotes] = useState<boolean>(false);
-  const [activeGroupIdx, setActiveGroupIdx] = useState<number | null>(null);
+  const [internalGroupIdx, setInternalGroupIdx] = useState<number | null>(null);
+  const [displayMode, setDisplayMode] = useState<GuideDisplayMode>("full");
+  const [ipaMode, setIpaMode] = useState<IpaDisplayMode>(() => {
+    try {
+      const saved = window.localStorage.getItem("studio_guide_ipa_mode");
+      if (saved === "key" || saved === "all" || saved === "off") return saved;
+    } catch {
+      // ignore
+    }
+    return showIpa ? "key" : "off";
+  });
+  const [selectedFocusIdx, setSelectedFocusIdx] = useState<number | null>(null);
+
+  const effectiveIpaMode: IpaDisplayMode = showIpa ? ipaMode : "off";
+  const handleSelectIpaMode = (next: IpaDisplayMode) => {
+    setIpaMode(next);
+    try {
+      window.localStorage.setItem("studio_guide_ipa_mode", next);
+    } catch {
+      // ignore
+    }
+    if (onToggleIpa) {
+      if (next === "off" && showIpa) onToggleIpa();
+      else if (next !== "off" && !showIpa) onToggleIpa();
+    }
+  };
+
+  const activeGroupIdx = controlledGroupIdx !== undefined ? controlledGroupIdx : internalGroupIdx;
+  const setActiveGroupIdx = (idx: number | null) => {
+    setInternalGroupIdx(idx);
+    onActiveGroupChange?.(idx);
+  };
 
   if (loading && !guide) {
     return (
@@ -49,7 +163,7 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
           type="button"
           disabled={busy}
           onClick={() => (geminiReady ? onGenerateAi() : onRefreshLocal())}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-600 to-violet-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:brightness-105 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:brightness-105 disabled:opacity-50"
         >
           {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
           {busy
@@ -82,13 +196,13 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
   return (
     <div className="space-y-3">
       {/* Top Toolbar: always visible above the sheet, holds active group replay/echo! */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+          <span className="text-xs font-medium text-slate-600">
             {sourceLabel} · {guide.groups.length} 意群
           </span>
           {activeGroup && guide.has_timing ? (
-            <div className="inline-flex flex-wrap items-center gap-1.5 rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] text-sky-900 ring-1 ring-sky-200">
+            <div className="inline-flex flex-wrap items-center gap-2 text-xs text-sky-900">
               <span className="font-mono font-semibold text-sky-700">
                 #{String(activeGroup.index + 1).padStart(2, "0")}
               </span>
@@ -98,7 +212,7 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
               <button
                 type="button"
                 onClick={() => onPlayGroup(activeGroup)}
-                className="inline-flex items-center gap-0.5 rounded bg-white px-1.5 py-0.5 font-medium text-sky-700 ring-1 ring-sky-200 hover:bg-sky-100"
+                className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-1.5 font-medium text-sky-700 hover:bg-sky-100"
               >
                 <Play className="h-2.5 w-2.5" />
                 再听
@@ -106,30 +220,74 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
               <button
                 type="button"
                 onClick={() => onEchoGroup(activeGroup)}
-                className="inline-flex items-center gap-0.5 rounded bg-emerald-600 px-1.5 py-0.5 font-medium text-white hover:bg-emerald-500"
+                className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1.5 font-medium text-slate-700 hover:bg-sky-100"
               >
                 <Headphones className="h-2.5 w-2.5" />
                 Echo
               </button>
             </div>
           ) : guide.has_timing ? (
-            <span className="hidden text-[11px] text-slate-400 sm:inline">
-              点击任意意群播放原声
+            <span className="hidden text-xs text-slate-500 sm:inline">
+              点词听意群
             </span>
           ) : null}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {guide.groups.length > 0 && (
+            <div className="studio-segments">
+              {(
+                [
+                  ["full", "完整"],
+                  ["stress_only", "只看重读"],
+                  ["blind", "盲听"],
+                ] as [GuideDisplayMode, string][]
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setDisplayMode(mode)}
+                  aria-pressed={displayMode === mode}
+                  className="text-slate-500 hover:text-slate-900"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {guide.groups.length > 0 && (
+            <div className="studio-segments" title="音标显示范围">
+              {(
+                [
+                  ["key", "核心音标"],
+                  ["all", "全音标"],
+                  ["off", "隐音标"],
+                ] as [IpaDisplayMode, string][]
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => handleSelectIpaMode(mode)}
+                  aria-pressed={effectiveIpaMode === mode}
+                  className="text-slate-500 hover:text-slate-900"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
+            title="重算本地总谱" aria-label="重算"
             disabled={loading}
             onClick={onRefreshLocal}
-            className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200 transition hover:border-sky-300 hover:text-sky-700 disabled:opacity-50"
+            className="studio-action"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            重算
+            <span className="hidden sm:inline">重算</span>
           </button>
           <button
             type="button"
+            aria-label={guide.ai_guide?.ok ? "刷新导读" : "原声导读"}
             disabled={!geminiReady || aiLoading}
             onClick={onGenerateAi}
             title={
@@ -137,10 +295,10 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                 ? "让 Gemini 亲耳听参考原声，补充连读/失爆/易错点导读"
                 : "请先在插件设置配置 Gemini API Key"
             }
-            className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-violet-500 disabled:opacity-45"
+            className="studio-action bg-violet-50 text-violet-700 hover:bg-violet-100"
           >
             {aiLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
-            {guide.ai_guide?.ok ? "刷新导读" : "原声导读"}
+            <span className="hidden sm:inline">{aiLoading ? "Gemini 正在听原声…" : guide.ai_guide?.ok ? "刷新导读" : "原声导读"}</span>
           </button>
         </div>
       </div>
@@ -169,12 +327,63 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
             补全英文原稿与音标总谱
           </button>
         </div>
+      ) : displayMode === "blind" ? (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200/90 bg-[#fcfdff] px-6 py-10 text-center">
+          <div className="flex h-10 w-10 items-center justify-center rounded-full bg-sky-50 text-sky-600 ring-1 ring-sky-200">
+            <EyeOff className="h-4 w-4" />
+          </div>
+          <p className="text-xs font-medium text-slate-700">
+            盲听模式已开启 · 可按 <kbd className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px]">Space</kbd> 听原声或{" "}
+            <kbd className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px]">←</kbd> /{" "}
+            <kbd className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px]">→</kbd> 逐意群盲听
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {guide.groups.map((g) => {
+              const isPlayingNow =
+                playheadSec !== null &&
+                playheadSec >= g.start_sec - 0.05 &&
+                playheadSec <= g.end_sec + 0.08;
+              return (
+                <button
+                  key={g.index}
+                  type="button"
+                  onClick={() => {
+                    setActiveGroupIdx(g.index);
+                    if (guide.has_timing) onPlayGroup(g);
+                  }}
+                  className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
+                    isPlayingNow
+                      ? "border-amber-400 bg-amber-100 font-semibold text-amber-900"
+                      : activeGroupIdx === g.index
+                      ? "border-sky-400 bg-sky-50 font-semibold text-sky-700"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
+                  }`}
+                >
+                  #{String(g.index + 1).padStart(2, "0")} {g.intonation.arrow}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => setDisplayMode("full")}
+            className="mt-1 inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+          >
+            <Eye className="h-3.5 w-3.5" />
+            揭晓完整总谱
+          </button>
+        </div>
       ) : (
-      <div className="rounded-2xl border border-slate-200/90 bg-[#fcfdff] px-4 py-5 sm:px-6">
-        <div className="flex flex-wrap items-start gap-x-0.5 gap-y-3">
+      <div className="py-3">
+        <div className="guide-sheet flex flex-wrap items-start gap-x-1 gap-y-6 sm:gap-x-1.5 sm:gap-y-7">
           {guide.groups.map((g, gPos) => {
             const tone = g.intonation.tone;
-            const isHighlighted = hoveredGroupIdx === g.index || activeGroupIdx === g.index;
+            const isGroupPlaying =
+              playheadSec !== null &&
+              guide.has_timing &&
+              playheadSec >= g.start_sec - 0.05 &&
+              playheadSec <= g.end_sec + 0.08;
+            const isHighlighted = hoveredGroupIdx === g.index || activeGroupIdx === g.index || isGroupPlaying;
             const isLongPause = (g.pause_after_ms ?? 0) >= 420;
             const isLastGroup = gPos === guide.groups.length - 1;
             const aiNote = noteByGroup.get(g.index + 1);
@@ -190,14 +399,37 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                   const w = guide.words[wi];
                   if (!w) return null;
                   const isPrim = w.stress_level === "primary";
-                  const isSec = w.stress_level === "secondary";
                   const isWeak = w.stress_level === "weak";
                   const isNuc = w.is_nucleus;
+                  const normW = normWord(w.word);
+                  const isTrivial = TRIVIAL_IPA_WORDS.has(normW);
+                  // Blue ONLY for the single nucleus (调核) word of each thought group!
+                  const isEmphasized = isNuc;
+                  // Light gray for weak words (or non-nucleus trivial function words when not strongly stressed)
+                  const isDeemphasized = !isNuc && (isWeak || (isTrivial && !isPrim));
                   const isLastWordInGroup = localPos === g.word_indices.length - 1;
                   const link = !isLastWordInGroup ? w.link_after : null;
+                  const isWordPlaying =
+                    playheadSec !== null &&
+                    typeof w.start_sec === "number" &&
+                    typeof w.end_sec === "number" &&
+                    playheadSec >= w.start_sec - 0.04 &&
+                    playheadSec <= w.end_sec + 0.06;
+                  const maskInStressMode = displayMode === "stress_only" && !isNuc && (!isPrim || isTrivial);
+                  // In "核心音标" mode, never clutter trivial words like "a", "the", "you", "and"
+                  const showThisIpa =
+                    effectiveIpaMode === "all" ||
+                    (effectiveIpaMode === "key" && !isTrivial && (!isWeak || isNuc));
+                  const ipaStress = w.ipa ? splitIpaPrimaryStress(w.ipa) : null;
+                  const wordStress =
+                    !maskInStressMode && !isDeemphasized && w.ipa
+                      ? splitWordPrimaryStress(w.word, w.ipa)
+                      : null;
+                  const hasRisingOrFallingArrow =
+                    isNuc && guide.has_timing && tone !== "unknown" && tone !== "level";
 
-                  // Keep word + its trailing connector/slash in one inline-flex unit so
-                  // neither boundary arcs nor "/" slashes ever orphan at the start of a line!
+                  // Keep word + its trailing connector/divider in one inline-flex unit so
+                  // neither boundary arcs nor "|" dividers ever orphan at the start of a line!
                   return (
                     <span
                       key={wi}
@@ -207,10 +439,12 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
+                          e.stopPropagation();
                           activateGroup();
                         }
                       }}
                       role={guide.has_timing ? "button" : undefined}
+                      aria-current={isWordPlaying ? "true" : undefined}
                       tabIndex={guide.has_timing ? 0 : undefined}
                       title={
                         aiNote
@@ -219,76 +453,106 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                           ? `意群 ${g.index + 1} · ${g.tone_label}（点击播放）`
                           : undefined
                       }
-                      className={`inline-flex items-start rounded-md transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+                      className={`inline-flex items-start rounded-md transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                         guide.has_timing ? "cursor-pointer" : ""
                       } ${
-                        activeGroupIdx === g.index
-                          ? "bg-sky-50"
+                        isWordPlaying
+                          ? "bg-blue-100/90 ring-2 ring-blue-400"
+                          : activeGroupIdx === g.index || isGroupPlaying
+                          ? "bg-blue-50/70"
                           : isHighlighted
-                          ? "bg-slate-100/80"
+                          ? "bg-slate-100/75"
                           : ""
                       }`}
                     >
-                      {/* Fixed 3-row word cell: [18px annotation] / [24px word] / [17px IPA] */}
+                      {/* Fixed 3-row word cell: [16px intonation arrow only] / [26px English word] / [17px clean IPA] */}
                       <span
-                        className={`grid justify-items-center px-1 ${
-                          showIpa
-                            ? "grid-rows-[18px_24px_17px]"
-                            : "grid-rows-[18px_24px]"
+                        className={`guide-word grid justify-items-center px-1 ${
+                          effectiveIpaMode !== "off"
+                            ? "grid-rows-[16px_26px_17px]"
+                            : "grid-rows-[16px_26px]"
                         }`}
                       >
-                        {/* Row 1: Unified calm sky intonation arrow on nucleus OR stress dot */}
-                        <span className="flex h-[18px] items-end justify-center">
-                          {isNuc && guide.has_timing && tone !== "unknown" ? (
+                        {/* Row 1: ONLY rising/falling intonation arrows (no dots!) */}
+                        <span className="flex h-[16px] items-end justify-center">
+                          {hasRisingOrFallingArrow ? (
                             <span
-                              className={`text-[15px] font-bold leading-none ${
-                                tone === "level" ? "text-slate-400" : "text-sky-700"
-                              }`}
+                              className="text-[14px] font-bold leading-none text-blue-600"
                               title={g.tone_label}
                             >
                               {g.intonation.arrow}
                             </span>
-                          ) : isPrim ? (
-                            <span
-                              className="mb-[5px] block h-[4px] w-[4px] rounded-full bg-slate-700"
-                              aria-hidden="true"
-                            />
-                          ) : isSec ? (
-                            <span
-                              className="mb-[5px] block h-[3px] w-[3px] rounded-full bg-slate-400"
-                              aria-hidden="true"
-                            />
                           ) : null}
                         </span>
 
-                        {/* Row 2: Crisp 17px English word */}
+                        {/* Row 2: 3-tier typographic stress + subtle multi-syllable primary stress underline */}
                         <span
-                          className={`flex h-[24px] items-center whitespace-nowrap text-[17px] leading-[24px] tracking-[-0.012em] ${
-                            isNuc
-                              ? "font-bold text-slate-950 underline decoration-sky-500 decoration-[1.5px] underline-offset-[3px]"
-                              : isPrim
-                              ? "font-semibold text-slate-900"
-                              : isWeak
-                              ? "font-normal text-slate-500"
+                          className={`flex h-[26px] items-center whitespace-nowrap text-[17px] leading-[26px] sm:text-[18px] tracking-[-0.012em] ${
+                            maskInStressMode
+                              ? "font-mono text-[13px] text-slate-300 select-none"
+                              : isNuc
+                              ? "font-bold text-blue-600"
+                              : isDeemphasized
+                              ? "font-normal text-slate-400"
                               : "font-medium text-slate-800"
                           }`}
                         >
-                          {w.word}
-                          {w.punct && <span className="font-normal text-slate-500">{w.punct}</span>}
+                          {maskInStressMode ? (
+                            "___"
+                          ) : wordStress ? (
+                            <>
+                              {wordStress.before}
+                              <span
+                                className={`underline decoration-[1.5px] underline-offset-[4px] ${
+                                  isNuc ? "decoration-blue-400/90" : "decoration-slate-400/80"
+                                }`}
+                              >
+                                {wordStress.stressed}
+                              </span>
+                              {wordStress.after}
+                            </>
+                          ) : (
+                            w.word
+                          )}
+                          {w.punct && (
+                            <span className={isEmphasized ? "font-normal text-blue-400" : "font-normal text-slate-400"}>
+                              {w.punct}
+                            </span>
+                          )}
                         </span>
 
-                        {/* Row 3: Accessible 12px Cambridge-style US IPA (always reserves row height when showIpa=true) */}
-                        {showIpa && (
+                        {/* Row 3: Slash-free IPA with bolded primary stressed syllable */}
+                        {effectiveIpaMode !== "off" && (
                           <span
-                            className={`font-ipa flex h-[17px] items-center whitespace-nowrap text-[12px] leading-[17px] ${
-                              isNuc
-                                ? "font-medium text-slate-700"
-                                : isWeak
-                                ? "text-slate-500"
-                                : "text-slate-600"
+                            className={`font-ipa flex h-[17px] items-center whitespace-nowrap text-[11.5px] leading-[17px] tracking-[0.01em] ${
+                              maskInStressMode || !showThisIpa
+                                ? "opacity-0 select-none"
+                                : isEmphasized
+                                ? "text-blue-400/90"
+                                : "text-slate-400"
                             }`}
                           >
-                            {w.ipa ? `/${w.ipa}/` : ""}
+                            {showThisIpa && w.ipa ? (
+                              ipaStress ? (
+                                <>
+                                  {ipaStress.before}
+                                  <span
+                                    className={
+                                      isEmphasized
+                                        ? "font-semibold text-blue-700"
+                                        : "font-semibold text-slate-700"
+                                    }
+                                  >
+                                    {ipaStress.stressed}
+                                  </span>
+                                  {ipaStress.after}
+                                </>
+                              ) : (
+                                w.ipa
+                              )
+                            ) : (
+                              ""
+                            )}
                           </span>
                         )}
                       </span>
@@ -297,27 +561,27 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                       {link && (
                         <span
                           title={`${link.label}（规则提示）`}
-                          className={`mt-[18px] flex h-[24px] w-[11px] shrink-0 items-end justify-center pb-[2px] text-[11px] font-bold leading-none ${
+                          className={`mt-[16px] flex h-[26px] w-2.5 shrink-0 items-end justify-center pb-[2px] text-[12px] font-semibold leading-none ${
                             link.kind === "flap_t"
-                              ? "text-amber-700"
+                              ? "text-amber-600/80"
                               : link.kind === "stop_unreleased"
-                              ? "text-rose-600"
-                              : "text-slate-400"
+                              ? "text-rose-500/75"
+                              : "text-slate-300"
                           }`}
                         >
                           {link.badge}
                         </span>
                       )}
 
-                      {/* Thought-group slash divider locked to Row 2 of the group's LAST word — never orphans! */}
+                      {/* Thought-group vertical divider locked to Row 2 — never collides with IPA */}
                       {isLastWordInGroup && !isLastGroup && (
                         <span
                           title={g.pause_after_ms ? `停顿 ${Math.round(g.pause_after_ms)} ms` : "意群停顿"}
-                          className={`mt-[18px] flex h-[24px] shrink-0 select-none items-center px-[6px] font-mono text-[16px] font-medium leading-none ${
-                            isLongPause ? "text-sky-600" : "text-slate-300"
+                          className={`mt-[16px] flex h-[26px] shrink-0 select-none items-center px-2 font-sans text-[15px] font-light leading-none ${
+                            isLongPause ? "text-blue-400" : "text-slate-300"
                           }`}
                         >
-                          {isLongPause ? "//" : "/"}
+                          {isLongPause ? "‖" : "|"}
                         </span>
                       )}
                     </span>
@@ -329,27 +593,31 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
         </div>
 
         {/* Calm Inline Legend */}
-        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
-          <span className="inline-flex items-center gap-1">
-            <span className="font-bold text-sky-700">↗ ↘</span> 升降起始词
+        <div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="font-normal text-slate-400">浅灰</span> 弱读
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="font-medium text-slate-800">黑色</span> 常规重读
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="font-semibold text-blue-600">蓝色</span> 重点强调
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-slate-700">
+              par<span className="underline decoration-slate-400 decoration-[1.5px] underline-offset-[3px]">tic</span>ular
+            </span>{" "}
+            词内重读音节
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="font-bold text-slate-400">→</span> 平稳延续
+            <span className="font-bold text-blue-600">↗ ↘</span> 升降调
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-[4px] w-[4px] rounded-full bg-slate-700" /> 实测重读
+            <span className="text-slate-400">|</span> 短停 <span className="text-blue-500">‖</span> 长停
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="font-bold text-rose-600">‿</span> 失爆候选
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="font-bold text-amber-700">ɾ</span> 闪音候选
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="font-bold text-slate-400">‿</span> 辅元连读
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="font-mono text-slate-400">/</span> 短停 <span className="font-mono text-sky-600">//</span> 长停
+            <span className="font-semibold text-rose-500">‿</span> 失爆
+            <span className="ml-1 font-semibold text-amber-600">ɾ</span> 闪音
           </span>
         </div>
       </div>
@@ -357,12 +625,12 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
 
       {/* Gemini Native-Audio Reading Guide */}
       {aiParsed && (
-        <div className="space-y-3 rounded-2xl border border-violet-200/80 bg-violet-50/40 p-4">
+        <div className="space-y-3 rounded-xl bg-slate-50 p-3 sm:p-4">
           {aiParsed.overall_feel && (
-            <div className="text-[13px] leading-relaxed text-violet-950">
-              <span className="mr-2 inline-flex items-center gap-1 rounded bg-violet-600 px-1.5 py-0.5 text-[10.5px] font-semibold text-white">
+            <div className="text-[13px] leading-6 text-slate-700">
+              <span className="mr-2 inline-flex items-center gap-1 text-[13px] font-semibold text-violet-700">
                 <Sparkles className="h-2.5 w-2.5" />
-                原声总评
+                Gemini 原声导读
               </span>
               {aiParsed.overall_feel}
             </div>
@@ -370,17 +638,48 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
 
           {aiParsed.key_traps && aiParsed.key_traps.length > 0 && (
             <div className="grid gap-2 sm:grid-cols-2">
-              {aiParsed.key_traps.map((t, i) => (
-                <div key={i} className="rounded-xl bg-white px-3 py-2 text-[12px] ring-1 ring-violet-200/70">
-                  <div className="flex items-center gap-1.5">
-                    <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 ring-1 ring-amber-200">
-                      {t.type}
-                    </span>
-                    <span className="font-semibold text-slate-900">{t.phrase}</span>
+              {aiParsed.key_traps.map((t, i) => {
+                const range = guide.has_timing ? findPhraseRange(t.phrase, guide.words) : null;
+                const clickable = Boolean(range && onPlayRange);
+                return (
+                  <div
+                    key={i}
+                    onClick={() => {
+                      if (range && onPlayRange) {
+                        onPlayRange(Math.max(0, range.start - 0.15), range.end + 0.18, `trap-${i}`);
+                      }
+                    }}
+                    role={clickable ? "button" : undefined}
+                    tabIndex={clickable ? 0 : undefined}
+                    onKeyDown={(e) => {
+                      if (clickable && (e.key === "Enter" || e.key === " ")) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onPlayRange?.(Math.max(0, range!.start - 0.15), range!.end + 0.18, `trap-${i}`);
+                      }
+                    }}
+                    className={`rounded-lg bg-white px-3 py-2.5 text-[13px] transition ${
+                      clickable ? "cursor-pointer hover:bg-sky-50 hover:ring-1 hover:ring-sky-200" : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="shrink-0 text-[11px] font-medium text-violet-700">
+                          {t.type}
+                        </span>
+                        <span className="font-semibold text-slate-900">{t.phrase}</span>
+                      </div>
+                      {clickable && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700">
+                          <Volume2 className="h-2.5 w-2.5" />
+                          听原声
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 leading-relaxed text-slate-600">{t.tip}</p>
                   </div>
-                  <p className="mt-1 leading-relaxed text-slate-600">{t.tip}</p>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -388,16 +687,37 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
             {aiParsed.focus_words && aiParsed.focus_words.length > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-[11px] font-semibold text-violet-700">先练词：</span>
-                {aiParsed.focus_words.map((fw, i) => (
-                  <span
-                    key={i}
-                    title={fw.drill}
-                    className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-0.5 text-[11.5px] text-slate-800 ring-1 ring-violet-200"
-                  >
-                    <span className="font-semibold">{fw.word}</span>
-                    {fw.ipa && <span className="font-ipa text-[11px] text-sky-700">{fw.ipa}</span>}
-                  </span>
-                ))}
+                {aiParsed.focus_words.map((fw, i) => {
+                  const range = guide.has_timing ? findPhraseRange(fw.word, guide.words) : null;
+                  const isSelected = selectedFocusIdx === i;
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => {
+                        setSelectedFocusIdx(isSelected ? null : i);
+                        if (range && onPlayRange) {
+                          onPlayRange(Math.max(0, range.start - 0.15), range.end + 0.18, `focus-${i}`);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] transition ${
+                        isSelected
+                          ? "bg-violet-600 text-white shadow-xs"
+                          : "bg-white text-slate-800 ring-1 ring-violet-200 hover:bg-violet-50 hover:ring-violet-400"
+                      }`}
+                    >
+                      {range && onPlayRange && (
+                        <Volume2 className={`h-3 w-3 ${isSelected ? "text-violet-100" : "text-sky-600"}`} />
+                      )}
+                      <span className="font-semibold">{fw.word}</span>
+                      {fw.ipa && (
+                        <span className={`font-ipa text-[11px] ${isSelected ? "text-violet-100" : "text-sky-700"}`}>
+                          {fw.ipa}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             ) : (
               <span />
@@ -414,6 +734,20 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
               </button>
             )}
           </div>
+
+          {selectedFocusIdx !== null && aiParsed.focus_words?.[selectedFocusIdx] && (
+            <div className="rounded-xl border border-violet-200 bg-white px-3 py-2 text-[12px] text-slate-700">
+              <span className="mr-1.5 font-semibold text-violet-800">
+                {aiParsed.focus_words[selectedFocusIdx].word}
+              </span>
+              {aiParsed.focus_words[selectedFocusIdx].ipa && (
+                <span className="font-ipa mr-2 text-[11.5px] text-sky-700">
+                  {aiParsed.focus_words[selectedFocusIdx].ipa}
+                </span>
+              )}
+              <span>{aiParsed.focus_words[selectedFocusIdx].drill}</span>
+            </div>
+          )}
 
           {showGroupNotes && aiParsed.group_notes && aiParsed.group_notes.length > 0 && (
             <div className="space-y-1.5 border-t border-violet-200/70 pt-2.5 text-[12px]">

@@ -31,6 +31,7 @@ import {
   Square,
   Volume2,
   AudioLines,
+  SlidersHorizontal,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -46,7 +47,7 @@ import type {
   PublicSettings,
   StudyGuide,
 } from "../types";
-import { AudioRecorder } from "../components/AudioRecorder";
+import { AudioRecorder, type AudioRecorderHandle } from "../components/AudioRecorder";
 import { DualWaveform, type DualWaveformHandle } from "../components/DualWaveform";
 import { MiniCropWaveform } from "../components/MiniCropWaveform";
 import { ProsodyChart } from "../components/ProsodyChart";
@@ -86,6 +87,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   onGoSettings,
 }) => {
   const waveformRef = useRef<DualWaveformHandle | null>(null);
+  const recorderRef = useRef<AudioRecorderHandle | null>(null);
+  const ttsRequestRef = useRef(0);
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const segPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
   const segPreviewTimerRef = useRef<number | null>(null);
@@ -95,6 +98,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const autoAiGuideTriggeredRef = useRef<Set<number>>(new Set());
 
   const [playheadSec, setPlayheadSec] = useState<number | null>(null);
+  const [refPlayheadSec, setRefPlayheadSec] = useState<number | null>(null);
+  const [refPlaybackRate, setRefPlaybackRate] = useState<0.8 | 1.0>(1.0);
+  const [guideActiveGroupIdx, setGuideActiveGroupIdx] = useState<number | null>(null);
   const [rightTab, setRightTab] = useState<"issues" | "feedback" | "story">("issues");
   const [activeIssueId, setActiveIssueId] = useState<string | null>(null);
 
@@ -113,6 +119,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [reanalyzing, setReanalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [showNewMat, setShowNewMat] = useState(false);
   const [importTab, setImportTab] = useState<"local" | "link">("local");
@@ -166,24 +173,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     activeSessionIdRef.current = activeSession?.id ?? null;
   }, [activeSession?.id]);
 
-  // Stop any active playback immediately when recording starts (audio mutex)
-  useEffect(() => {
-    if (isRecording) {
-      waveformRef.current?.stopAll();
-      if (ttsAudioRef.current) {
-        ttsAudioRef.current.pause();
-      }
-      if (segPreviewAudioRef.current) {
-        segPreviewAudioRef.current.pause();
-      }
-      if (segPreviewTimerRef.current) {
-        window.clearTimeout(segPreviewTimerRef.current);
-        segPreviewTimerRef.current = null;
-      }
-      setPlayingPreviewKey(null);
-    }
-  }, [isRecording]);
-
   // Auto-display 4-field coach cards when opening a session with valid coaching JSON
   useEffect(() => {
     if (!activeSession) return;
@@ -208,6 +197,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [issueScope, setIssueScope] = useState<"focus" | "all">("focus");
   const [issueCategory, setIssueCategory] = useState<"all" | "epenthesis" | "phoneme" | "pronunciation" | "prosody">("all");
   const [tightLoopActive, setTightLoopActive] = useState(false);
+  const [ttsPlayingKey, setTtsPlayingKey] = useState<string | null>(null);
   const [ttsBusyKey, setTtsBusyKey] = useState<string | null>(null);
   const [activeGroupIdx, setActiveGroupIdx] = useState<number>(0);
   const [echoOpen, setEchoOpen] = useState(false);
@@ -336,7 +326,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     return () => {
       if (segPreviewTimerRef.current) window.clearTimeout(segPreviewTimerRef.current);
       if (segPreviewAudioRef.current) segPreviewAudioRef.current.pause();
-      if (ttsAudioRef.current) ttsAudioRef.current.pause();
+      ttsRequestRef.current += 1;
+      ttsAudioRef.current?.pause();
     };
   }, []);
 
@@ -351,27 +342,63 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       segPreviewTimerRef.current = null;
     }
     if (segPreviewAudioRef.current) {
+      segPreviewAudioRef.current.ontimeupdate = null;
       segPreviewAudioRef.current.pause();
       segPreviewAudioRef.current = null;
     }
     setPlayingPreviewKey(null);
+    setRefPlayheadSec(null);
   };
 
-  const previewDetectedSegment = (url: string, startSec: number, endSec: number, key?: string) => {
+  // Echo and the microphone need exclusive playback, including pending TTS.
+  const stopStudioPlayback = () => {
+    waveformRef.current?.stopAll();
+    ttsRequestRef.current += 1;
+    ttsAudioRef.current?.pause();
+    stopSegmentPreview();
+  };
+
+  useEffect(() => {
+    if (isRecording || echoOpen) stopStudioPlayback();
+  }, [isRecording, echoOpen]);
+
+  const previewDetectedSegment = (
+    url: string,
+    startSec: number,
+    endSec: number,
+    key?: string,
+    options?: { rate?: number; trackPlayhead?: boolean }
+  ) => {
+    if (isRecording) return;
     if (key && playingPreviewKey === key) {
       stopSegmentPreview();
       return;
     }
     stopSegmentPreview();
+    const rate = options?.rate ?? 1.0;
     const audio = new Audio(url);
+    audio.playbackRate = rate;
     segPreviewAudioRef.current = audio;
     setPlayingPreviewKey(key ?? url);
     audio.currentTime = Math.max(0, startSec);
-    audio.onended = () => setPlayingPreviewKey(null);
-    audio.play().catch(() => setPlayingPreviewKey(null));
+    if (options?.trackPlayhead) {
+      setRefPlayheadSec(Math.max(0, startSec));
+      audio.ontimeupdate = () => {
+        setRefPlayheadSec(Number(audio.currentTime.toFixed(2)));
+      };
+    }
+    audio.onended = () => {
+      setPlayingPreviewKey(null);
+      setRefPlayheadSec(null);
+    };
+    audio.play().catch(() => {
+      setPlayingPreviewKey(null);
+      setRefPlayheadSec(null);
+    });
+    const wallMs = ((Math.max(0.2, endSec - startSec)) / Math.max(0.5, rate)) * 1000 + 120;
     segPreviewTimerRef.current = window.setTimeout(() => {
       stopSegmentPreview();
-    }, Math.max(300, (endSec - startSec) * 1000));
+    }, Math.max(350, wallMs));
   };
 
   const handleTimeUpdate = (track: "ref" | "user", time: number) => {
@@ -489,9 +516,61 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!activeSession || isRecording || echoOpen) return;
+      if (echoOpen) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      // Global Esc stops playback
+      if (e.key === "Escape") {
+        stopStudioPlayback();
+        return;
+      }
+
+      // Pre-practice Study Guide shortcuts (!activeSession)
+      if (!activeSession) {
+        if (!selectedMaterial) return;
+        if ((e.key === "r" || e.key === "R") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          e.preventDefault();
+          recorderRef.current?.toggleRecording();
+          return;
+        }
+        if (isRecording) return;
+        const groups = activeGuide?.groups ?? [];
+        if (e.key === "ArrowRight" && groups.length > 0) {
+          e.preventDefault();
+          const next = guideActiveGroupIdx === null ? 0 : Math.min(groups.length - 1, guideActiveGroupIdx + 1);
+          setGuideActiveGroupIdx(next);
+          playGuideGroup(groups[next]);
+        } else if (e.key === "ArrowLeft" && groups.length > 0) {
+          e.preventDefault();
+          const prev = guideActiveGroupIdx === null ? 0 : Math.max(0, guideActiveGroupIdx - 1);
+          setGuideActiveGroupIdx(prev);
+          playGuideGroup(groups[prev]);
+        } else if (e.key === " " && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          e.preventDefault();
+          if (guideActiveGroupIdx !== null && groups[guideActiveGroupIdx]) {
+            playGuideGroup(groups[guideActiveGroupIdx]);
+          } else {
+            previewDetectedSegment(
+              selectedMaterial.ref_audio_url,
+              0,
+              selectedMaterial.duration,
+              "prepractice-ref-full",
+              { rate: refPlaybackRate, trackPlayhead: true }
+            );
+          }
+        } else if ((e.key === "e" || e.key === "E") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          e.preventDefault();
+          if (guideActiveGroupIdx !== null && groups[guideActiveGroupIdx]) {
+            echoGuideGroup(groups[guideActiveGroupIdx]);
+          } else {
+            openEchoForFull();
+          }
+        }
+        return;
+      }
+
+      if (isRecording) return;
       if (["1", "2", "3", "4", "5"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) {
         if (rightTab !== "issues") return;
         const idx = Number(e.key) - 1;
@@ -500,11 +579,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           e.preventDefault();
           activateIssue(item);
         }
-      } else if (e.key === "Escape") {
-        waveformRef.current?.stopAll();
-        if (ttsAudioRef.current) ttsAudioRef.current.pause();
-        if (segPreviewAudioRef.current) segPreviewAudioRef.current.pause();
-        setPlayingPreviewKey(null);
       } else if (e.key === "ArrowLeft" && thoughtGroups.length > 0) {
         e.preventDefault();
         playThoughtGroup(Math.max(0, activeGroupIdx - 1));
@@ -535,6 +609,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   useEffect(() => {
     setActiveGuide(null);
+    setGuideActiveGroupIdx(null);
     if (!targetGuideMatId) return;
     // In pre-practice mode (!activeSession), ALWAYS load the study guide immediately!
     // In activeSession mode, load when user switches to the "guide" tab.
@@ -626,11 +701,26 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       mat.ref_audio_url,
       Math.max(0, g.start_sec - 0.08),
       g.end_sec + 0.12,
-      `guide-grp-${g.index}`
+      `guide-grp-${g.index}`,
+      { rate: refPlaybackRate, trackPlayhead: true }
     );
   };
 
+  const playGuideRange = (startSec: number, endSec: number, key: string) => {
+    if (activeSession && waveformRef.current) {
+      waveformRef.current.seekAndPlayRef(startSec, endSec);
+      return;
+    }
+    const mat = targetGuideMat ?? selectedMaterial;
+    if (!mat) return;
+    previewDetectedSegment(mat.ref_audio_url, startSec, endSec, key, {
+      rate: refPlaybackRate,
+      trackPlayhead: true,
+    });
+  };
+
   const echoGuideGroup = (g: GuideGroup) => {
+    if (isRecording) return;
     if (activeSession) {
       setEchoTarget({
         title: `${activeSession.material_title} · 意群 ${g.index + 1}`,
@@ -811,6 +901,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const handleUserAudioReady = async (file: File) => {
     const token = ++userReqTokenRef.current;
+    setOptionsOpen(true);
     setUserFile(file);
     setUserDetect(null);
     setSelectedTakeIdx(1);
@@ -959,6 +1050,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         setRefCropStart(0);
         setRefCropEnd(0);
         setShowNewMat(false);
+        window.scrollTo(0, 0);
         showToast(
           created.ref_prosody_cached
             ? `已保存单遍参考「${created.title}」并生成预习总谱`
@@ -1021,6 +1113,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       }
       const session = await api.compareAudio(form);
       onActivateSession(session);
+      setOptionsOpen(false);
+      window.scrollTo(0, 0);
       setFeedbackDraft(session.feedback_md || "");
       setStoryDraft(session.next_story_md || "");
       setUserFile(null);
@@ -1105,6 +1199,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
       const session = await api.compareAudio(form);
       onActivateSession(session);
+      setOptionsOpen(false);
+      window.scrollTo(0, 0);
       setFeedbackDraft(session.feedback_md || "");
       setStoryDraft(session.next_story_md || "");
       setUserFile(null);
@@ -1172,14 +1268,24 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const handlePlayMinimalPair = async (a: string, b?: string) => {
     const key = `${a}|${b ?? ""}`;
-    if (ttsBusyKey) return;
+    if (ttsBusyKey || isRecording) return;
+    if (key === ttsPlayingKey) {
+      ttsAudioRef.current?.pause();
+      return;
+    }
+    const request = ++ttsRequestRef.current;
     waveformRef.current?.stopAll();
     setTtsBusyKey(key);
     try {
       const res = await api.synthesizePair(a, b);
+      if (request !== ttsRequestRef.current) return;
       if (ttsAudioRef.current) ttsAudioRef.current.pause();
       const audio = new Audio(res.audio_url);
       ttsAudioRef.current = audio;
+      audio.onplaying = () => setTtsPlayingKey(key);
+      audio.onpause = () => {
+        if (ttsAudioRef.current === audio) setTtsPlayingKey(null);
+      };
       await audio.play();
     } catch (err) {
       setError(err instanceof Error ? err.message : "合成最小对立词失败");
@@ -1386,17 +1492,67 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const activeIssueUserIdx =
     activeSession?.top_issues.find((i) => i.id === activeIssueId)?.user_idx ?? null;
 
+  const reviewingCoach = previewMode && rightTab === "feedback" && Boolean(parsedCoachingReport);
+  const preparing = !activeSession && Boolean(selectedMaterial);
+  const importing = showNewMat && (controlsOpen || !activeSession);
+  const showCapture = activeSession ? controlsOpen : optionsOpen || !selectedMaterial;
+  const materialPicker = (
+    <select
+      aria-label="参考材料"
+      title={selectedMaterial?.title}
+      disabled={isRecording}
+      value={selectedMaterialId}
+      onChange={(e) => {
+        pendingAutoCompareRef.current = false;
+        userReqTokenRef.current += 1;
+        const nextId = e.target.value ? Number(e.target.value) : "";
+        setSelectedMaterialId(nextId);
+        if (activeSession && nextId && nextId !== activeSession.material_id) {
+          onClearActiveSession();
+        }
+      }}
+      className="studio-input min-w-0 w-full flex-1 truncate px-3 py-2 text-sm font-medium"
+    >
+      <option value="">请选择材料...</option>
+      {materials.map((m) => (
+        <option key={m.id} value={m.id}>
+          {m.title} ({m.duration.toFixed(1)}s){m.ref_prosody_cached ? " · 已缓存" : ""}
+        </option>
+      ))}
+    </select>
+  );
+  const recorder = (
+    <AudioRecorder
+      ref={recorderRef}
+      onRecorded={(f) => {
+        pendingAutoCompareRef.current = true;
+        handleUserAudioReady(f);
+      }}
+      onCleared={handleClearUserAudio}
+      onRecordingStateChange={setIsRecording}
+      disabled={comparing || detectingUser}
+    />
+  );
+
+  if (loading) {
+    return (
+      <div role="status" className="studio-card flex items-center gap-2 p-6 text-sm text-slate-600">
+        <Loader2 className="size-4 animate-spin text-sky-600" /> 正在载入练习…
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       {statusMsg && (
-        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2.5 text-xs font-medium text-emerald-700 shadow-lg">
+        <div role="status" className="studio-toast flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2.5 text-xs font-medium text-emerald-700 shadow-lg">
           <Check className="h-4 w-4 text-emerald-600" />
           {statusMsg}
         </div>
       )}
 
       {error && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
           <span className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
             {error}
@@ -1407,97 +1563,76 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         </div>
       )}
 
-      {/* Compact Collapsible Capture Panel */}
-      <div className="studio-card overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-5">
-          <div className="flex items-center gap-2.5">
-            <span className="rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-sky-700">
-              {activeSession ? "当前练习" : "新建对比"}
-            </span>
-            <h2 className="text-sm font-semibold text-slate-900">
-              {activeSession ? activeSession.material_title : "导入单遍参考音频 → 录制模仿 → 词级对齐对比"}
+      {materials.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          {activeSession ? (
+            <h2 className="studio-title min-w-0 basis-full truncate sm:flex-1" title={activeSession.material_title}>
+              {activeSession.material_title}
             </h2>
+          ) : (
+            <div className="flex min-w-0 basis-full items-center gap-3 sm:max-w-xl sm:flex-1">
+              <h2 className="studio-title shrink-0">预习总谱</h2>
+              {materialPicker}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
             {activeSession && (
-              <span className="hidden text-[11px] text-slate-500 tabular-nums sm:inline">
-                Ref {activeSession.ref_duration.toFixed(1)}s · Mine {activeSession.user_duration.toFixed(1)}s
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2">
-            {(selectedMaterial || activeSession) && (
-              <button
-                type="button"
-                onClick={openEchoForFull}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100"
-                title="进入全屏 Echo 自动留白跟读模式"
-              >
-                <Headphones className="h-3.5 w-3.5" />
-                Echo 跟读
+              <button type="button" disabled={isRecording} onClick={openEchoForFull} className="studio-action">
+                <Headphones className="size-4" /> Echo 跟读
               </button>
             )}
-            <button
-              type="button"
+            <button type="button" disabled={isRecording} aria-expanded={importing}
               onClick={() => {
-                setControlsOpen(true);
-                setShowNewMat((v) => !v);
+                setControlsOpen(!importing);
+                setShowNewMat(!importing);
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:border-sky-300 hover:text-sky-700"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              新参考材料
+              className="studio-action">
+              {importing ? <ChevronUp className="size-4" /> : <Plus className="size-4" />}
+              {importing ? "收起导入" : "导入材料"}
             </button>
-            {activeSession && (
-              <button
-                type="button"
-                disabled={isRecording}
-                title={isRecording ? "录音中，请先停止或放弃录音" : undefined}
-                onClick={() => setControlsOpen((v) => !v)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                {isRecording ? "录音中…" : controlsOpen ? "收起录音栏" : "重录 / 新对比"}
-                {controlsOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            {activeSession ? (
+              <button type="button" disabled={isRecording} aria-expanded={controlsOpen && !importing}
+                onClick={() => { setShowNewMat(false); setControlsOpen(!controlsOpen || importing); }}
+                className="studio-action bg-sky-600 text-white hover:bg-sky-700">
+                <RotateCcw className="size-3.5" />
+                {isRecording ? "录音中…" : controlsOpen && !importing ? "收起录音栏" : "重录 / 新对比"}
+              </button>
+            ) : (
+              <button type="button" aria-expanded={showCapture && !importing} disabled={isRecording}
+                onClick={() => { setOptionsOpen(importing || !optionsOpen); setShowNewMat(false); }}
+                className="studio-action">
+                <SlidersHorizontal className="size-3.5" /> 录音选项与上传
               </button>
             )}
           </div>
         </div>
+      )}
 
-        {(controlsOpen || !activeSession) && (
-          <div className="border-t border-slate-100 bg-slate-50/50 px-4 py-4 sm:px-5">
+      {(controlsOpen || !activeSession) && (
+        <>
             {showNewMat && (
-              <div
-                className={`${materials.length > 0 ? "mb-4" : ""} rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm`}
-              >
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+              <div hidden={isRecording} className="studio-card p-3 sm:p-5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                   <div>
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      {materials.length === 0 ? "导入你的第一段参考材料" : "导入参考材料"}
+                    <h3 className="text-sm font-semibold text-slate-900 sm:text-base">
+                      {materials.length === 0 ? "导入第一段原声" : "导入参考材料"}
                     </h3>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      支持本地音视频上传，或直接粘贴 YouTube / Apple Podcasts / RSS / 音频直链
+                    <p className="mt-0.5 hidden text-xs text-slate-500 sm:block">
+                      {importTab === "local" ? "上传音频或视频，选取一段原声生成预习总谱。" : "粘贴节目或单集链接，选取 30 秒练习。"}
                     </p>
                   </div>
-                  <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs">
+                  <div className="studio-segments">
                     <button
                       type="button"
                       onClick={() => setImportTab("local")}
-                      className={`rounded-lg px-3 py-1 font-semibold transition ${
-                        importTab === "local"
-                          ? "bg-white text-slate-900 shadow-xs"
-                          : "text-slate-500 hover:text-slate-800"
-                      }`}
+                      aria-pressed={importTab === "local"}
                     >
                       本地上传
                     </button>
                     <button
                       type="button"
                       onClick={() => setImportTab("link")}
-                      className={`rounded-lg px-3 py-1 font-semibold transition ${
-                        importTab === "link"
-                          ? "bg-sky-600 text-white shadow-xs"
-                          : "text-slate-500 hover:text-slate-800"
-                      }`}
+                      aria-pressed={importTab === "link"}
                     >
                       链接导入
                     </button>
@@ -1506,6 +1641,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
                 {importTab === "link" ? (
                   <LinkImportPanel
+                    playbackBlocked={isRecording || echoOpen}
                     groqReady={groqReady}
                     onGoSettings={onGoSettings}
                     onCancel={materials.length > 0 ? () => setShowNewMat(false) : undefined}
@@ -1514,32 +1650,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       setSelectedMaterialId(created.id);
                       onClearActiveSession();
                       setShowNewMat(false);
-                      showToast(`已载入片段「${created.title}」（${created.duration.toFixed(1)}s），已自动生成预习总谱`);
+                      window.scrollTo(0, 0);
+                      showToast(`已载入 ${created.duration.toFixed(1)} 秒片段`);
                     }}
                   />
                 ) : (
                 <form onSubmit={handleCreateMaterial}>
-                {materials.length === 0 && (
-                  <div className="mb-3.5 flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-500">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-1 text-sky-700 ring-1 ring-sky-200">
-                      <span className="flex h-4 w-4 items-center justify-center rounded-full bg-sky-600 text-[9.5px] font-bold text-white">1</span>
-                      上传原声
-                    </span>
-                    <span className="text-slate-300">→</span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1">
-                      2 预习总谱
-                    </span>
-                    <span className="text-slate-300">→</span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1">
-                      3 跟读纠音
-                    </span>
-                  </div>
-                )}
-
                 <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
                   <div className="flex min-w-0 flex-col gap-2">
                     <div className="flex h-7 items-center justify-between">
-                      <span className="text-[11.5px] font-semibold text-slate-700">音频 / 视频文件</span>
+                      <span className="text-xs font-semibold text-slate-700">音频 / 视频文件</span>
                       {detectingRef && (
                         <span className="inline-flex items-center gap-1 text-[10.5px] text-sky-600">
                           <Loader2 className="h-3 w-3 animate-spin" /> 检测中...
@@ -1565,15 +1685,15 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         const f = e.dataTransfer.files?.[0];
                         if (f) handleSelectNewRefFile(f);
                       }}
-                      className={`flex min-h-[132px] flex-1 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed px-4 py-4 text-center text-xs transition ${
+                      className={`flex min-h-[108px] flex-1 sm:min-h-[132px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed px-4 py-4 text-center text-xs transition ${
                         dragRefActive
                           ? "border-sky-500 bg-sky-50 text-sky-700"
                           : "border-slate-300 bg-slate-50/80 text-slate-600 hover:border-sky-400 hover:bg-sky-50/40 hover:text-sky-700"
                       }`}
                     >
-                      <div className="flex items-center gap-1.5">
-                        <Upload className="h-4 w-4 text-sky-600" />
-                        <span className="font-medium">
+                      <div className="flex max-w-full items-center gap-1.5">
+                        <Upload className="size-4 shrink-0 text-sky-600" />
+                        <span className="truncate font-medium" title={newRefFile?.name}>
                           {newRefFile ? newRefFile.name : "拖拽或点击上传音频 / 视频"}
                         </span>
                       </div>
@@ -1594,19 +1714,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     )}
 
                     {refDetect && (
-                      <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/70 p-3">
+                      <div className="space-y-2 rounded-xl bg-slate-50 p-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                          <span className="inline-flex items-center gap-1.5 font-semibold text-amber-900">
-                            <Scissors className="h-3.5 w-3.5 text-amber-600" />
-                            自由截取参考范围（可点预设或直接拖拽波形）
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+                            <Scissors className="h-3.5 w-3.5 text-sky-600" />
+                            截取参考片段
                           </span>
-                          <span className="font-mono text-[10px] text-amber-800 tabular-nums">
+                          <span className="font-mono text-[11px] text-slate-600 tabular-nums">
                             总长 {refDetect.total_duration.toFixed(1)}s
                           </span>
                         </div>
 
                         {/* Interactive waveform drag-to-crop + preview */}
                         <MiniCropWaveform
+                          playbackBlocked={isRecording || echoOpen}
                           audioUrl={refDetect.audio_url}
                           startSec={refCropStart}
                           endSec={refCropEnd}
@@ -1641,10 +1762,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                   }}
                                   className={`rounded-md border px-2 py-1 text-[11px] tabular-nums transition ${
                                     isActive
-                                      ? "border-amber-500 bg-white font-semibold text-amber-900 shadow-sm"
+                                      ? "border-sky-500 bg-white font-semibold text-slate-700 shadow-sm"
                                       : isShort
-                                      ? "border-amber-200 bg-amber-50/60 text-amber-700/75 hover:bg-white"
-                                      : "border-amber-200 bg-amber-100/60 text-amber-900 hover:bg-white"
+                                      ? "border-sky-200 bg-sky-50/60 text-sky-700/75 hover:bg-white"
+                                      : "border-sky-200 bg-sky-100/60 text-slate-700 hover:bg-white"
                                   }`}
                                 >
                                   第 {seg.index} 遍 ({seg.duration.toFixed(1)}s){isShort ? " · 短" : ""}
@@ -1665,7 +1786,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                               className={`rounded-md border px-2 py-1 text-[11px] tabular-nums transition ${
                                 selectedRefSegIdx === 0
                                   ? "border-emerald-500 bg-white font-semibold text-emerald-800 shadow-sm"
-                                  : "border-dashed border-amber-300 bg-white/70 text-slate-600 hover:border-emerald-400"
+                                  : "border-dashed border-sky-300 bg-white/70 text-slate-600 hover:border-emerald-400"
                               }`}
                             >
                               整段 ({refDetect.total_duration.toFixed(1)}s)
@@ -1674,7 +1795,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         )}
 
                         {/* Exact numeric seconds fine-tune (0.01s precision matching click-to-crop!) */}
-                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-900">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-700">
                           <span>截取区间：</span>
                           <input
                             type="number"
@@ -1710,7 +1831,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             className="studio-input w-20 px-2 py-1 font-mono text-xs tabular-nums"
                           />
                           {refCropEnd > refCropStart ? (
-                            <span className="font-mono text-amber-800 tabular-nums">
+                            <span className="font-mono text-slate-600 tabular-nums">
                               s（共 {(refCropEnd - refCropStart).toFixed(2)}s）
                             </span>
                           ) : (
@@ -1722,7 +1843,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   </div>
                   <div className="flex min-w-0 flex-col gap-2">
                     <div className="flex h-7 items-center justify-between">
-                      <span className="text-[11.5px] font-semibold text-slate-700">英文原稿</span>
+                      <span className="text-xs font-semibold text-slate-700">英文原稿</span>
                       {groqReady ? (
                         <button
                           type="button"
@@ -1749,18 +1870,14 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     </div>
                     {/* Bidirectional waveform-synced sentence & word clipper (Jianying / Descript style) */}
                     {(refAsrWords.length > 0 || refAsrSegments.length > 0) && refDetect && (
-                      <div className="rounded-xl border border-sky-100 bg-sky-50/40 p-2.5">
+                      <div className="rounded-xl bg-slate-50 p-2.5">
                         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[10px]">
-                          <div className="inline-flex rounded-md border border-sky-200/80 bg-white p-0.5">
+                          <div className="studio-segments">
                             {refAsrSegments.length > 0 && (
                               <button
                                 type="button"
                                 onClick={() => setRefCropMode("sentences")}
-                                className={`rounded px-2 py-0.5 font-medium transition ${
-                                  refCropMode === "sentences"
-                                    ? "bg-sky-600 text-white"
-                                    : "text-slate-600 hover:text-sky-700"
-                                }`}
+                                aria-pressed={refCropMode === "sentences"} className="text-slate-600 hover:text-sky-700"
                               >
                                 按句快选 ({refAsrSegments.length})
                               </button>
@@ -1768,11 +1885,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             <button
                               type="button"
                               onClick={() => setRefCropMode("words")}
-                              className={`rounded px-2 py-0.5 font-medium transition ${
-                                refCropMode === "words"
-                                  ? "bg-sky-600 text-white"
-                                  : "text-slate-600 hover:text-sky-700"
-                              }`}
+                              aria-pressed={refCropMode === "words"} className="text-slate-600 hover:text-sky-700"
                             >
                               逐词精切 ({refAsrWords.length})
                             </button>
@@ -1899,13 +2012,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         setRefTranscriptEdited(true);
                       }}
                       rows={refAsrWords.length > 0 ? 3 : 6}
-                      className="studio-input min-h-[176px] w-full flex-1 resize-y px-3 py-2.5 text-sm leading-relaxed"
+                      className="studio-input min-h-[110px] w-full flex-1 resize-y md:min-h-[176px] px-3 py-2.5 text-sm leading-relaxed"
                     />
                   </div>
                 </div>
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3.5">
+                <div className="sticky bottom-2 z-10 mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-white py-2">
                   <div className="flex flex-wrap items-center gap-3">
-                    <p className="text-[11px] text-slate-500">
+                    <p className="hidden text-xs text-slate-500 sm:block">
                       口语缩读按实际发音填写（如 <code className="rounded bg-slate-100 px-1 text-sky-700">gonna</code> 而非{" "}
                       <code className="rounded bg-slate-100 px-1 text-slate-600">going to</code>），对齐更准。
                     </p>
@@ -1921,7 +2034,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       </label>
                     )}
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex min-w-0 flex-wrap gap-2">
                     {materials.length > 0 && (
                       <button
                         type="button"
@@ -1944,7 +2057,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       {transcribingRef
                         ? "正在自动识别原稿..."
                         : refDetect && refCropEnd > refCropStart && (refCropStart > 0.05 || refCropEnd < refDetect.total_duration - 0.05)
-                        ? `截取 ${refCropStart.toFixed(1)}–${refCropEnd.toFixed(1)}s (${(refCropEnd - refCropStart).toFixed(1)}s) 并保存`
+                        ? `保存选区 · ${(refCropEnd - refCropStart).toFixed(2)}s`
                         : "转码并存入材料库"}
                     </button>
                   </div>
@@ -1954,16 +2067,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               </div>
             )}
 
-            {materials.length > 0 && (
-            <>
-            <div className="grid items-stretch gap-3.5 lg:grid-cols-12">
+            {materials.length > 0 && showCapture && (
+            <div id="capture" hidden={importing && !isRecording} className="studio-card p-3 sm:p-4">
+            <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
               {/* Step 1: Reference well */}
-              <div className="flex h-full flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-4">
+              {!preparing && <div className="min-w-0 lg:col-span-4">
                 <div className="mb-2.5 flex min-h-[28px] items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-sky-100 text-[10px] font-bold text-sky-700">
-                      1
-                    </span>
                     参考材料
                   </span>
                   {selectedMaterial && (
@@ -1973,26 +2083,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <select
-                    value={selectedMaterialId}
-                    onChange={(e) => {
-                      pendingAutoCompareRef.current = false;
-                      userReqTokenRef.current += 1;
-                      const nextId = e.target.value ? Number(e.target.value) : "";
-                      setSelectedMaterialId(nextId);
-                      if (activeSession && nextId && nextId !== activeSession.material_id) {
-                        onClearActiveSession();
-                      }
-                    }}
-                    className="studio-input min-w-0 flex-1 px-3 py-2 text-sm font-medium"
-                  >
-                    <option value="">请选择材料...</option>
-                    {materials.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.title} ({m.duration.toFixed(1)}s){m.ref_prosody_cached ? " · 已缓存" : ""}
-                      </option>
-                    ))}
-                  </select>
+                  {materialPicker}
                   {selectedMaterial && (
                     <button
                       type="button"
@@ -2004,6 +2095,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           ? "border-sky-500 bg-sky-600 text-white"
                           : "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
                       }`}
+                      disabled={isRecording}
                       title="试听 / 停止参考原声"
                     >
                       <Play className="h-3.5 w-3.5" />
@@ -2011,12 +2103,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     </button>
                   )}
                 </div>
-                {selectedMaterial?.transcript && (
-                  <p className="mt-2.5 line-clamp-3 flex-1 rounded-xl bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600 ring-1 ring-slate-100">
-                    {selectedMaterial.transcript}
-                  </p>
-                )}
-              </div>
+              </div>}
 
               {/* Step 2: User recording / video / multi-take well */}
               <div
@@ -2034,18 +2121,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     handleUserAudioReady(f);
                   }
                 }}
-                className={`flex flex-col rounded-2xl border p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition lg:col-span-8 ${
-                  dragUserActive
-                    ? "border-amber-400 bg-amber-50/60 ring-2 ring-dashed ring-amber-300"
-                    : "border-slate-200/80 bg-white"
+                className={`min-w-0 rounded-xl ${preparing ? "lg:col-span-12" : "lg:col-span-8"} ${
+                  dragUserActive ? "bg-sky-50 ring-2 ring-sky-300" : ""
                 }`}
               >
                 <div className="mb-2.5 flex min-h-[28px] flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-100 text-[10px] font-bold text-amber-700">
-                      2
-                    </span>
-                    我的模仿（录音或拖入音频 / 视频）
+                    我的模仿
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70">
@@ -2060,7 +2142,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     {geminiReady && (
                       <label
                         title="对比完成后自动让 Gemini 听 Top 2 错词切片生成 4 字段教练卡"
-                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-violet-50 px-2.5 py-1 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200/70 hover:bg-violet-100/70"
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200"
                       >
                         <input
                           type="checkbox"
@@ -2084,15 +2166,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
                 {/* Clean horizontal action row */}
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <AudioRecorder
-                    onRecorded={(f) => {
-                      pendingAutoCompareRef.current = true;
-                      handleUserAudioReady(f);
-                    }}
-                    onCleared={handleClearUserAudio}
-                    onRecordingStateChange={setIsRecording}
-                    disabled={comparing}
-                  />
+                  {!preparing && recorder}
                   <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-amber-400 hover:bg-amber-50/40 hover:text-amber-700">
                     <Upload className="h-3.5 w-3.5" />
                     <span>{userFile ? "换一个文件" : "拖入 / 上传音频或视频"}</span>
@@ -2266,7 +2340,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             </div>
 
             {/* Unified bottom action & duration-match footer */}
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.02)]">
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
               <div className="text-xs">
                 {previewRatio !== null ? (
                   previewRatioOk ? (
@@ -2281,11 +2355,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     </span>
                   )
                 ) : (
-                  <span className="text-slate-400">录制或上传模仿音频后，系统会自动检测遍数并校验时长匹配度</span>
+                  <span className="text-slate-400">录音或上传后自动检测遍数和时长</span>
                 )}
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-700">
                   <input
                     type="checkbox"
@@ -2304,7 +2378,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   type="button"
                   disabled={comparing || isRecording || detectingUser || !selectedMaterialId || (!userFile && !userDetect?.audio_file)}
                   onClick={handleCompare}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-sky-600 to-teal-600 px-5 py-2 text-xs font-semibold text-white shadow-sm shadow-sky-600/20 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-sky-600 px-5 py-2 text-xs font-semibold text-white shadow-sm shadow-sky-600/20 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {comparing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
                   {comparing
@@ -2317,54 +2391,34 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 </button>
               </div>
             </div>
-            </>
+            </div>
             )}
-          </div>
-        )}
-      </div>
+        </>
+      )}
 
       {/* Main Studio Stage */}
       {!activeSession ? (
         materials.length === 0 ? null : selectedMaterial ? (
-          <div className="studio-card p-4 sm:p-5">
-            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-100 pb-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-200">
-                  第一步 · 预习总谱
-                </span>
-                <h3 className="text-sm font-bold text-slate-900">{selectedMaterial.title}</h3>
-                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                  {selectedMaterial.duration.toFixed(1)}s
-                </span>
-                {guideAiLoading && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    Gemini 正在听原声生成连读/失爆导读…
-                  </span>
-                )}
-              </div>
+          <div hidden={importing && !isRecording} className="studio-card p-3 sm:p-5">
+            <StudyGuideCard
+              guide={activeGuide}
+              loading={guideLoading}
+              aiLoading={guideAiLoading}
+              geminiReady={geminiReady}
+              showIpa={showIpa}
+              onToggleIpa={toggleShowIpa}
+              playheadSec={refPlayheadSec}
+              activeGroupIdx={guideActiveGroupIdx}
+              onActiveGroupChange={setGuideActiveGroupIdx}
+              onRefreshLocal={() => handleRefreshGuide(false)}
+              onGenerateAi={() => handleRefreshGuide(true)}
+              onPlayGroup={playGuideGroup}
+              onEchoGroup={echoGuideGroup}
+              onPlayRange={playGuideRange}
+            />
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !showIpa;
-                    setShowIpa(next);
-                    try {
-                      window.localStorage.setItem("studio_show_ipa", next ? "1" : "0");
-                    } catch {
-                      // ignore
-                    }
-                  }}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
-                    showIpa
-                      ? "border-sky-300 bg-sky-50 text-sky-700"
-                      : "border-slate-200 bg-white text-slate-500 hover:text-slate-800"
-                  }`}
-                >
-                  <span className="font-mono text-[10.5px]">/ə/</span>
-                  美式音标
-                </button>
+            <div className="practice-dock" data-recording={isRecording} role="group" aria-label="练习控制">
+              <div className="dock-transport flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() =>
@@ -2372,45 +2426,67 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       selectedMaterial.ref_audio_url,
                       0,
                       selectedMaterial.duration,
-                      "prepractice-ref-full"
+                      "prepractice-ref-full",
+                      { rate: refPlaybackRate, trackPlayhead: true }
                     )
                   }
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  disabled={isRecording}
+                  className={`studio-action ${
                     playingPreviewKey === "prepractice-ref-full"
-                      ? "border-sky-600 bg-sky-600 text-white"
-                      : "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
+                      ? "bg-sky-700 text-white"
+                      : "bg-sky-600 text-white hover:bg-sky-700"
                   }`}
                 >
-                  <Play className="h-3.5 w-3.5" />
-                  {playingPreviewKey === "prepractice-ref-full" ? "停止原声" : "听整段原声"}
+                  {playingPreviewKey === "prepractice-ref-full" ? <Square className="size-3 fill-current" /> : <Play className="size-3.5 fill-current" />}
+                  {playingPreviewKey === "prepractice-ref-full" ? "停止" : "听原声"}
                 </button>
                 <button
                   type="button"
-                  onClick={openEchoForFull}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500"
+                  disabled={isRecording}
+                  onClick={() => setRefPlaybackRate((r) => (r === 1.0 ? 0.8 : 1.0))}
+                  className="studio-action tabular-nums" title="切换原声倍速"
                 >
-                  <Headphones className="h-3.5 w-3.5" />
-                  Echo 跟读
+                  {refPlaybackRate.toFixed(1)}×
+                </button>
+                <button type="button" disabled={isRecording} onClick={openEchoForFull} className="studio-action">
+                  <Headphones className="size-4" /> Echo
+                </button>
+                {recorder}
+              </div>
+
+              <div className="dock-tools flex flex-wrap items-center gap-3">
+                {comparing || detectingUser ? (
+                  <span role="status" className="flex items-center gap-1 text-xs text-sky-700">
+                    <Loader2 className="size-4 animate-spin" />{comparing ? "正在对齐双轨…" : "正在检测录音…"}
+                  </span>
+                ) : userFile && !isRecording && !importing ? (
+                  <button type="button" className="studio-action" onClick={() => {
+                    setOptionsOpen(true);
+                    requestAnimationFrame(() => document.getElementById("capture")?.scrollIntoView());
+                  }}>
+                    <span className="hidden sm:inline">查看录音并对比</span>
+                    <span className="sm:hidden">去对比</span>
+                  </button>
+                ) : (
+                  <span className="hidden text-xs text-slate-500 lg:inline">
+                    {isRecording ? "R 停止录音" : "← → 切意群　Space 播放　E 跟读　R 录音"}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setControlsOpen(true);
+                    setShowNewMat(true);
+                    setImportTab("link");
+                    window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+                  }}
+                  disabled={isRecording}
+                  title="继续切片" aria-label="继续切片" className="studio-action"
+                >
+                  <Scissors className="size-4" />
+                  <span className="hidden sm:inline">继续切片</span>
                 </button>
               </div>
-            </div>
-
-            <StudyGuideCard
-              guide={activeGuide}
-              loading={guideLoading}
-              aiLoading={guideAiLoading}
-              geminiReady={geminiReady}
-              showIpa={showIpa}
-              onRefreshLocal={() => handleRefreshGuide(false)}
-              onGenerateAi={() => handleRefreshGuide(true)}
-              onPlayGroup={playGuideGroup}
-              onEchoGroup={echoGuideGroup}
-            />
-
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3.5 py-2.5 text-[11.5px] text-slate-600 ring-1 ring-slate-200/70">
-              <span>
-                听熟意群、重音与升降调后，直接在上方点击 <strong>「开始录音」</strong> 或拖入跟读音频，系统会自动进行双轨对齐与逐词纠音。
-              </span>
             </div>
           </div>
         ) : (
@@ -2422,62 +2498,76 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           </div>
         )
       ) : (
-        <div className="grid items-start gap-4 lg:grid-cols-12">
+        <div
+          ref={(node) => { if (node) node.inert = isRecording; }}
+          className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12"
+        >
           {/* LEFT MAIN STAGE */}
-          <div className="space-y-4 lg:col-span-7 xl:col-span-8">
+          <div className="min-w-0 space-y-4 lg:col-span-7 xl:col-span-8">
+            <DualWaveform
+              ref={waveformRef}
+              refUrl={activeSession.ref_audio_url}
+              userUrl={activeSession.user_audio_url}
+              refDuration={activeSession.ref_duration}
+              userDuration={activeSession.user_duration}
+              shortcutsDisabled={echoOpen || isRecording}
+              onTimeUpdate={handleTimeUpdate}
+              onTightLoopChange={setTightLoopActive}
+            />
+
+            <div className="flex flex-wrap items-center gap-2 lg:hidden">
+              {(["issues", "feedback", "story"] as const).map((tab, i) => (
+                <button type="button" key={tab} className="studio-action flex-1"
+                  onClick={() => {
+                    setRightTab(tab);
+                    document.getElementById("inspector")?.scrollIntoView();
+                  }}>
+                  {["问题", "AI 点评", "微故事"][i]} ↓
+                </button>
+              ))}
+            </div>
             {activeSession.material_transcript && (
               <div className="studio-card p-4 sm:p-5">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-slate-900">对照原稿</span>
-                    <div className="inline-flex rounded-lg border border-sky-200/80 bg-sky-50/70 p-0.5 text-[10px]">
+                    <span className="text-sm font-semibold text-slate-900">对照原稿</span>
+                    <div className="studio-segments">
                       <button
                         type="button"
                         onClick={() => setTranscriptView("compare")}
-                        className={`rounded-md px-2 py-0.5 font-semibold transition ${
-                          transcriptView === "compare"
-                            ? "bg-white text-sky-700 shadow-sm"
-                            : "text-slate-500 hover:text-slate-800"
-                        }`}
+                        aria-pressed={transcriptView === "compare"} className="text-slate-600 hover:text-slate-900"
                       >
                         纠音对比
                       </button>
                       <button
                         type="button"
                         onClick={() => loadOrOpenGuide(activeSession.material_id)}
-                        className={`rounded-md px-2 py-0.5 font-semibold transition ${
-                          transcriptView === "guide"
-                            ? "bg-violet-600 text-white shadow-sm"
-                            : "text-violet-700 hover:text-violet-900"
-                        }`}
+                        aria-pressed={transcriptView === "guide"} className="text-slate-600 hover:text-slate-900"
                       >
                         预习总谱
                       </button>
                     </div>
                     {transcriptView === "compare" && (
-                      <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[10px]">
+                      <div className="studio-segments">
                         {FADE_LEVEL_ORDER.map((lv) => (
                           <button
                             key={lv}
                             type="button"
                             onClick={() => setFadeLevel(lv)}
-                            className={`rounded-md px-2 py-0.5 font-medium transition ${
-                              fadeLevel === lv
-                                ? "bg-white text-sky-700 shadow-sm"
-                                : "text-slate-500 hover:text-slate-800"
-                            }`}
+                            aria-pressed={fadeLevel === lv} className="text-slate-600 hover:text-slate-900"
                           >
                             {FADE_LEVEL_LABELS[lv]}
                           </button>
                         ))}
                       </div>
                     )}
-                    {activeSession.azure?.enabled && activeSession.azure.words?.some((w) => w.phonemes?.length) && (
+                    {(transcriptView === "guide" || (activeSession.azure?.enabled && activeSession.azure.words?.some((w) => w.phonemes?.length))) && (
                       <button
                         type="button"
                         onClick={toggleShowIpa}
+                        aria-pressed={showIpa}
                         title="显示/隐藏逐词美式音标 (American IPA)"
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-medium transition ${
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium transition ${
                           showIpa
                             ? "border-sky-200 bg-sky-50 text-sky-700"
                             : "border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-700"
@@ -2489,17 +2579,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     )}
                   </div>
                   {activeSession.azure?.enabled && (
-                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                      <span className={`rounded-lg border px-2 py-0.5 font-semibold ${scoreTone(activeSession.azure.accuracy_score)}`}>
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 tabular-nums">
+                      <span className="font-medium">
                         准确 {activeSession.azure.accuracy_score ?? "-"}
                       </span>
-                      <span className={`rounded-lg border px-2 py-0.5 font-semibold ${scoreTone(activeSession.azure.fluency_score)}`}>
+                      <span className="font-medium">
                         流利 {activeSession.azure.fluency_score ?? "-"}
                       </span>
-                      <span className={`rounded-lg border px-2 py-0.5 font-semibold ${scoreTone(activeSession.azure.prosody_score)}`}>
+                      <span className="font-medium">
                         韵律 {activeSession.azure.prosody_score ?? "-"}
                       </span>
-                      <span className={`rounded-lg border px-2 py-0.5 font-semibold ${scoreTone(activeSession.azure.completeness_score)}`}>
+                      <span className="font-medium">
                         完整 {activeSession.azure.completeness_score ?? "-"}
                       </span>
                     </div>
@@ -2513,10 +2603,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     aiLoading={guideAiLoading}
                     geminiReady={geminiReady}
                     showIpa={showIpa}
+                    playheadSec={playheadSec}
                     onRefreshLocal={() => handleRefreshGuide(false)}
                     onGenerateAi={() => handleRefreshGuide(true)}
                     onPlayGroup={playGuideGroup}
                     onEchoGroup={echoGuideGroup}
+                    onPlayRange={playGuideRange}
                   />
                 ) : fadeLevel === "hidden" ? (
                   <button
@@ -2564,9 +2656,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           : isOmit
                           ? "bg-rose-100/90 text-rose-700 ring-1 ring-rose-200"
                           : isBad || (hasPronIssue && (w.accuracy_score ?? 100) < 70)
-                          ? "bg-rose-50 text-rose-800 ring-1 ring-rose-200/90 hover:bg-rose-100/70"
+                          ? "bg-rose-50 text-rose-800 hover:bg-rose-100/70"
                           : isMid || hasPhonemeMicro || hasPronIssue
-                          ? "bg-amber-50/90 text-amber-900 ring-1 ring-amber-200/90 hover:bg-amber-100/70"
+                          ? "bg-amber-50 text-amber-900 hover:bg-amber-100/70"
                           : inActiveGroup && fadeLevel === "groups"
                           ? "bg-sky-50/80 text-slate-800 hover:bg-sky-100/70"
                           : "text-slate-800 hover:bg-slate-100/80";
@@ -2592,7 +2684,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                 />
                               )}
                               <span
-                                className={`inline-flex items-center gap-0.5 text-[14.5px] leading-snug tracking-[-0.01em] ${
+                                className={`inline-flex items-center gap-0.5 text-[16px] leading-snug tracking-[-0.01em] ${
                                   clozeHidden
                                     ? "font-mono text-xs"
                                     : isOmit
@@ -2622,12 +2714,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                               </span>
                               {showTileIpa && (
                                 <span
-                                  className={`font-ipa mt-0.5 text-[10.5px] leading-tight tracking-[0.01em] ${
+                                  className={`font-ipa mt-0.5 text-xs leading-tight tracking-[0.01em] ${
                                     isBad || hasPronIssue
-                                      ? "font-medium text-rose-600/90"
+                                      ? "font-medium text-rose-700"
                                       : isMid || hasPhonemeMicro
-                                      ? "font-medium text-amber-700/90"
-                                      : "text-slate-400"
+                                      ? "font-medium text-amber-700"
+                                      : "text-slate-600"
                                   }`}
                                 >
                                   <span className="opacity-50">/</span>
@@ -2639,12 +2731,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                       const refLow =
                                         p.ref_score !== null && p.ref_score !== undefined && p.ref_score < 65;
                                       const pCls = refLow
-                                        ? "text-slate-400"
+                                        ? "text-slate-600"
                                         : psc !== null && psc !== undefined && psc < 60
                                         ? "font-semibold text-rose-600"
                                         : psc !== null && psc !== undefined && psc < 74
                                         ? "font-semibold text-amber-600"
-                                        : "text-slate-400";
+                                        : "text-slate-600";
                                       return (
                                         <span key={`${p.phoneme}-${pi}`} className={pCls}>
                                           {p.phoneme}
@@ -2949,17 +3041,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               </div>
             )}
 
-            <DualWaveform
-              ref={waveformRef}
-              refUrl={activeSession.ref_audio_url}
-              userUrl={activeSession.user_audio_url}
-              refDuration={activeSession.ref_duration}
-              userDuration={activeSession.user_duration}
-              shortcutsDisabled={echoOpen || isRecording}
-              onTimeUpdate={handleTimeUpdate}
-              onTightLoopChange={setTightLoopActive}
-            />
-
             <div className="studio-card overflow-hidden">
               <button
                 type="button"
@@ -2987,7 +3068,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     起伏{" "}
                     <strong className="text-sky-700">{activeSession.prosody.summary.ref_pitch_range_st?.toFixed(1) ?? "-"}</strong>
                     {" vs "}
-                    <strong className="text-amber-700">{activeSession.prosody.summary.user_pitch_range_st?.toFixed(1) ?? "-"}</strong> st
+                    <strong className="text-teal-700">{activeSession.prosody.summary.user_pitch_range_st?.toFixed(1) ?? "-"}</strong> st
                     {activeSession.prosody.summary.ref_pitch_range_st &&
                       activeSession.prosody.summary.user_pitch_range_st &&
                       activeSession.prosody.summary.user_pitch_range_st < activeSession.prosody.summary.ref_pitch_range_st * 0.65 && (
@@ -3020,8 +3101,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           </div>
 
           {/* RIGHT STICKY INSPECTOR RAIL */}
-          <div className="lg:sticky lg:top-[68px] lg:col-span-5 xl:col-span-4">
-            <div className="studio-card flex max-h-[calc(100vh-88px)] flex-col overflow-hidden">
+          <div id="inspector" className="min-w-0 lg:sticky lg:top-[72px] lg:col-span-5 xl:col-span-4">
+            <div className="studio-card flex flex-col overflow-hidden lg:max-h-[calc(100dvh-88px)]">
               <div className="flex items-center gap-1 border-b border-slate-100 bg-slate-50/70 p-2">
                 <button
                   type="button"
@@ -3069,28 +3150,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               </div>
 
               {rightTab === "issues" && (
-                <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
+                <div className="flex-1 space-y-2 overflow-y-auto p-3">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[10.5px]">
+                    <div className="studio-segments">
                       <button
                         type="button"
                         onClick={() => setIssueScope("all")}
-                        className={`rounded-md px-2 py-0.5 font-medium transition tabular-nums ${
-                          issueScope === "all"
-                            ? "bg-white text-slate-900 shadow-sm"
-                            : "text-slate-500 hover:text-slate-800"
-                        }`}
+                        aria-pressed={issueScope === "all"} className="text-slate-600 hover:text-slate-900"
                       >
                         全部 ({activeSession.top_issues.length})
                       </button>
                       <button
                         type="button"
                         onClick={() => setIssueScope("focus")}
-                        className={`rounded-md px-2 py-0.5 font-medium transition tabular-nums ${
-                          issueScope === "focus"
-                            ? "bg-white text-rose-700 shadow-sm"
-                            : "text-slate-500 hover:text-slate-800"
-                        }`}
+                        aria-pressed={issueScope === "focus"} className="text-slate-600 hover:text-slate-900"
                       >
                         重点 ({focusIssues.length})
                       </button>
@@ -3166,13 +3239,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       const isActive = activeIssueId === item.id;
                       const isEpenthesis = item.category === "epenthesis_stop";
                       const wordIpa = wordIpaByIdx(item.user_idx);
-                      const accent = isEpenthesis
-                        ? "border-l-rose-500"
-                        : item.source === "phoneme"
-                        ? "border-l-amber-500"
-                        : item.source === "azure"
-                        ? "border-l-violet-500"
-                        : "border-l-sky-500";
                       const tagLabel = isEpenthesis
                         ? "失爆"
                         : item.source === "phoneme"
@@ -3180,36 +3246,28 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         : item.source === "azure"
                         ? "发音"
                         : "韵律";
-                      const tagCls = isEpenthesis
-                        ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
-                        : item.source === "phoneme"
-                        ? "bg-amber-50 text-amber-700 ring-1 ring-amber-200"
-                        : item.source === "azure"
-                        ? "bg-violet-50 text-violet-700 ring-1 ring-violet-200"
-                        : "bg-sky-50 text-sky-700 ring-1 ring-sky-200";
-
                       const verdict = activeSession.issue_verdicts?.[item.id];
                       return (
                         <div
                           key={item.id}
-                          className={`studio-subcard group w-full border-l-[3px] ${accent} p-3 text-left transition ${
+                          className={`group w-full rounded-xl border p-3 text-left transition ${
                             verdict === "false_positive"
                               ? "opacity-55 "
                               : ""
                           }${
                             isActive
-                              ? "border-sky-300 bg-sky-50/70 ring-1 ring-sky-200"
-                              : "hover:border-slate-300 hover:bg-white"
+                              ? "border-sky-300 bg-sky-50"
+                              : "border-transparent bg-slate-50 hover:border-slate-200"
                           }`}
                         >
                           <button type="button" onClick={() => activateIssue(item)} className="w-full text-left">
                             <div className="flex items-start justify-between gap-2">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="kbd">{idx + 1}</span>
-                                <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${tagCls}`}>
+                                <span className="text-xs font-medium text-slate-500">
                                   {tagLabel}
                                 </span>
-                                {item.is_focus && (
+                                {item.is_focus && issueScope === "all" && (
                                   <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-rose-600 ring-1 ring-rose-200/80">
                                     重点
                                   </span>
@@ -3219,9 +3277,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                     弱读
                                   </span>
                                 )}
-                                <span className="text-xs font-semibold text-slate-900">{item.title}</span>
+                                <span className="text-sm font-semibold text-slate-900">{item.title}</span>
                                 {wordIpa && !isEpenthesis && (
-                                  <span className="font-ipa rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                                  <span className="font-ipa text-xs text-slate-600">
                                     /{wordIpa}/
                                   </span>
                                 )}
@@ -3232,7 +3290,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                 }`}
                               />
                             </div>
-                            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600">{item.detail}</p>
+                            <p className="mt-1.5 text-[13px] leading-relaxed text-slate-600">{item.detail}</p>
                           </button>
 
                           {item.occurrences && item.occurrences.length > 0 && (
@@ -3267,7 +3325,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             </div>
                           )}
 
-                          <div className="mt-2 flex items-center gap-1.5 border-t border-slate-200/70 pt-2 text-[10px]">
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
                             <button
                               type="button"
                               onClick={() => handleVerdict(item.id, "improved")}
@@ -3325,8 +3383,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               )}
 
               {(rightTab === "feedback" || rightTab === "story") && (
-                <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto p-3.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-3.5">
+                  <div className={`${reviewingCoach ? "order-last" : ""} flex flex-wrap items-center gap-1.5`}>
                     <button
                       type="button"
                       onClick={() => handleCopyPrompt(rightTab === "feedback" ? "coaching" : "next_story")}
@@ -3355,12 +3413,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   </div>
 
                   {llmReady ? (
-                    <div className="flex flex-col gap-1.5">
+                    <div className={`${reviewingCoach ? "order-last" : ""} flex flex-col gap-1.5`}>
                       <button
                         type="button"
                         disabled={!!aiLoading}
                         onClick={() => handleAiGenerate(rightTab === "feedback" ? "coaching" : "next_story")}
-                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-violet-600 px-3 py-2 text-xs font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
                       >
                         {aiLoading === "coaching" || aiLoading === "next_story" ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -3428,9 +3486,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
                   {previewMode ? (
                     rightTab === "feedback" && parsedCoachingReport ? (
-                      <div className="min-h-[300px] flex-1 space-y-2.5 overflow-y-auto pr-0.5">
+                      <div className="space-y-3">
                         {parsedCoachingReport.summary && (
-                          <div className="rounded-xl border border-sky-200 bg-sky-50/70 px-3 py-2.5 text-xs leading-relaxed text-sky-900">
+                          <div className="border-l-2 border-violet-300 pl-3 text-[13px] leading-relaxed text-slate-700">
                             <span className="mr-1.5 font-semibold text-sky-700">总评</span>
                             {parsedCoachingReport.summary}
                           </div>
@@ -3441,27 +3499,27 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           parsedCoachingReport.cards.map((card, cIdx) => (
                             <div
                               key={`${card.word}-${cIdx}`}
-                              className="studio-subcard space-y-2 p-3 text-xs"
+                              className="studio-subcard space-y-3 p-3 text-xs"
                             >
                               <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200/70 pb-2">
-                                <span className="text-[13px] font-bold text-slate-900">{card.word}</span>
+                                <span className="text-lg font-semibold text-slate-900">{card.word}</span>
                                 {card.vector && (
                                   <span className="font-ipa rounded bg-rose-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-rose-700 ring-1 ring-rose-200">
                                     {card.vector}
                                   </span>
                                 )}
                               </div>
-                              <div className="space-y-1.5 text-[11px] leading-relaxed">
-                                <div className="rounded-lg bg-white p-2 ring-1 ring-slate-200/70">
-                                  <div className="text-[10px] font-semibold text-rose-600">① 听感偏差</div>
+                              <div className="space-y-3 text-[13px] leading-relaxed">
+                                <div className="space-y-0.5">
+                                  <div className="text-xs font-semibold text-slate-500">听感偏差</div>
                                   <p className="mt-0.5 text-slate-700">{card.perceived_error}</p>
                                 </div>
-                                <div className="rounded-lg bg-white p-2 ring-1 ring-slate-200/70">
-                                  <div className="text-[10px] font-semibold text-sky-700">② 体感触点锚点</div>
+                                <div className="space-y-0.5">
+                                  <div className="text-xs font-semibold text-slate-500">发音动作</div>
                                   <p className="mt-0.5 text-slate-700">{card.physical_anchor}</p>
                                 </div>
-                                <div className="rounded-lg bg-white p-2 ring-1 ring-slate-200/70">
-                                  <div className="text-[10px] font-semibold text-amber-700">③ 汉语母语排雷</div>
+                                <div className="space-y-0.5">
+                                  <div className="text-xs font-semibold text-slate-500">母语干扰</div>
                                   <p className="mt-0.5 text-slate-700">{card.l1_trap}</p>
                                 </div>
                                 {card.disagreement && card.disagreement.trim() && (
@@ -3471,9 +3529,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                   </div>
                                 )}
                                 {card.minimal_pairs && card.minimal_pairs.length > 0 && (
-                                  <div className="rounded-lg bg-emerald-50/60 p-2 ring-1 ring-emerald-200/80">
-                                    <div className="mb-1.5 text-[10px] font-semibold text-emerald-700">
-                                      ④ 最小对立词自测（Azure TTS）
+                                  <div className="border-t border-slate-200 pt-2">
+                                    <div className="mb-1.5 text-xs font-semibold text-slate-500">
+                                      最小对立词自测 · Azure TTS
                                     </div>
                                     <div className="space-y-1">
                                       {card.minimal_pairs.map((mp, mpIdx) => {
@@ -3481,7 +3539,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                         return (
                                           <div
                                             key={`${pairKey}-${mpIdx}`}
-                                            className="flex items-center justify-between gap-2 rounded-md bg-white px-2 py-1 ring-1 ring-emerald-200/60"
+                                            className="flex items-center justify-between gap-2 rounded-md bg-white px-2 py-1.5"
                                           >
                                             <div className="min-w-0">
                                               <span className="font-mono text-[11px] font-semibold text-slate-900">
@@ -3493,17 +3551,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                             </div>
                                             <button
                                               type="button"
-                                              disabled={!azureReady || ttsBusyKey !== null}
+                                              disabled={isRecording || !azureReady || ttsBusyKey !== null}
                                               onClick={() => handlePlayMinimalPair(mp.a, mp.b)}
                                               title={azureReady ? "用 Azure 免费层 TTS 合成连读对比并缓存" : "请先配置 Azure Speech Key"}
-                                              className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                                              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-40"
                                             >
                                               {ttsBusyKey === pairKey ? (
                                                 <Loader2 className="h-2.5 w-2.5 animate-spin" />
                                               ) : (
-                                                <Volume2 className="h-2.5 w-2.5" />
+                                                ttsPlayingKey === pairKey ? <Square className="size-3 fill-current" /> : <Volume2 className="size-3" />
                                               )}
-                                              听词对
+                                              {ttsPlayingKey === pairKey ? "停止" : "听词对"}
                                             </button>
                                           </div>
                                         );

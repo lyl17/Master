@@ -68,74 +68,52 @@ export default function App() {
     { id: "settings", label: "插件设置", icon: <Settings className="h-3.5 w-3.5" /> },
   ];
 
-  const azureOn = settings?.configured.azure;
-  const llmOn = settings?.configured.llm_any;
+  const enabled = [settings?.configured.azure && "Azure", settings?.configured.llm_any && "AI"].filter(Boolean);
+  const navigate = (next: Page) => {
+    setPage(next);
+    window.scrollTo(0, 0);
+  };
 
   return (
-    <div className="min-h-screen text-slate-900">
-      {/* Crisp Light Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/85 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-4 px-4 py-2.5 sm:px-6">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-teal-500 text-white shadow-sm shadow-sky-500/20">
-              <AudioWaveform className="h-4 w-4" />
+    <div className="min-h-screen">
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xl">
+        <div className="mx-auto flex h-14 max-w-[1360px] items-center justify-between gap-2 px-3 sm:px-6">
+          <div className="flex items-center gap-2.5 md:flex-1">
+            <div className="grid size-8 place-items-center rounded-[10px] bg-sky-600 text-white">
+              <AudioWaveform className="size-5" />
             </div>
-            <div className="leading-tight">
-              <div className="text-[13px] font-bold tracking-tight text-slate-900">English Mimic Studio</div>
-              <div className="text-[10px] text-slate-500">双轨模仿与纠音工作台</div>
-            </div>
+            <span className="hidden text-[15px] font-semibold tracking-tight sm:block">English Mimic Studio</span>
           </div>
-
-          <nav className="flex items-center gap-0.5 rounded-xl border border-slate-200 bg-slate-100/80 p-1">
+          <nav aria-label="主导航" className="flex h-full items-stretch gap-1 sm:gap-4">
             {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setPage(item.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  page === item.id
-                    ? "bg-white text-sky-700 shadow-sm ring-1 ring-slate-200/80"
-                    : "text-slate-600 hover:text-slate-900"
+                aria-current={page === item.id ? "page" : undefined}
+                onClick={() => navigate(item.id)}
+                className={`inline-flex items-center justify-center gap-1.5 border-b-2 px-2 pt-0.5 text-xs font-medium transition sm:text-[13px] ${
+                  page === item.id ? "border-sky-600 text-sky-700" : "border-transparent text-slate-500 hover:text-slate-900"
                 }`}
               >
                 {item.icon}
-                <span className="hidden sm:inline">{item.label}</span>
+                {item.label}
               </button>
             ))}
           </nav>
-
-          <div className="hidden items-center gap-2 md:flex">
-            {azureOn && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[10px] font-semibold text-violet-700">
-                Azure
-              </span>
-            )}
-            {llmOn && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[10px] font-semibold text-sky-700">
-                AI API
-              </span>
-            )}
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
-                backendOk === false
-                  ? "border-rose-200 bg-rose-50 text-rose-700"
-                  : backendOk
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                  : "border-slate-200 bg-slate-100 text-slate-600"
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  backendOk === false ? "bg-rose-500" : backendOk ? "bg-emerald-500" : "bg-slate-400"
-                }`}
-              />
+          <div className="hidden flex-1 justify-end md:flex">
+            <button type="button" onClick={() => navigate("settings")}
+              title="查看插件设置" className="inline-flex items-center gap-2 text-xs text-slate-500 hover:text-sky-700">
+              <span className={`size-2 rounded-full ${
+                backendOk === false ? "bg-rose-500" : backendOk ? "bg-emerald-500" : "bg-slate-400"
+              }`} />
               {backendOk === false ? "后端离线" : backendOk ? "本地引擎在线" : "连接中"}
-            </span>
+              {backendOk && enabled.length > 0 && <span className="hidden border-l border-slate-200 pl-2 lg:inline">{enabled.join(" · ")} 已配置</span>}
+            </button>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1360px] px-4 py-5 sm:px-6">
+      <main className="mx-auto max-w-[1360px] px-3 py-4 sm:px-6 sm:py-5">
         {backendOk === false && (
           <div className="mb-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
             无法连接到 FastAPI 后端（http://127.0.0.1:8000）。请在终端运行：
@@ -155,7 +133,7 @@ export default function App() {
             onUpdateSessionCache={handleUpdateSessionCache}
             onClearActiveSession={() => setActiveSession(null)}
             onMaterialCreated={(m) => setMaterials((prev) => [m, ...prev])}
-            onGoSettings={() => setPage("settings")}
+            onGoSettings={() => navigate("settings")}
           />
         )}
 
@@ -166,7 +144,7 @@ export default function App() {
             onRefresh={loadAll}
             onOpenSession={(s) => {
               setActiveSession(s);
-              setPage("studio");
+              navigate("studio");
             }}
           />
         )}

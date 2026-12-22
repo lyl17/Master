@@ -63,6 +63,24 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  importSnap: (body: {
+    asset_id: string;
+    start_sec: number;
+    end_sec?: number;
+    max_duration?: number;
+    snap_start?: boolean;
+  }) =>
+    req<{
+      start_sec: number;
+      end_sec: number;
+      duration: number;
+      snapped: boolean;
+      method: "subtitle" | "silence" | "none";
+    }>("/api/import/snap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   importClip: (body: {
     asset_id: string;
     start_sec: number;

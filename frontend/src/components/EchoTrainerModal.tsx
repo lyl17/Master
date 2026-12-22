@@ -194,17 +194,17 @@ export const EchoTrainerModal: React.FC<EchoTrainerModalProps> = ({
       : text;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#F6F8FB]/96 p-4 backdrop-blur-md">
-      <div className="relative flex w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl shadow-slate-900/10">
+    <div role="dialog" aria-modal="true" aria-label="Echo 自动留白跟读" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/25 p-3 backdrop-blur-sm sm:p-5">
+      <div className="relative flex max-h-[calc(100dvh-32px)] w-full max-w-3xl flex-col overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl shadow-slate-900/10">
         {/* Top bar */}
-        <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <span className="rounded-full bg-sky-50 px-3 py-1 text-xs font-semibold text-sky-700 ring-1 ring-sky-200">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-100 px-4 py-3 sm:px-6">
+          <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:gap-3">
+            <span className="shrink-0 text-sm font-semibold text-sky-700">
               Echo 自动留白跟读
             </span>
-            <span className="text-xs font-medium text-slate-500">{title}</span>
+            <span className="truncate text-xs text-slate-500" title={title}>{title}</span>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex shrink-0 items-center gap-2">
             <span className="font-mono text-xs font-semibold text-slate-500 tabular-nums">
               第 {round} / {repeats} 遍
             </span>
@@ -220,9 +220,9 @@ export const EchoTrainerModal: React.FC<EchoTrainerModalProps> = ({
         </div>
 
         {/* Center Pure Focus Stage */}
-        <div className="flex min-h-[300px] flex-col items-center justify-center px-8 py-12 text-center">
+        <div className="flex min-h-48 flex-col items-center justify-center px-4 py-5 text-center sm:px-8 sm:py-8">
           {/* Phase indicator */}
-          <div className="mb-6">
+          <div role="status" className="mb-5 shrink-0">
             {phase === "listening" && (
               <span className="inline-flex items-center gap-2 rounded-full bg-sky-50 px-4 py-1.5 text-sm font-semibold text-sky-700 ring-1 ring-sky-200">
                 <Volume2 className="h-4 w-4 animate-pulse" />
@@ -237,32 +237,32 @@ export const EchoTrainerModal: React.FC<EchoTrainerModalProps> = ({
             )}
             {phase === "done" && (
               <span className="inline-flex items-center gap-2 rounded-full bg-emerald-50 px-4 py-1.5 text-sm font-semibold text-emerald-700 ring-1 ring-emerald-200">
-                🎉 本轮 {repeats} 遍跟读完成！
+                已完成 {repeats} 遍跟读
               </span>
             )}
             {phase === "idle" && (
               <span className="inline-flex items-center gap-2 rounded-full bg-slate-100 px-4 py-1.5 text-xs font-medium text-slate-600">
-                纯净专注模式 · 点击开始或按 Space，全程无需碰鼠标
+                先听原声，在留白时跟读 · Space 开始
               </span>
             )}
           </div>
 
           {/* Main text */}
-          <div className="min-h-[88px] max-w-2xl">
+          <div className="min-h-0 w-full max-w-2xl overflow-y-auto overscroll-contain px-1">
             {hideTextThisRound ? (
               <div className="flex flex-col items-center gap-2 text-slate-400">
                 <div className="text-lg font-medium tracking-wide">（第 {round} 遍已自动隐藏文本 · 凭耳朵与节奏模仿）</div>
                 <div className="text-xs text-slate-400">不用看字，尽量还原刚才听到的重音与起伏</div>
               </div>
             ) : (
-              <p className="text-xl font-semibold leading-relaxed tracking-tight text-slate-900 sm:text-2xl">
+              <p className="text-pretty text-lg font-medium leading-relaxed text-slate-900 sm:text-2xl">
                 {displayedText || "（未填写文本 · 纯听辨模仿）"}
               </p>
             )}
           </div>
 
           {/* Smooth progress bar */}
-          <div className="mt-10 h-2 w-full max-w-lg overflow-hidden rounded-full bg-slate-100">
+          <div className="mt-5 h-1.5 shrink-0 w-full max-w-lg overflow-hidden rounded-full bg-slate-100">
             <div
               className={`h-full rounded-full transition-all duration-75 ${
                 phase === "echo"
@@ -280,8 +280,8 @@ export const EchoTrainerModal: React.FC<EchoTrainerModalProps> = ({
         </div>
 
         {/* Bottom Controls */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 bg-slate-50/70 px-6 py-4">
-          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50 px-4 py-3 sm:px-6">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
             <label className="inline-flex items-center gap-1.5">
               <span>重复</span>
               <select
@@ -331,7 +331,7 @@ export const EchoTrainerModal: React.FC<EchoTrainerModalProps> = ({
             </label>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex w-full justify-end sm:w-auto">
             {phase === "listening" || phase === "echo" ? (
               <button
                 type="button"

@@ -94,11 +94,11 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
       const ws1 = WaveSurfer.create({
         container: refContainer.current,
-        waveColor: "rgba(2, 132, 199, 0.28)",
-        progressColor: "#0284c7",
-        cursorColor: "#0369a1",
+        waveColor: "rgba(49, 115, 202, 0.54)",
+        progressColor: "#2363c6",
+        cursorColor: "#194e9f",
         cursorWidth: 2,
-        height: 68,
+        height: 50,
         barWidth: 2,
         barGap: 2,
         barRadius: 2,
@@ -109,11 +109,11 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
       const ws2 = WaveSurfer.create({
         container: userContainer.current,
-        waveColor: "rgba(217, 119, 6, 0.30)",
-        progressColor: "#d97706",
-        cursorColor: "#b45309",
+        waveColor: "rgba(14, 142, 143, 0.52)",
+        progressColor: "#087d80",
+        cursorColor: "#106566",
         cursorWidth: 2,
-        height: 68,
+        height: 50,
         barWidth: 2,
         barGap: 2,
         barRadius: 2,
@@ -408,21 +408,18 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
     const fmt = (s: number) => `${s.toFixed(2)}s`;
 
     return (
-      <div className="studio-card p-4 sm:p-5">
-        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div className="studio-card p-3 sm:p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
               <h3 className="text-sm font-semibold text-slate-900">双轨联动波形</h3>
-              <span className="hidden items-center gap-1 text-[10px] text-slate-500 sm:inline-flex">
+              <span className="hidden items-center gap-1 text-[10px] text-slate-500 xl:inline-flex">
                 <span className="kbd">Space</span> 参考
                 <span className="kbd ml-1">⇧Space</span> 我
                 <span className="kbd ml-1">A</span> A/B
                 <span className="kbd ml-1">1–5</span> 问题
               </span>
             </div>
-            <p className="mt-0.5 text-[11px] text-slate-500">
-              点击原稿单词或问题卡片，双轨将精准跳转到该词前后 0.4s 上下文进行 A/B 点读
-            </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <button
@@ -450,6 +447,7 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
 
             <button
               type="button"
+              aria-pressed={loopAb}
               onClick={() => setLoopAb((v) => !v)}
               className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                 loopAb
@@ -486,24 +484,25 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           </div>
         </div>
 
-        <div className="space-y-2.5">
+        <div className="space-y-1.5">
           <div
-            className={`studio-subcard p-3 transition ${
+            className={`studio-subcard px-3 py-2 transition ${
               playingTrack === "ref" || playingTrack === "ab"
                 ? "border-sky-400 bg-sky-50/40 ring-1 ring-sky-200"
-                : "border-sky-100"
+                : "border-transparent"
             }`}
           >
             <div className="mb-1.5 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  aria-label={playingTrack === "ref" ? "暂停参考原声" : "播放参考原声"}
                   onClick={() => toggleTrack("ref")}
-                  className="flex h-6 w-6 items-center justify-center rounded-full bg-sky-100 text-sky-700 transition hover:bg-sky-200"
+                  className="flex size-8 items-center justify-center rounded-full bg-sky-100 text-sky-700 transition hover:bg-sky-200"
                 >
                   {playingTrack === "ref" ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
                 </button>
-                <span className="text-[11px] font-semibold tracking-wide text-sky-700">REF · 参考原声</span>
+                <span className="text-xs font-semibold text-sky-700">REF · 参考原声</span>
               </div>
               <span className="font-mono text-[11px] text-slate-500 tabular-nums">
                 {fmt(refTime)} <span className="text-slate-300">/</span> {fmt(refDuration)}
@@ -513,22 +512,23 @@ export const DualWaveform = React.forwardRef<DualWaveformHandle, DualWaveformPro
           </div>
 
           <div
-            className={`studio-subcard p-3 transition ${
+            className={`studio-subcard px-3 py-2 transition ${
               playingTrack === "user" || playingTrack === "ab"
-                ? "border-amber-400 bg-amber-50/40 ring-1 ring-amber-200"
-                : "border-amber-100"
+                ? "border-teal-400 bg-teal-50/40 ring-1 ring-teal-200"
+                : "border-transparent"
             }`}
           >
             <div className="mb-1.5 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  aria-label={playingTrack === "user" ? "暂停我的模仿" : "播放我的模仿"}
                   onClick={() => toggleTrack("user")}
-                  className="flex h-6 w-6 items-center justify-center rounded-full bg-amber-100 text-amber-700 transition hover:bg-amber-200"
+                  className="flex size-8 items-center justify-center rounded-full bg-teal-100 text-teal-700 transition hover:bg-teal-200"
                 >
                   {playingTrack === "user" ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
                 </button>
-                <span className="text-[11px] font-semibold tracking-wide text-amber-700">MINE · 我的模仿</span>
+                <span className="text-xs font-semibold text-teal-700">MINE · 我的模仿</span>
               </div>
               <span className="font-mono text-[11px] text-slate-500 tabular-nums">
                 {fmt(userTime)} <span className="text-slate-300">/</span> {fmt(userDuration)}

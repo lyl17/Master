@@ -21,6 +21,7 @@ from backend.core.audio_utils import (
     detect_speech_segments,
     get_audio_duration,
     is_video_filename,
+    snap_clip_boundaries,
     trim_wav_segment,
     validate_audio_quality,
 )
@@ -243,6 +244,14 @@ class ImportTranscribeClipRequest(BaseModel):
     asset_id: str
     start_sec: float
     end_sec: float
+
+
+class ImportSnapRequest(BaseModel):
+    asset_id: str
+    start_sec: float
+    end_sec: float | None = None
+    max_duration: float = 29.5
+    snap_start: bool = True
 
 
 class ImportBookmarkRequest(BaseModel):
@@ -1464,6 +1473,78 @@ def import_fetch_episode(body: ImportFetchEpisodeRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"拉取播客单集失败：{exc}")
+
+
+@app.post("/api/import/snap")
+def import_snap_boundaries(body: ImportSnapRequest) -> dict[str, Any]:
+    """
+    Snap a proposed clip window to complete sentence boundaries / natural pauses,
+    STRICTLY capped at <= max_duration (default 29.5s) for optimal Azure & study length.
+    """
+    asset = storage.get_import_asset(body.asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="缓存音频不存在")
+    src_path = (storage.CACHE_DIR / Path(asset["audio_file"]).name).resolve()
+    if storage.CACHE_DIR.resolve() not in src_path.parents or not src_path.exists():
+        raise HTTPException(status_code=404, detail="缓存音频文件已丢失")
+
+    total_dur = float(asset.get("duration") or 0.0)
+    if total_dur <= 0:
+        total_dur = get_audio_duration(src_path)
+
+    max_dur = max(10.0, min(30.0, float(body.max_duration or 29.5)))
+    t_start = max(0.0, min(float(body.start_sec), max(0.0, total_dur - 1.0)))
+    t_end = float(body.end_sec) if body.end_sec is not None else min(total_dur, t_start + max_dur)
+    if t_end <= t_start:
+        t_end = min(total_dur, t_start + max_dur)
+
+    # 1. If asset has timestamped segments (YouTube / podcast transcript), snap to sentence boundaries first
+    segments = asset.get("segments") or []
+    if segments:
+        new_start = t_start
+        snapped = False
+        if body.snap_start:
+            # Prefer a segment start near [t_start - 2.0, t_start + 2.5]
+            near_starts = [
+                seg for seg in segments if (t_start - 2.0) <= float(seg["start"]) <= (t_start + 2.5)
+            ]
+            if near_starts:
+                best_seg = min(near_starts, key=lambda s: abs(float(s["start"]) - t_start))
+                new_start = max(0.0, float(best_seg["start"]) - 0.08)
+                snapped = True
+
+        hard_max_end = min(total_dur, new_start + max_dur)
+        min_end = new_start + min(12.0, max(4.0, (t_end - new_start) * 0.5))
+        cand_ends = [
+            seg for seg in segments if min_end <= float(seg["end"]) <= hard_max_end
+        ]
+        if cand_ends:
+            # Strongly prefer segments ending with sentence punctuation (. ? !)
+            punct_ends = [
+                seg for seg in cand_ends if str(seg.get("text", "")).strip().endswith((".", "?", "!", ".”", "?”", "!”"))
+            ]
+            pool = punct_ends if punct_ends else cand_ends
+            desired_end = min(hard_max_end, t_end)
+            best_end_seg = min(pool, key=lambda s: abs(desired_end - float(s["end"])))
+            new_end = min(hard_max_end, float(best_end_seg["end"]) + 0.12)
+            if new_end > new_start + 1.0:
+                return {
+                    "start_sec": round(new_start, 2),
+                    "end_sec": round(new_end, 2),
+                    "duration": round(new_end - new_start, 2),
+                    "snapped": True,
+                    "method": "subtitle",
+                }
+
+    # 2. Fallback: fast local FFmpeg + RMS silence-valley snap (<=30s window)
+    return snap_clip_boundaries(
+        audio_path=src_path,
+        target_start=t_start,
+        target_end=t_end,
+        total_duration=total_dur,
+        max_duration=max_dur,
+        snap_start=body.snap_start,
+    )
 
 
 @app.post("/api/import/transcribe_clip")

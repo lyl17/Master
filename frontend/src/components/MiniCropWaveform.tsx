@@ -6,6 +6,7 @@ import { Play, Square, ZoomIn, ZoomOut } from "lucide-react";
 
 interface MiniCropWaveformProps {
   audioUrl: string;
+  playbackBlocked?: boolean;
   startSec: number;
   endSec: number;
   onRangeChange: (start: number, end: number) => void;
@@ -16,6 +17,7 @@ const ZOOM_LEVELS = [0, 30, 60, 110, 180]; // pxPerSec (0 = fit container)
 
 export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
   audioUrl,
+  playbackBlocked,
   startSec,
   endSec,
   onRangeChange,
@@ -52,9 +54,9 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
 
     const ws = WaveSurfer.create({
       container: containerRef.current,
-      waveColor: "rgba(217, 119, 6, 0.30)",
-      progressColor: "#d97706",
-      cursorColor: "#b45309",
+      waveColor: "rgba(49, 115, 202, 0.55)",
+      progressColor: "#2363c6",
+      cursorColor: "#194e9f",
       cursorWidth: 2,
       height: 76,
       barWidth: 2,
@@ -157,6 +159,13 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!playbackBlocked) return;
+    wsRef.current?.pause();
+    if (stopTimerRef.current) window.clearTimeout(stopTimerRef.current);
+    setPlaying(false);
+  }, [playbackBlocked]);
+
   const previewSelection = () => {
     const ws = wsRef.current;
     if (!ws) return;
@@ -188,11 +197,11 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
 
   return (
     <div className="mb-2.5 rounded-xl border border-slate-200 bg-white p-2.5 shadow-xs">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-slate-500">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
         <span className="flex items-center gap-1.5">
-          <span>拖拽波形或点右侧句子/单词即可精准定位</span>
+          <span>拖动波形框选</span>
           {duration > 0 && (
-            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 tabular-nums">
+            <span className="whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 tabular-nums">
               {fmtTime(startSec)}–{fmtTime(endSec)}
             </span>
           )}
@@ -203,7 +212,7 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
             onClick={() => applyZoom(zoomIdx - 1)}
             disabled={zoomIdx <= 0}
             title="缩小波形"
-            className="rounded border border-slate-200 bg-slate-50 p-1 text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-35"
+            className="rounded-md border border-slate-200 bg-slate-50 p-2 text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-35"
           >
             <ZoomOut className="h-3 w-3" />
           </button>
@@ -215,14 +224,15 @@ export const MiniCropWaveform: React.FC<MiniCropWaveformProps> = ({
             onClick={() => applyZoom(zoomIdx + 1)}
             disabled={zoomIdx >= ZOOM_LEVELS.length - 1}
             title="放大波形（长音频精修）"
-            className="rounded border border-slate-200 bg-slate-50 p-1 text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-35"
+            className="rounded-md border border-slate-200 bg-slate-50 p-2 text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-35"
           >
             <ZoomIn className="h-3 w-3" />
           </button>
           <button
             type="button"
+            disabled={playbackBlocked}
             onClick={previewSelection}
-            className="ml-1 inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-1 font-medium text-amber-700 ring-1 ring-amber-200 transition hover:bg-amber-100"
+            className="studio-action ml-1 bg-sky-50 text-sky-700"
           >
             {playing ? <Square className="h-2.5 w-2.5 fill-current" /> : <Play className="h-2.5 w-2.5" />}
             {playing ? "停止" : "试听选区"}

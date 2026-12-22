@@ -20,6 +20,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelsMsg, setModelsMsg] = useState<string | null>(null);
   const [customModelMode, setCustomModelMode] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
   const fetchGeminiModels = async () => {
@@ -52,15 +53,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
     }
   }, [settings?.configured.gemini]);
 
-  const setField = (k: string, v: string) => setForm((prev) => ({ ...prev, [k]: v }));
+  const setField = (k: string, v: string) => {
+    setSavedNotice(false);
+    setSaveError(null);
+    setForm((prev) => ({ ...prev, [k]: v }));
+  };
 
   const handleSave = async () => {
     setSaving(true);
+    setSavedNotice(false);
+    setSaveError(null);
     try {
       const updated = await api.saveSettings(form);
       onUpdated(updated);
       setSavedNotice(true);
       window.setTimeout(() => setSavedNotice(false), 2500);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "保存配置失败，请重试");
     } finally {
       setSaving(false);
     }
@@ -68,6 +77,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
 
   const handleTest = async (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan") => {
     setTesting(provider);
+    setSaveError(null);
     try {
       const updated = await api.saveSettings(form);
       onUpdated(updated);
@@ -88,11 +98,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
 
   const renderBadge = (ok?: boolean) => (
     <span
-      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-        ok ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200" : "bg-slate-100 text-slate-500"
+      className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+        ok ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-500"
       }`}
     >
-      {ok ? "已配置" : "未启用（可选）"}
+      {ok ? "已配置" : "未配置"}
     </span>
   );
 
@@ -101,9 +111,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
     if (!r) return null;
     return (
       <div
-        className={`mt-2 flex items-start gap-2 rounded-lg px-3 py-2 text-xs ${
+        role="status" className={`mt-2 flex items-start gap-2 rounded-lg px-3 py-2 text-xs ${
           r.ok
-            ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+            ? "bg-emerald-50 text-emerald-700"
             : "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
         }`}
       >
@@ -114,14 +124,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900">插件配置中心</h2>
-          <p className="mt-0.5 text-xs text-slate-500">
-            所有外部能力均为可选插拔模块，不填任何 Key 也能完整使用纯本地双轨对比 + 网页大模型复制桥接。配置保存在本机 SQLite。
-          </p>
-        </div>
+    <div className="mx-auto max-w-5xl space-y-4">
+      <div className="sticky top-14 z-10 flex flex-wrap items-center justify-between gap-2 bg-[#f4f6f9]/95 py-2 backdrop-blur">
+        <h2 className="studio-title">插件设置</h2>
         <button
           type="button"
           onClick={handleSave}
@@ -129,37 +134,41 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
           className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-50"
         >
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : savedNotice ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Save className="h-3.5 w-3.5" />}
-          {savedNotice ? "已保存" : "保存全部配置"}
+          {saving ? "保存中…" : savedNotice ? "已保存" : "保存全部配置"}
         </button>
+        {saveError && <p role="alert" className="w-full text-xs text-rose-700">{saveError}</p>}
       </div>
+      <p className="text-xs leading-relaxed text-slate-600">
+        插件均为可选。本地双轨对比无需密钥。测试连接时会先将全部配置保存到本机。
+      </p>
 
       {/* Azure Speech Card */}
-      <div className="studio-card p-5">
+      <div className="studio-card p-4 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-50 text-violet-600 ring-1 ring-violet-200">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
               <Mic2 className="h-4 w-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-slate-900">Azure Speech 音素与漏词评估</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">Azure Speech · 发音评估</h3>
                 {renderBadge(settings?.configured.azure)}
               </div>
-              <p className="text-xs text-slate-500">F0 免费层每月 5 小时免费额度，解锁词级时间戳、漏词检测、IPA NBest 音素打分</p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">获取逐词时间、漏读提示和音素评分。</p>
             </div>
           </div>
           <button
             type="button"
             disabled={testing === "azure"}
             onClick={() => handleTest("azure")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-violet-300 hover:text-violet-700"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-700"
           >
             {testing === "azure" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
-            测试连通性
+            测试连接
           </button>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-xs text-slate-600">Speech Key（密钥 1 或密钥 2）</label>
             <input
@@ -185,19 +194,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       </div>
 
       {/* Groq Whisper ASR Card */}
-      <div className="studio-card p-5">
+      <div className="studio-card p-4 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600 ring-1 ring-emerald-200">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
               <FileText className="h-4 w-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-slate-900">Groq Whisper 免费英文转写</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">Groq Whisper · 英文转写</h3>
                 {renderBadge(settings?.configured.groq)}
               </div>
-              <p className="text-xs text-slate-500">
-                导入参考音频时一键自动识别英文原稿（不消耗 Azure 额度），前往 console.groq.com 免费获取 Key
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                导入音频时自动转写英文原稿。可在 console.groq.com 获取密钥。
               </p>
             </div>
           </div>
@@ -205,14 +214,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
             type="button"
             disabled={testing === "groq"}
             onClick={() => handleTest("groq")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-emerald-300 hover:text-emerald-700"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-700"
           >
             {testing === "groq" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
-            测试连通性
+            测试连接
           </button>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-xs text-slate-600">Groq API Key</label>
             <input
@@ -238,18 +247,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       </div>
 
       {/* AI LLM Card */}
-      <div className="studio-card p-5">
+      <div className="studio-card p-4 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-50 text-sky-600 ring-1 ring-sky-200">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
               <Sparkles className="h-4 w-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-slate-900">大模型 API 直连（可选，解锁一键生成）</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">AI 导读与点评</h3>
                 {renderBadge(settings?.configured.llm_any)}
               </div>
-              <p className="text-xs text-slate-500">支持 Google Gemini 官方 SDK 与任意 OpenAI 兼容接口</p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">支持 Google Gemini 官方 SDK 与任意 OpenAI 兼容接口</p>
             </div>
           </div>
           <select
@@ -262,15 +271,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
           </select>
         </div>
 
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div className="studio-subcard p-3.5">
             <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-semibold text-sky-700">Google Gemini</span>
+              <span className="text-sm font-semibold text-slate-800">Google Gemini</span>
               <button
                 type="button"
                 disabled={testing === "gemini"}
                 onClick={() => handleTest("gemini")}
-                className="text-[11px] font-medium text-slate-600 underline hover:text-sky-700"
+                className="text-xs font-medium text-sky-700 hover:underline"
               >
                 {testing === "gemini" ? "测试中..." : "测试 Gemini"}
               </button>
@@ -282,14 +291,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
               placeholder="GEMINI_API_KEY"
               className="studio-input mb-2 w-full px-3 py-2 text-xs"
             />
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <span className="text-[10.5px] font-medium text-slate-500">选择模型（🎙 = 原生支持音频切片）</span>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500">模型 · 🎙 支持音频</span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   disabled={loadingModels}
                   onClick={fetchGeminiModels}
-                  className="inline-flex items-center gap-1 text-[10.5px] font-medium text-sky-600 hover:text-sky-700 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 hover:text-sky-700 disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3 w-3 ${loadingModels ? "animate-spin" : ""}`} />
                   {loadingModels ? "刷新中..." : "刷新列表"}
@@ -297,7 +306,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
                 <button
                   type="button"
                   onClick={() => setCustomModelMode((v) => !v)}
-                  className="text-[10.5px] text-slate-500 underline hover:text-slate-700"
+                  className="text-xs text-slate-500 underline hover:text-slate-700"
                 >
                   {customModelMode ? "用下拉选择" : "手动输入"}
                 </button>
@@ -330,18 +339,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
                 className="studio-input w-full px-3 py-2 text-xs"
               />
             )}
-            {modelsMsg && <p className="mt-1 text-[10px] text-slate-400">{modelsMsg}</p>}
+            {modelsMsg && <p className="mt-1 text-xs text-slate-500">{modelsMsg}</p>}
             {renderTestMsg("gemini")}
           </div>
 
           <div className="studio-subcard p-3.5">
             <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-semibold text-emerald-700">OpenAI 兼容接口</span>
+              <span className="text-sm font-semibold text-slate-800">OpenAI 兼容接口</span>
               <button
                 type="button"
                 disabled={testing === "openai"}
                 onClick={() => handleTest("openai")}
-                className="text-[11px] font-medium text-slate-600 underline hover:text-emerald-700"
+                className="text-xs font-medium text-sky-700 hover:underline"
               >
                 {testing === "openai" ? "测试中..." : "测试兼容接口"}
               </button>
@@ -373,32 +382,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       </div>
 
       {/* SiYuan Note Card */}
-      <div className="studio-card p-5">
+      <div className="studio-card p-4 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-50 text-amber-600 ring-1 ring-amber-200">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
               <BookText className="h-4 w-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-slate-900">思源笔记 (SiYuan Note) 导出</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">思源笔记 · 导出</h3>
                 {renderBadge(settings?.configured.siyuan)}
               </div>
-              <p className="text-xs text-slate-500">测试连接后可自动拉取你的笔记本列表，一键写入复盘文档</p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">测试连接后可自动拉取你的笔记本列表，一键写入复盘文档</p>
             </div>
           </div>
           <button
             type="button"
             disabled={testing === "siyuan"}
             onClick={() => handleTest("siyuan")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-amber-300 hover:text-amber-700"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-700"
           >
             {testing === "siyuan" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
             测试并获取笔记本
           </button>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div>
             <label className="mb-1 block text-xs text-slate-600">本地服务地址</label>
             <input

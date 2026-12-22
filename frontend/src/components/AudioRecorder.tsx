@@ -1,5 +1,10 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Mic, Square, Play, Trash2 } from "lucide-react";
+import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { Mic, Square, Trash2 } from "lucide-react";
+
+export interface AudioRecorderHandle {
+  toggleRecording: () => void;
+  stopRecording: () => void;
+}
 
 interface AudioRecorderProps {
   onRecorded: (file: File) => void;
@@ -8,18 +13,19 @@ interface AudioRecorderProps {
   disabled?: boolean;
 }
 
-export const AudioRecorder: React.FC<AudioRecorderProps> = ({
+export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>(({
   onRecorded,
   onCleared,
   onRecordingStateChange,
   disabled,
-}) => {
+}, ref) => {
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [level, setLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
+  const previewRef = useRef<HTMLAudioElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
@@ -137,6 +143,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
       };
 
       mediaRecorderRef.current = recorder;
+      previewRef.current?.pause();
       recorder.start();
       startLevelMeter(stream);
       setRecording(true);
@@ -168,6 +175,19 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
     onCleared?.();
   };
 
+  useImperativeHandle(ref, () => ({
+    toggleRecording: () => {
+      if (recording) {
+        stopRecording();
+      } else if (!disabled) {
+        void startRecording();
+      }
+    },
+    stopRecording: () => {
+      if (recording) stopRecording();
+    },
+  }));
+
   const formatTime = (s: number) => {
     const mm = Math.floor(s / 60).toString().padStart(2, "0");
     const ss = (s % 60).toString().padStart(2, "0");
@@ -176,7 +196,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
 
   const barCount = 14;
   return (
-    <div className="flex flex-col gap-2">
+    <div className="audio-recorder flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2.5">
         {!recording ? (
           <button
@@ -189,7 +209,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
             开始录音
           </button>
         ) : (
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               onClick={stopRecording}
@@ -221,9 +241,8 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
         )}
 
         {previewUrl && !recording && (
-          <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1">
-            <Play className="h-3.5 w-3.5 text-sky-600" />
-            <audio src={previewUrl} controls className="h-7 w-44" />
+          <div className="recording-preview flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
+            <audio aria-label="试听我的录音" ref={previewRef} src={previewUrl} controls className="h-7 w-44" />
             <button
               type="button"
               onClick={clearPreview}
@@ -236,7 +255,8 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
         )}
       </div>
 
-      {error && <p className="text-xs text-rose-600">{error}</p>}
+      {error && <p role="alert" className="text-xs text-rose-600">{error}</p>}
     </div>
   );
-};
+});
+AudioRecorder.displayName = "AudioRecorder";

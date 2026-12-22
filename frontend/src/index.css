@@ -1,17 +1,43 @@
 @import "tailwindcss";
 
+@theme {
+  --color-sky-50: #edf5ff;
+  --color-sky-100: #deecff;
+  --color-sky-200: #c5dcfa;
+  --color-sky-300: #99c3fa;
+  --color-sky-400: #619ef1;
+  --color-sky-500: #3676db;
+  --color-sky-600: #2363c6;
+  --color-sky-700: #194e9f;
+  --color-sky-800: #193f7e;
+  --color-sky-900: #1c365f;
+  --color-sky-950: #132849;
+  --color-rose-600: #ca354b;
+  --color-violet-600: #7052bd;
+  --color-violet-700: #5c429c;
+  --color-slate-500: #58677c;
+}
+
 @layer base {
+  html { scroll-padding-top: 76px; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    background-color: #f6f8fb;
-    background-image:
-      radial-gradient(ellipse 80% 45% at 50% -10%, rgba(14, 165, 233, 0.08), transparent),
-      radial-gradient(ellipse 55% 35% at 90% 0%, rgba(99, 102, 241, 0.05), transparent);
-    background-attachment: fixed;
-    color: #0f172a;
+    background-color: #f4f6f9;
+    color: #142037;
+    overflow-wrap: anywhere;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
+  button:enabled, select:enabled { cursor: pointer; }
+  button, [role="button"] {
+    transition: color 140ms, background-color 140ms, box-shadow 140ms, border-color 140ms;
+  }
+  button:disabled { cursor: not-allowed; }
+  button:focus-visible, [role="button"]:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--color-sky-500);
+    outline-offset: 2px;
+  }
+  audio, select, input, textarea { max-width: 100%; min-width: 0; }
   ::-webkit-scrollbar {
     width: 7px;
     height: 7px;
@@ -28,19 +54,70 @@
   }
 }
 
-.studio-card {
-  background: #ffffff;
-  border: 1px solid #e5eaf1;
-  border-radius: 16px;
-  box-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.03),
-    0 8px 24px -12px rgba(15, 23, 42, 0.07);
+@layer components {
+  .studio-card {
+    background: white;
+    border: 1px solid #e0e6ee;
+    border-radius: var(--radius-2xl);
+    box-shadow: 0 2px 5px #192e5005, 0 1px 2px #192e5005;
+    min-width: 0;
+  }
+
+  .studio-subcard {
+    background: var(--color-slate-50);
+    border: 1px solid transparent;
+    border-radius: var(--radius-xl);
+    min-width: 0;
+  }
+
+  .studio-segments {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    background: #eef1f6;
+    padding: 3px;
+    border-radius: 10px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .studio-segments > button {
+    border-radius: 7px;
+    min-height: 28px;
+    padding-inline: 10px;
+  }
+  .studio-segments > button[aria-pressed="true"] {
+    background: white;
+    color: var(--color-sky-700);
+    box-shadow: 0 1px 3px #15294a22;
+    font-weight: 600;
+  }
+
+  .studio-toast {
+    position: fixed;
+    z-index: 40;
+    top: 8px;
+    left: 50%;
+    translate: -50% 0;
+    width: max-content;
+    max-width: min(410px, calc(100vw - 32px));
+    pointer-events: none;
+    animation: studio-appear 160ms ease-out;
+  }
+  .studio-title { font-size: 20px; font-weight: 650; letter-spacing: -.025em; }
 }
 
-.studio-subcard {
-  background: #f8fafc;
-  border: 1px solid #e6ebf2;
-  border-radius: 12px;
+@keyframes studio-appear {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0s !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 .studio-input {
@@ -51,15 +128,15 @@
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .studio-input::placeholder {
-  color: #94a3b8;
+  color: #69798f;
 }
 .studio-input:hover {
   border-color: #b8c4d4;
 }
 .studio-input:focus {
   outline: none;
-  border-color: #0284c7;
-  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.12);
+  border-color: var(--color-sky-500);
+  box-shadow: 0 0 0 3px #3676db20;
 }
 
 .kbd {
@@ -118,4 +195,70 @@
   border-radius: 5px;
   font-size: 0.85em;
   color: #0369a1;
+}
+
+@layer components {
+  .studio-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    background: #fff;
+    color: var(--color-slate-700);
+    box-shadow: inset 0 0 0 1px #dfe5ed;
+    font-size: 12px;
+    font-weight: 550;
+    line-height: 1.4;
+  }
+  .studio-action:where(:enabled:hover) { background: var(--color-slate-100); }
+  .studio-action:disabled { opacity: .5; }
+  .studio-action[aria-expanded="true"] { background: var(--color-sky-50); color: var(--color-sky-700); }
+  .practice-dock {
+    position: sticky;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    z-index: 20;
+    margin-top: 20px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid #dce3ec;
+    border-radius: 15px;
+    background: #fffffffa;
+    box-shadow: 0 4px 20px #172c4d14, 0 1px 3px #172c4d09;
+  }
+  .practice-dock button { min-height: 36px; }
+  .studio-action.bg-sky-600, .studio-action.bg-sky-700 { box-shadow: none; }
+  .markdown-body pre { white-space: pre-wrap; }
+  .guide-sheet, .studio-card { animation: studio-appear .18s ease-out; }
+  .guide-sheet > * { scroll-margin-block: 100px; }
+
+  @media (max-width: 639px) {
+    .studio-action { padding-inline: 8px; }
+    .practice-dock { margin-inline: -8px; padding: 8px; }
+    .practice-dock .dock-transport { flex: 1 1 auto; justify-content: space-between; }
+    .practice-dock .dock-tools { margin-left: auto; }
+    .practice-dock .studio-action { padding-inline: 6px; }
+  }
+}
+
+/* Keep the recording timer and stop action together on small screens. */
+@media (max-width: 639px) {
+  .practice-dock[data-recording="true"] .dock-transport > button,
+  .practice-dock[data-recording="true"] .dock-tools {
+    display: none;
+  }
+  .practice-dock[data-recording="true"] .dock-transport { justify-content: center; }
+
+  .practice-dock:has(.recording-preview) :is(.audio-recorder, .audio-recorder > div, .dock-transport) {
+    display: contents;
+  }
+  .practice-dock .recording-preview { gap: 3px; padding: 0 4px; }
+  .practice-dock .recording-preview audio { width: 156px; }
+  .practice-dock .dock-tools { gap: 6px; }
 }

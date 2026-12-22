@@ -424,3 +424,180 @@ def detect_speech_segments(
             }
         ]
     return segments
+
+
+def snap_clip_boundaries(
+    audio_path: Path,
+    target_start: float,
+    target_end: float,
+    total_duration: float,
+    max_duration: float = 30.0,
+    snap_start: bool = True,
+) -> dict[str, Any]:
+    """
+    Snap [target_start, target_end] to natural sentence/breath pauses in local audio
+    while STRICTLY keeping final duration <= max_duration (default 30s).
+    Only decodes a small <=35s window around the clip using fast FFmpeg input seeking.
+    """
+    import tempfile
+    from scipy.io import wavfile
+
+    ffmpeg = ensure_ffmpeg()
+    t_start = max(0.0, min(float(target_start), max(0.0, total_duration - 1.0)))
+    t_end = min(total_duration, max(t_start + 2.0, float(target_end)))
+    if t_end - t_start > max_duration:
+        t_end = min(total_duration, t_start + max_duration)
+
+    win_start = max(0.0, t_start - (2.0 if snap_start else 0.3))
+    win_end = min(total_duration, t_start + max_duration + 0.8)
+    win_dur = max(1.0, win_end - win_start)
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_wav = Path(td) / "snap_win.wav"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-ss",
+            f"{win_start:.3f}",
+            "-i",
+            str(audio_path),
+            "-t",
+            f"{win_dur:.3f}",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-sample_fmt",
+            "s16",
+            str(tmp_wav),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if proc.returncode != 0 or not tmp_wav.exists():
+            return {
+                "start_sec": round(t_start, 2),
+                "end_sec": round(t_end, 2),
+                "duration": round(t_end - t_start, 2),
+                "snapped": False,
+                "method": "none",
+            }
+        sr, data = wavfile.read(str(tmp_wav))
+
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    samples = data.astype(np.float32)
+    if samples.size == 0 or sr <= 0:
+        return {
+            "start_sec": round(t_start, 2),
+            "end_sec": round(t_end, 2),
+            "duration": round(t_end - t_start, 2),
+            "snapped": False,
+            "method": "none",
+        }
+    if data.dtype == np.int16 or float(np.max(np.abs(samples))) > 1.0:
+        samples = samples / 32768.0
+
+    # 25ms window, 10ms hop RMS dB
+    win_len = max(1, int(sr * 0.025))
+    hop_sec = 0.01
+    hop_len = max(1, int(sr * hop_sec))
+    if samples.size < win_len:
+        return {
+            "start_sec": round(t_start, 2),
+            "end_sec": round(t_end, 2),
+            "duration": round(t_end - t_start, 2),
+            "snapped": False,
+            "method": "none",
+        }
+
+    num_frames = 1 + (samples.size - win_len) // hop_len
+    sq = samples.astype(np.float64) ** 2
+    csum = np.empty(sq.size + 1, dtype=np.float64)
+    csum[0] = 0.0
+    np.cumsum(sq, out=csum[1:])
+    starts = np.arange(num_frames, dtype=np.int64) * hop_len
+    rms_db = 10.0 * np.log10(np.maximum((csum[starts + win_len] - csum[starts]) / float(win_len), 1e-12))
+
+    # Use 1st percentile (~0.3s in a 30s clip) so even dense podcasts with brief pauses still snap cleanly
+    noise_floor = float(np.percentile(rms_db, 1))
+    speech_peak = float(np.percentile(rms_db, 90))
+    if speech_peak - noise_floor < 6.0:
+        return {
+            "start_sec": round(t_start, 2),
+            "end_sec": round(t_end, 2),
+            "duration": round(t_end - t_start, 2),
+            "snapped": False,
+            "method": "none",
+        }
+
+    sil_thresh = min(-22.0, max(noise_floor + 7.0, speech_peak - 26.0))
+    is_sil = rms_db <= sil_thresh
+
+    # Collect pause intervals (absolute seconds) lasting >= 0.20s
+    pauses: list[tuple[float, float, float]] = []  # (abs_start, abs_end, dur)
+    i = 0
+    while i < num_frames:
+        if is_sil[i]:
+            j = i
+            while j < num_frames and is_sil[j]:
+                j += 1
+            dur = (j - i) * hop_sec
+            if dur >= 0.20:
+                pauses.append((win_start + i * hop_sec, win_start + j * hop_sec, dur))
+            i = j
+        else:
+            i += 1
+
+    if not pauses:
+        return {
+            "start_sec": round(t_start, 2),
+            "end_sec": round(t_end, 2),
+            "duration": round(t_end - t_start, 2),
+            "snapped": False,
+            "method": "none",
+        }
+
+    snapped_any = False
+    new_start = t_start
+    if snap_start and t_start > 0.3:
+        # Find nearest pause around [t_start - 1.8, t_start + 2.2] so clip begins right before speech
+        start_cands = [
+            p for p in pauses if (t_start - 1.8) <= p[1] <= (t_start + 2.2)
+        ]
+        if start_cands:
+            best_s = min(start_cands, key=lambda p: abs(p[1] - t_start) - min(0.4, p[2] * 0.4))
+            # Start 0.08s before speech resumes (inside the pause)
+            new_start = max(0.0, best_s[1] - min(0.08, best_s[2] * 0.4))
+            snapped_any = True
+
+    # Strictly keep end <= new_start + max_duration (preferring 16s .. max_duration - 0.1s)
+    hard_max_end = min(total_duration, new_start + max_duration)
+    desired_end = min(hard_max_end, max(new_start + 12.0, t_end))
+    min_acceptable_end = new_start + min(12.0, max(4.0, (desired_end - new_start) * 0.55))
+
+    end_cands = [
+        p for p in pauses if min_acceptable_end <= (p[0] + min(0.12, p[2] * 0.5)) <= hard_max_end
+    ]
+    new_end = min(hard_max_end, t_end)
+    if end_cands:
+        # Prefer longer sentence pauses (>= 0.35s) close to desired_end without exceeding 30s
+        def _score_end(p: tuple[float, float, float]) -> float:
+            cut_t = p[0] + min(0.12, p[2] * 0.5)
+            dist = abs(desired_end - cut_t)
+            pause_bonus = min(3.5, p[2] * 4.5)  # strong bonus for real sentence pauses
+            return dist - pause_bonus
+
+        best_e = min(end_cands, key=_score_end)
+        new_end = min(hard_max_end, best_e[0] + min(0.12, best_e[2] * 0.5))
+        snapped_any = True
+
+    if new_end <= new_start + 1.0:
+        new_end = min(hard_max_end, new_start + min(max_duration, 25.0))
+
+    return {
+        "start_sec": round(new_start, 2),
+        "end_sec": round(new_end, 2),
+        "duration": round(new_end - new_start, 2),
+        "snapped": snapped_any,
+        "method": "silence" if snapped_any else "none",
+    }

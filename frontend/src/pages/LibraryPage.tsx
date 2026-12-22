@@ -17,6 +17,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   onRefresh,
   onOpenSession,
 }) => {
+  const [section, setSection] = useState<"materials" | "history" | "habits">("materials");
   const [mistakes, setMistakes] = useState<MistakeStat[]>([]);
   const [habits, setHabits] = useState<HabitStatsResponse | null>(null);
   const [cropMatId, setCropMatId] = useState<number | null>(null);
@@ -156,59 +157,65 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="studio-title">材料与记录</h1>
+        <div className="studio-segments" aria-label="浏览内容">
+          {([["materials", "材料库"], ["history", "历史练习"], ["habits", "发音档案"]] as const).map(([id, label]) => (
+            <button key={id} type="button" aria-pressed={section === id} onClick={() => setSection(id)}
+              className="text-slate-600 hover:text-slate-900">{label}</button>
+          ))}
+        </div>
+      </div>
       {notice && (
-        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2.5 text-xs font-medium text-emerald-700 shadow-lg">
+        <div role="status" className="studio-toast flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2.5 text-xs font-medium text-emerald-700 shadow-lg">
           <Check className="h-4 w-4 text-emerald-600" />
           {notice}
         </div>
       )}
 
       {/* Fossilized Phoneme & Habit Archive */}
-      <div className="studio-card p-5">
+      <div hidden={section !== "habits"} className="studio-card p-3 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 text-rose-500" />
-            <h2 className="text-sm font-semibold text-slate-900">顽固音素 &amp; 习惯档案</h2>
+            <h2 className="text-base font-semibold text-slate-900">顽固音素与习惯</h2>
           </div>
-          <span className="text-[11px] text-slate-400">跨练习聚合 · 自动剔除已标「误报」</span>
+          <span className="text-xs text-slate-500">跨练习聚合 · 已排除误报</span>
         </div>
 
         {!habits ||
         (habits.habits.length === 0 &&
           habits.phoneme_vectors.length === 0 &&
           habits.recurring_words.length === 0) ? (
-          <p className="text-xs text-slate-500">完成对比并重跑诊断后，系统会自动按音素偏移向量和失爆习惯归纳你的硬骨头。</p>
+          <p className="text-xs text-slate-500">完成对比后，可在这里查看反复出现的音素偏差和失爆习惯。</p>
         ) : (
           <div className="space-y-3.5">
             {habits.habits.map((h) => (
               <div
                 key={h.kind}
-                className="rounded-xl border border-rose-200 bg-rose-50/60 p-3.5"
+                className="rounded-xl bg-slate-50 p-3.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white">
-                      习惯模式
-                    </span>
-                    <span className="text-xs font-semibold text-slate-900">{h.label}</span>
+                    <span className="text-sm font-semibold text-slate-900">{h.label}</span>
                     {h.fossilized && (
-                      <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200">
-                        高频盯防
+                      <span className="rounded-md bg-amber-50 px-2 py-0.5 text-xs text-amber-800">
+                        高频
                       </span>
                     )}
                   </div>
-                  <span className="font-mono text-[11px] font-semibold text-rose-700 tabular-nums">
+                  <span className="font-mono text-xs font-semibold text-slate-600 tabular-nums">
                     {h.count} 处 · {h.sessions} 次练习{h.distinct_days > 1 ? ` · 跨 ${h.distinct_days} 天` : ""}
                   </span>
                 </div>
-                <p className="mt-1.5 text-[11px] text-slate-600">{h.tip}</p>
+                <p className="mt-1.5 text-[13px] text-slate-600">{h.tip}</p>
                 {h.examples.length > 0 && (
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {h.examples.map((ex) => (
                       <span
                         key={ex}
-                        className="rounded-md bg-white px-2 py-0.5 text-[10.5px] font-medium text-rose-700 ring-1 ring-rose-200/80"
+                        className="rounded-md bg-white px-2 py-1 text-xs font-medium text-slate-700"
                       >
                         {ex}
                       </span>
@@ -221,9 +228,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             {habits.phoneme_vectors.length > 0 && (
               <div>
                 <div className="mb-2 text-[11px] font-semibold text-slate-600">
-                  音素偏移向量（Target → 实际偏向）
+                  目标音 → 实际偏向
                 </div>
-                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                   {habits.phoneme_vectors.map((pv) => (
                     <div
                       key={`${pv.target_ipa}-${pv.actual_ipa ?? "low"}`}
@@ -231,14 +238,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                         pv.fossilized ? "border-amber-200 bg-amber-50/50" : ""
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-ipa text-xs font-bold text-slate-900">{pv.vector}</span>
-                        <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 ring-1 ring-slate-200 tabular-nums">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-ipa text-base font-semibold text-slate-900">{pv.vector}</span>
+                        <span className="text-[11px] font-medium text-slate-600 tabular-nums">
                           ×{pv.count}
                           {pv.distinct_days > 1 ? ` · ${pv.distinct_days}天` : ""}
                         </span>
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[10.5px] text-slate-500">
+                      <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-xs text-slate-500">
                         <span className="truncate">{pv.words.join(" · ") || "—"}</span>
                         {pv.avg_score !== null && (
                           <span className="font-mono text-amber-700 tabular-nums">均 {pv.avg_score}</span>
@@ -252,11 +259,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
             {(habits.recurring_words.length > 0 || mistakes.length > 0) && (
               <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5">
-                <span className="mr-1 text-[10.5px] font-medium text-slate-400">重点词：</span>
+                <span className="mr-1 text-xs font-medium text-slate-400">重点词：</span>
                 {habits.recurring_words.slice(0, 8).map((rw) => (
                   <span
                     key={rw.word}
-                    className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200/80"
+                    className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-1 text-xs font-medium text-sky-700"
                   >
                     {rw.word}
                     <span className="font-mono text-[10px] opacity-80">
@@ -268,7 +275,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   <span
                     key={m.label}
                     title={m.sample_detail}
-                    className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[10.5px] text-slate-600"
+                    className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-xs text-slate-600"
                   >
                     {m.label}
                     <span className="font-mono text-[9.5px] text-slate-500">×{m.count}</span>
@@ -281,25 +288,25 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       </div>
 
       {/* Materials */}
-      <div className="studio-card p-5">
+      <div hidden={section !== "materials"} className="studio-card p-3 sm:p-5">
         <div className="mb-3 flex items-center gap-2">
           <FolderOpen className="h-4 w-4 text-sky-600" />
-          <h2 className="text-sm font-semibold text-slate-900">参考材料库 ({materials.length})</h2>
+          <h2 className="text-base font-semibold text-slate-900">参考材料库 ({materials.length})</h2>
         </div>
         {materials.length === 0 ? (
           <p className="text-xs text-slate-500">还没有参考材料，去「对比工作台」导入你的第一段音频吧。</p>
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {materials.map((m) => (
-              <div key={m.id} className="studio-subcard min-w-0 p-4 transition hover:border-slate-300">
-                <div className="flex min-w-0 items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
+              <div key={m.id} className="studio-subcard p-3 transition hover:border-slate-200 sm:p-4">
+                <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-[150px] flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="break-words text-sm font-semibold text-slate-900">{m.title}</span>
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                           m.ref_prosody_cached
-                            ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                            ? "bg-emerald-50 text-emerald-700"
                             : "bg-slate-200/70 text-slate-600"
                         }`}
                       >
@@ -369,7 +376,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                       className="studio-input w-full px-2.5 py-1.5 text-xs leading-relaxed"
                       placeholder="修正原稿（口语缩读按实际发音写 gonna / wanna）"
                     />
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <button
                         type="button"
                         disabled={busyId === m.id}
@@ -466,10 +473,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       </div>
 
       {/* Practice Sessions */}
-      <div className="studio-card p-5">
+      <div hidden={section !== "history"} className="studio-card p-3 sm:p-5">
         <div className="mb-3 flex items-center gap-2">
           <Clock className="h-4 w-4 text-emerald-600" />
-          <h2 className="text-sm font-semibold text-slate-900">历史练习记录 ({sessions.length})</h2>
+          <h2 className="text-base font-semibold text-slate-900">历史练习记录 ({sessions.length})</h2>
         </div>
         {sessions.length === 0 ? (
           <p className="text-xs text-slate-500">暂无练习记录。</p>
@@ -484,16 +491,16 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-slate-900">{s.material_title}</span>
                     {s.azure?.enabled && (
-                      <span className="rounded-md bg-violet-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 ring-1 ring-violet-200 tabular-nums">
+                      <span className="text-xs text-slate-600 tabular-nums">
                         准确 {s.azure.accuracy_score ?? "-"} · 韵律 {s.azure.prosody_score ?? "-"}
                       </span>
                     )}
-                    <span className="rounded-md bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-700 ring-1 ring-sky-200 tabular-nums">
+                    <span className="text-xs text-slate-600 tabular-nums">
                       DTW {s.prosody.summary.pitch_correlation?.toFixed(2) ?? "—"}
                     </span>
                   </div>
                   <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
-                    {s.created_at.replace("T", " ").slice(0, 19)} · {s.user_duration.toFixed(1)}s · Top{" "}
+                    {s.created_at.replace("T", " ").slice(0, 19)} · {s.user_duration.toFixed(1)}s ·{" "}
                     {s.top_issues.length} 问题 · {s.feedback_md.trim() ? "已含点评" : "待补充点评"}
                   </div>
                 </div>
