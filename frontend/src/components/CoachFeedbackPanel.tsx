@@ -130,14 +130,24 @@ export const CoachFeedbackPanel: React.FC<CoachFeedbackPanelProps> = ({
         >
           复制思源 MD
         </button>
-        {siyuanReady && (
+        {siyuanReady ? (
           <button
             type="button"
             onClick={onPushSiYuan}
             className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
           >
             <Send className="h-3 w-3" />
-            直推
+            同步思源
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onPushSiYuan}
+            title="请先在插件设置填写思源 API Token 与目标笔记本"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-600 hover:border-emerald-300 hover:text-emerald-700"
+          >
+            <Send className="h-3 w-3" />
+            同步思源
           </button>
         )}
       </div>

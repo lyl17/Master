@@ -1912,6 +1912,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               <button
                 type="button"
                 disabled={isRecording}
+                onClick={() => (siyuanReady ? void handlePushSiYuan() : onGoSettings())}
+                title={
+                  siyuanReady
+                    ? "将音标/单词问题与完整 AI 点评同步到思源笔记（同日同章节自动追加）"
+                    : "先去插件设置填写思源 API Token 和笔记本 ID"
+                }
+                className="studio-action border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+              >
+                <BookOpenCheck className="size-3.5" />
+                {siyuanReady ? "同步思源" : "配置思源同步"}
+              </button>
+              <button
+                type="button"
+                disabled={isRecording}
                 onClick={() => setShowWaveform((v) => !v)}
                 className={`studio-action text-xs ${
                   showWaveform ? "border-sky-300 bg-sky-50 text-sky-700" : ""
