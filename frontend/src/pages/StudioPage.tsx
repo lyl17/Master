@@ -52,6 +52,7 @@ import { MiniCropWaveform } from "../components/MiniCropWaveform";
 import { ProsodyChart } from "../components/ProsodyChart";
 import { EchoTrainerModal } from "../components/EchoTrainerModal";
 import { StudyGuideCard } from "../components/StudyGuideCard";
+import { LinkImportPanel } from "../components/LinkImportPanel";
 import {
   buildThoughtGroups,
   FADE_LEVEL_LABELS,
@@ -68,6 +69,7 @@ interface StudioPageProps {
   settings: PublicSettings | null;
   onActivateSession: (s: PracticeSession) => void;
   onUpdateSessionCache: (s: PracticeSession) => void;
+  onClearActiveSession: () => void;
   onMaterialCreated: (m: Material) => void;
   onGoSettings: () => void;
 }
@@ -79,6 +81,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   settings,
   onActivateSession,
   onUpdateSessionCache,
+  onClearActiveSession,
   onMaterialCreated,
   onGoSettings,
 }) => {
@@ -89,6 +92,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const lastPlayheadUpdateRef = useRef<number>(0);
   const userReqTokenRef = useRef<number>(0);
   const didInitRef = useRef<boolean>(false);
+  const autoAiGuideTriggeredRef = useRef<Set<number>>(new Set());
 
   const [playheadSec, setPlayheadSec] = useState<number | null>(null);
   const [rightTab, setRightTab] = useState<"issues" | "feedback" | "story">("issues");
@@ -111,6 +115,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const [controlsOpen, setControlsOpen] = useState(false);
   const [showNewMat, setShowNewMat] = useState(false);
+  const [importTab, setImportTab] = useState<"local" | "link">("local");
   const [newTitle, setNewTitle] = useState("");
   const [newTranscript, setNewTranscript] = useState("");
   const [newRefFile, setNewRefFile] = useState<File | null>(null);
@@ -525,17 +530,58 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     }
   };
 
+  const targetGuideMatId = activeSession ? activeSession.material_id : Number(selectedMaterialId) || null;
+  const targetGuideMat = materials.find((m) => m.id === targetGuideMatId) ?? null;
+
   useEffect(() => {
     setActiveGuide(null);
-    if (transcriptView === "guide" && activeSession?.material_id) {
-      setGuideLoading(true);
-      api
-        .getMaterialGuide(activeSession.material_id)
-        .then(setActiveGuide)
-        .catch(() => {})
-        .finally(() => setGuideLoading(false));
-    }
-  }, [activeSession?.material_id]);
+    if (!targetGuideMatId) return;
+    // In pre-practice mode (!activeSession), ALWAYS load the study guide immediately!
+    // In activeSession mode, load when user switches to the "guide" tab.
+    if (activeSession && transcriptView !== "guide") return;
+
+    let cancelled = false;
+    setGuideLoading(true);
+    api
+      .getMaterialGuide(targetGuideMatId)
+      .then((g) => {
+        if (cancelled) return;
+        setActiveGuide(g);
+        // Automatically trigger Gemini Layer 2 reading guide once for newly prepared materials
+        const hasGemini = Boolean(settings?.configured.gemini);
+        if (
+          !activeSession &&
+          hasGemini &&
+          !g.ai_guide?.ok &&
+          g.groups.length > 0 &&
+          !autoAiGuideTriggeredRef.current.has(targetGuideMatId)
+        ) {
+          autoAiGuideTriggeredRef.current.add(targetGuideMatId);
+          setGuideAiLoading(true);
+          api
+            .refreshMaterialGuide(targetGuideMatId, true)
+            .then((enriched) => {
+              if (!cancelled && Number(selectedMaterialIdRef.current) === targetGuideMatId) {
+                setActiveGuide(enriched);
+              }
+            })
+            .catch(() => {
+              // Silent background fallback — Layer 1 deterministic IPA + intonation guide stays visible
+            })
+            .finally(() => {
+              if (!cancelled) setGuideAiLoading(false);
+            });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setGuideLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [targetGuideMatId, activeSession?.id, transcriptView, settings?.configured.gemini]);
 
   const loadOrOpenGuide = async (matId: number) => {
     setTranscriptView("guide");
@@ -552,12 +598,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const handleRefreshGuide = async (withAi: boolean) => {
-    if (!activeSession) return;
+    const matId = activeSession?.material_id ?? selectedMaterial?.id;
+    if (!matId) return;
     if (withAi) setGuideAiLoading(true);
     else setGuideLoading(true);
     setError(null);
     try {
-      const g = await api.refreshMaterialGuide(activeSession.material_id, withAi);
+      const g = await api.refreshMaterialGuide(matId, withAi);
       setActiveGuide(g);
       showToast(withAi ? "已通过 Gemini 生成原声导读并缓存" : "已重算本地声学预习总谱");
     } catch (err) {
@@ -569,19 +616,42 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const playGuideGroup = (g: GuideGroup) => {
-    if (!activeSession) return;
-    waveformRef.current?.seekAndPlayRef(Math.max(0, g.start_sec - 0.08), g.end_sec + 0.12);
+    if (activeSession && waveformRef.current) {
+      waveformRef.current.seekAndPlayRef(Math.max(0, g.start_sec - 0.08), g.end_sec + 0.12);
+      return;
+    }
+    const mat = targetGuideMat ?? selectedMaterial;
+    if (!mat) return;
+    previewDetectedSegment(
+      mat.ref_audio_url,
+      Math.max(0, g.start_sec - 0.08),
+      g.end_sec + 0.12,
+      `guide-grp-${g.index}`
+    );
   };
 
   const echoGuideGroup = (g: GuideGroup) => {
-    if (!activeSession) return;
+    if (activeSession) {
+      setEchoTarget({
+        title: `${activeSession.material_title} · 意群 ${g.index + 1}`,
+        audioUrl: activeSession.ref_audio_url,
+        text: g.text,
+        startSec: Math.max(0, g.start_sec - 0.12),
+        endSec: g.end_sec + 0.15,
+        durationSec: activeSession.ref_duration,
+      });
+      setEchoOpen(true);
+      return;
+    }
+    const mat = targetGuideMat ?? selectedMaterial;
+    if (!mat) return;
     setEchoTarget({
-      title: `${activeSession.material_title} · 意群 ${g.index + 1}`,
-      audioUrl: activeSession.ref_audio_url,
+      title: `${mat.title} · 意群 ${g.index + 1}`,
+      audioUrl: mat.ref_audio_url,
       text: g.text,
       startSec: Math.max(0, g.start_sec - 0.12),
       endSec: g.end_sec + 0.15,
-      durationSec: activeSession.ref_duration,
+      durationSec: mat.duration,
     });
     setEchoOpen(true);
   };
@@ -866,6 +936,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const created = await api.createMaterial(form);
       onMaterialCreated(created);
       setSelectedMaterialId(created.id);
+      if (!keepCuttingAfterSave) {
+        onClearActiveSession();
+      }
       if (keepCuttingAfterSave && refDetect?.audio_file) {
         // Keep long audio & ASR timestamps loaded so user can immediately cut the next clip!
         setNewTitle("");
@@ -1393,43 +1466,73 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         {(controlsOpen || !activeSession) && (
           <div className="border-t border-slate-100 bg-slate-50/50 px-4 py-4 sm:px-5">
             {showNewMat && (
-              <form
-                onSubmit={handleCreateMaterial}
+              <div
                 className={`${materials.length > 0 ? "mb-4" : ""} rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm`}
               >
-                {materials.length === 0 ? (
-                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
-                    <div>
-                      <h3 className="text-sm font-semibold text-slate-900">导入你的第一段参考材料</h3>
-                      <p className="mt-0.5 text-xs text-slate-500">
-                        支持课程原声、播客或视频，导入后自动生成美式音标与意群预习总谱
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 text-[11px] font-medium text-slate-500">
-                      <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-1 text-sky-700 ring-1 ring-sky-200">
-                        <span className="flex h-4 w-4 items-center justify-center rounded-full bg-sky-600 text-[9.5px] font-bold text-white">1</span>
-                        上传原声
-                      </span>
-                      <span className="text-slate-300">→</span>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1">
-                        2 预习总谱
-                      </span>
-                      <span className="text-slate-300">→</span>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1">
-                        3 跟读纠音
-                      </span>
-                    </div>
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      {materials.length === 0 ? "导入你的第一段参考材料" : "导入参考材料"}
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      支持本地音视频上传，或直接粘贴 YouTube / Apple Podcasts / RSS / 音频直链
+                    </p>
                   </div>
+                  <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setImportTab("local")}
+                      className={`rounded-lg px-3 py-1 font-semibold transition ${
+                        importTab === "local"
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-500 hover:text-slate-800"
+                      }`}
+                    >
+                      本地上传
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setImportTab("link")}
+                      className={`rounded-lg px-3 py-1 font-semibold transition ${
+                        importTab === "link"
+                          ? "bg-sky-600 text-white shadow-xs"
+                          : "text-slate-500 hover:text-slate-800"
+                      }`}
+                    >
+                      链接导入
+                    </button>
+                  </div>
+                </div>
+
+                {importTab === "link" ? (
+                  <LinkImportPanel
+                    groqReady={groqReady}
+                    onGoSettings={onGoSettings}
+                    onCancel={materials.length > 0 ? () => setShowNewMat(false) : undefined}
+                    onMaterialLoaded={(created) => {
+                      onMaterialCreated(created);
+                      setSelectedMaterialId(created.id);
+                      onClearActiveSession();
+                      setShowNewMat(false);
+                      showToast(`已载入片段「${created.title}」（${created.duration.toFixed(1)}s），已自动生成预习总谱`);
+                    }}
+                  />
                 ) : (
-                  <div className="mb-3 flex items-center justify-between">
-                    <span className="text-xs font-semibold text-sky-700">
-                      导入参考音频（确保与英文原稿 1:1 单遍对应）
+                <form onSubmit={handleCreateMaterial}>
+                {materials.length === 0 && (
+                  <div className="mb-3.5 flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-500">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-1 text-sky-700 ring-1 ring-sky-200">
+                      <span className="flex h-4 w-4 items-center justify-center rounded-full bg-sky-600 text-[9.5px] font-bold text-white">1</span>
+                      上传原声
                     </span>
-                    {detectingRef && (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                        <Loader2 className="h-3 w-3 animate-spin" /> 正在静音切分检测...
-                      </span>
-                    )}
+                    <span className="text-slate-300">→</span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1">
+                      2 预习总谱
+                    </span>
+                    <span className="text-slate-300">→</span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1">
+                      3 跟读纠音
+                    </span>
                   </div>
                 )}
 
@@ -1847,6 +1950,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   </div>
                 </div>
               </form>
+                )}
+              </div>
             )}
 
             {materials.length > 0 && (
@@ -1873,7 +1978,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     onChange={(e) => {
                       pendingAutoCompareRef.current = false;
                       userReqTokenRef.current += 1;
-                      setSelectedMaterialId(e.target.value ? Number(e.target.value) : "");
+                      const nextId = e.target.value ? Number(e.target.value) : "";
+                      setSelectedMaterialId(nextId);
+                      if (activeSession && nextId && nextId !== activeSession.material_id) {
+                        onClearActiveSession();
+                      }
                     }}
                     className="studio-input min-w-0 flex-1 px-3 py-2 text-sm font-medium"
                   >
@@ -2216,31 +2325,100 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
       {/* Main Studio Stage */}
       {!activeSession ? (
-        materials.length === 0 ? null : (
+        materials.length === 0 ? null : selectedMaterial ? (
+          <div className="studio-card p-4 sm:p-5">
+            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-100 pb-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-200">
+                  第一步 · 预习总谱
+                </span>
+                <h3 className="text-sm font-bold text-slate-900">{selectedMaterial.title}</h3>
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  {selectedMaterial.duration.toFixed(1)}s
+                </span>
+                {guideAiLoading && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Gemini 正在听原声生成连读/失爆导读…
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !showIpa;
+                    setShowIpa(next);
+                    try {
+                      window.localStorage.setItem("studio_show_ipa", next ? "1" : "0");
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                    showIpa
+                      ? "border-sky-300 bg-sky-50 text-sky-700"
+                      : "border-slate-200 bg-white text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  <span className="font-mono text-[10.5px]">/ə/</span>
+                  美式音标
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    previewDetectedSegment(
+                      selectedMaterial.ref_audio_url,
+                      0,
+                      selectedMaterial.duration,
+                      "prepractice-ref-full"
+                    )
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    playingPreviewKey === "prepractice-ref-full"
+                      ? "border-sky-600 bg-sky-600 text-white"
+                      : "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
+                  }`}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {playingPreviewKey === "prepractice-ref-full" ? "停止原声" : "听整段原声"}
+                </button>
+                <button
+                  type="button"
+                  onClick={openEchoForFull}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500"
+                >
+                  <Headphones className="h-3.5 w-3.5" />
+                  Echo 跟读
+                </button>
+              </div>
+            </div>
+
+            <StudyGuideCard
+              guide={activeGuide}
+              loading={guideLoading}
+              aiLoading={guideAiLoading}
+              geminiReady={geminiReady}
+              showIpa={showIpa}
+              onRefreshLocal={() => handleRefreshGuide(false)}
+              onGenerateAi={() => handleRefreshGuide(true)}
+              onPlayGroup={playGuideGroup}
+              onEchoGroup={echoGuideGroup}
+            />
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3.5 py-2.5 text-[11.5px] text-slate-600 ring-1 ring-slate-200/70">
+              <span>
+                听熟意群、重音与升降调后，直接在上方点击 <strong>「开始录音」</strong> 或拖入跟读音频，系统会自动进行双轨对齐与逐词纠音。
+              </span>
+            </div>
+          </div>
+        ) : (
           <div className="studio-card flex flex-col items-center justify-center px-6 py-14 text-center">
             <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-sky-50 text-sky-600 ring-1 ring-sky-200">
               <FileAudio className="h-5 w-5" />
             </div>
-            <h3 className="text-sm font-semibold text-slate-900">
-              {selectedMaterial ? `已选中「${selectedMaterial.title}」` : "选择一段参考材料开始练习"}
-            </h3>
-            <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
-              先听一遍参考原声，再在上方点击「开始录音」或拖入你的跟读音频/视频，完成后自动给出逐词美式音标、失爆标注与 4 字段教练卡。
-            </p>
-            {selectedMaterial && (
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    previewDetectedSegment(selectedMaterial.ref_audio_url, 0, selectedMaterial.duration, "empty-ref-play")
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  {playingPreviewKey === "empty-ref-play" ? "停止试听" : "先听参考原声"}
-                </button>
-              </div>
-            )}
+            <h3 className="text-sm font-semibold text-slate-900">选择一段参考材料开始预习与练习</h3>
           </div>
         )
       ) : (

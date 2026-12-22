@@ -10,6 +10,7 @@ from typing import Any
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT_DIR / "data"
 AUDIO_DIR = DATA_DIR / "audio"
+CACHE_DIR = DATA_DIR / "cache" / "import"
 DB_PATH = DATA_DIR / "studio.db"
 
 
@@ -64,6 +65,29 @@ def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS import_assets (
+                asset_id TEXT PRIMARY KEY,
+                source_url TEXT NOT NULL,
+                audio_url_hash TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                audio_file TEXT NOT NULL,
+                duration REAL NOT NULL DEFAULT 0,
+                subtitle_source TEXT NOT NULL DEFAULT 'none',
+                segments_json TEXT NOT NULL DEFAULT '[]',
+                last_end_sec REAL NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS saved_import_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'feed',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         # Non-destructive column migrations for existing databases
@@ -107,6 +131,8 @@ SETTING_ENV_MAP = {
     "siyuan_url": "SIYUAN_URL",
     "siyuan_token": "SIYUAN_TOKEN",
     "siyuan_notebook_id": "SIYUAN_NOTEBOOK_ID",
+    "ytdlp_proxy": "YTDLP_PROXY",
+    "ytdlp_cookies_from_browser": "YTDLP_COOKIES_FROM_BROWSER",
 }
 
 SETTING_DEFAULTS = {
@@ -771,6 +797,195 @@ def get_phoneme_habit_stats(limit: int = 16) -> dict[str, Any]:
         "habits": habits,
         "phoneme_vectors": phoneme_vectors[:limit],
         "recurring_words": recurring_words[:limit],
+    }
+
+
+def upsert_import_asset(
+    asset_id: str,
+    source_url: str,
+    audio_url_hash: str,
+    title: str,
+    audio_file: str,
+    duration: float,
+    subtitle_source: str,
+    segments: list[dict[str, Any]],
+) -> dict[str, Any]:
+    now = _now_iso()
+    conn = get_conn()
+    try:
+        existing = conn.execute(
+            "SELECT * FROM import_assets WHERE audio_url_hash=?",
+            (audio_url_hash,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE import_assets
+                SET title=?, duration=?, subtitle_source=?, segments_json=?, updated_at=?
+                WHERE audio_url_hash=?
+                """,
+                (
+                    title or existing["title"],
+                    duration or existing["duration"],
+                    subtitle_source if subtitle_source != "none" else existing["subtitle_source"],
+                    json.dumps(segments, ensure_ascii=False) if segments else existing["segments_json"],
+                    now,
+                    audio_url_hash,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM import_assets WHERE audio_url_hash=?", (audio_url_hash,)).fetchone()
+        else:
+            conn.execute(
+                """
+                INSERT INTO import_assets (
+                    asset_id, source_url, audio_url_hash, title, audio_file,
+                    duration, subtitle_source, segments_json, last_end_sec, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    asset_id,
+                    source_url,
+                    audio_url_hash,
+                    title,
+                    audio_file,
+                    duration,
+                    subtitle_source,
+                    json.dumps(segments, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM import_assets WHERE asset_id=?", (asset_id,)).fetchone()
+        return _import_asset_to_dict(row)
+    finally:
+        conn.close()
+
+
+def get_import_asset(asset_id: str) -> dict[str, Any] | None:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM import_assets WHERE asset_id=?", (asset_id,)).fetchone()
+        return _import_asset_to_dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def update_import_asset_progress(asset_id: str, last_end_sec: float) -> None:
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE import_assets SET last_end_sec=?, updated_at=? WHERE asset_id=?",
+            (round(max(0.0, last_end_sec), 2), _now_iso(), asset_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def list_import_assets(limit: int = 15) -> list[dict[str, Any]]:
+    """List recent cached import assets whose audio files still exist on disk."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM import_assets ORDER BY updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        p = CACHE_DIR / Path(row["audio_file"]).name
+        if not p.exists():
+            continue
+        segs = json.loads(row["segments_json"]) if row["segments_json"] else []
+        items.append(
+            {
+                "asset_id": row["asset_id"],
+                "source_url": row["source_url"],
+                "title": row["title"],
+                "duration": row["duration"],
+                "subtitle_source": row["subtitle_source"],
+                "segments_count": len(segs),
+                "last_end_sec": row["last_end_sec"],
+                "updated_at": row["updated_at"],
+            }
+        )
+    return items
+
+
+def list_saved_import_sources() -> list[dict[str, Any]]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id, url, title, kind, created_at, updated_at FROM saved_import_sources ORDER BY updated_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def upsert_saved_import_source(url: str, title: str, kind: str = "feed") -> dict[str, Any]:
+    now = _now_iso()
+    clean_url = url.strip()
+    clean_title = (title or "").strip() or clean_url
+    clean_kind = kind if kind in ("feed", "asset") else "feed"
+    conn = get_conn()
+    try:
+        existing = conn.execute(
+            "SELECT id FROM saved_import_sources WHERE url=?",
+            (clean_url,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE saved_import_sources SET title=?, kind=?, updated_at=? WHERE id=?",
+                (clean_title, clean_kind, now, existing["id"]),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT id, url, title, kind, created_at, updated_at FROM saved_import_sources WHERE id=?",
+                (existing["id"],),
+            ).fetchone()
+        else:
+            cur = conn.execute(
+                "INSERT INTO saved_import_sources (url, title, kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (clean_url, clean_title, clean_kind, now, now),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT id, url, title, kind, created_at, updated_at FROM saved_import_sources WHERE id=?",
+                (cur.lastrowid,),
+            ).fetchone()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def delete_saved_import_source(source_id: int) -> bool:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM saved_import_sources WHERE id=?", (source_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _import_asset_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "asset_id": row["asset_id"],
+        "source_url": row["source_url"],
+        "title": row["title"],
+        "audio_file": row["audio_file"],
+        "audio_url": f"/api/import/audio/{row['asset_id']}",
+        "duration": row["duration"],
+        "subtitle_source": row["subtitle_source"],
+        "segments": json.loads(row["segments_json"]) if row["segments_json"] else [],
+        "last_end_sec": row["last_end_sec"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
     }
 
 

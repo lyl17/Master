@@ -37,7 +37,7 @@ from backend.core.prosody_analyzer import (
 )
 from backend.core.study_guide import build_deterministic_guide, generate_ai_reading_guide
 from backend.db import storage
-from backend.plugins import azure_eval, azure_tts, groq_asr, llm_client, siyuan_exporter
+from backend.plugins import azure_eval, azure_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT_DIR / ".env")
@@ -100,6 +100,55 @@ def _save_upload_as_wav(upload: UploadFile, prefix: str) -> tuple[str, float]:
         raw_path.unlink(missing_ok=True)
 
     return wav_name, duration
+
+
+def _auto_transcribe_if_empty(material_id: int, wav_path: Path, duration: float) -> dict[str, Any] | None:
+    """If a short reference clip was saved without transcript, auto-transcribe via Groq (fallback: Gemini native audio)."""
+    mat = storage.get_material(material_id)
+    if not mat or (mat.get("transcript") or "").strip():
+        return mat
+    if duration <= 0 or duration > 120.0 or not wav_path.exists():
+        return mat
+    settings = storage.get_all_settings()
+    groq_key = settings.get("groq_api_key", "")
+    groq_model = settings.get("groq_model", "whisper-large-v3-turbo")
+
+    if groq_key:
+        try:
+            res = groq_asr.transcribe_audio(wav_path, api_key=groq_key, model=groq_model, language="en")
+            text = (res.get("text") or "").strip() if res.get("ok") else ""
+            if text:
+                storage.update_material(material_id, transcript=text)
+                storage.save_material_asr_raw(
+                    material_id,
+                    {
+                        "text": text,
+                        "model": res.get("model", groq_model),
+                        "words": res.get("words") or [],
+                        "segments": res.get("segments") or [],
+                    },
+                )
+                return storage.get_material(material_id)
+        except Exception:
+            pass
+
+    # Fallback to Gemini native audio transcription when Groq is missing or unreachable
+    if settings.get("gemini_api_key"):
+        try:
+            audio_bytes = wav_path.read_bytes()
+            gem_res = llm_client.generate_text(
+                prompt="Transcribe this English audio verbatim with natural punctuation. Output ONLY the plain English transcript, with no explanations, markdown, or timestamps.",
+                settings=settings,
+                audio_parts=[(audio_bytes, "audio/wav", "reference_clip")],
+            )
+            text = (gem_res.get("text") or "").strip().strip('"').strip("'") if gem_res.get("ok") else ""
+            if text:
+                storage.update_material(material_id, transcript=text)
+                return storage.get_material(material_id)
+        except Exception:
+            pass
+
+    return mat
 
 
 def _analyze_and_cache_reference(material_id: int) -> dict[str, Any]:
@@ -168,6 +217,38 @@ class IssueVerdictUpdate(BaseModel):
 
 class GuideRefreshRequest(BaseModel):
     with_ai: bool = False
+
+
+class ImportResolveRequest(BaseModel):
+    url: str
+
+
+class ImportFetchEpisodeRequest(BaseModel):
+    audio_url: str
+    title: str
+    transcript_url: str | None = None
+    source_url: str | None = None
+
+
+class ImportClipRequest(BaseModel):
+    asset_id: str
+    start_sec: float
+    end_sec: float
+    title: str | None = None
+    transcript: str = ""
+    create_material: bool = True
+
+
+class ImportTranscribeClipRequest(BaseModel):
+    asset_id: str
+    start_sec: float
+    end_sec: float
+
+
+class ImportBookmarkRequest(BaseModel):
+    url: str
+    title: str
+    kind: str = "feed"
 
 
 class ReanalyzeRequest(BaseModel):
@@ -404,6 +485,12 @@ def create_material(
             pass
 
     try:
+        ref_p = storage.AUDIO_DIR / wav_name
+        mat = _auto_transcribe_if_empty(mat["id"], ref_p, duration) or mat
+    except Exception:
+        pass
+
+    try:
         mat = _analyze_and_cache_reference(mat["id"])
     except Exception:
         pass
@@ -461,6 +548,23 @@ def refresh_material_guide(material_id: int, body: GuideRefreshRequest | None = 
     with_ai = bool(body.with_ai) if body else False
     prev_ai = (mat.get("ref_guide") or {}).get("ai_guide")
     ref_p = storage.AUDIO_DIR / mat["ref_audio_file"]
+
+    # If transcript is missing (e.g. older imported clip), auto-transcribe via Groq first
+    if not (mat.get("transcript") or "").strip():
+        mat = _auto_transcribe_if_empty(material_id, ref_p, mat.get("duration", 0.0)) or mat
+        if not (mat.get("transcript") or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="该材料暂无英文原稿，且未配置 Groq API Key 或转写失败，请先配置 Groq Key 或在材料库补充原稿。",
+            )
+
+    # Ensure Azure + Parselmouth reference cache is populated if Azure is configured
+    if not mat.get("ref_words"):
+        try:
+            mat = _analyze_and_cache_reference(material_id)
+        except Exception:
+            pass
+
     guide = build_deterministic_guide(
         wav_path=ref_p if ref_p.exists() else None,
         transcript=mat.get("transcript", ""),
@@ -470,16 +574,18 @@ def refresh_material_guide(material_id: int, body: GuideRefreshRequest | None = 
     )
     if with_ai:
         settings = storage.get_all_settings()
-        ai_res = generate_ai_reading_guide(
-            wav_path=ref_p,
-            title=mat["title"],
-            transcript=mat.get("transcript", ""),
-            guide=guide,
-            settings=settings,
-        )
-        if not ai_res.get("ok"):
-            raise HTTPException(status_code=400, detail=ai_res.get("message", "生成原声导读失败"))
-        guide["ai_guide"] = ai_res
+        if settings.get("gemini_api_key"):
+            ai_res = generate_ai_reading_guide(
+                wav_path=ref_p,
+                title=mat["title"],
+                transcript=mat.get("transcript", ""),
+                guide=guide,
+                settings=settings,
+            )
+            if ai_res.get("ok"):
+                guide["ai_guide"] = ai_res
+            elif not guide.get("groups"):
+                raise HTTPException(status_code=400, detail=ai_res.get("message", "生成原声导读失败"))
     elif prev_ai:
         guide["ai_guide"] = prev_ai
     storage.save_material_guide(material_id, guide)
@@ -1140,6 +1246,334 @@ def test_connection(body: TestConnectionRequest) -> dict[str, Any]:
     raise HTTPException(status_code=400, detail=f"未知插件类型: {body.provider}")
 
 
+# ---- Multi-Source Link Import (Apple Podcasts / RSS / Direct Audio / YouTube & Web) ----
+
+def _get_import_proxy_and_cookies() -> tuple[str, str]:
+    settings = storage.get_all_settings()
+    return (
+        (settings.get("ytdlp_proxy") or "").strip(),
+        (settings.get("ytdlp_cookies_from_browser") or "").strip(),
+    )
+
+
+def _persist_downloaded_asset(
+    source_url: str,
+    cache_key_url: str,
+    audio_path: Path,
+    audio_file: str,
+    title: str,
+    subtitle_source: str,
+    segments: list[dict[str, Any]],
+) -> dict[str, Any]:
+    digest = media_resolver.hash_url(cache_key_url)
+    duration = get_audio_duration(audio_path)
+    return storage.upsert_import_asset(
+        asset_id=f"imp_{digest}",
+        source_url=source_url,
+        audio_url_hash=digest,
+        title=title,
+        audio_file=audio_file,
+        duration=duration,
+        subtitle_source=subtitle_source,
+        segments=segments,
+    )
+
+
+@app.get("/api/import/bookmarks")
+def list_import_bookmarks() -> dict[str, Any]:
+    return {
+        "sources": storage.list_saved_import_sources(),
+        "recent_assets": storage.list_import_assets(limit=15),
+    }
+
+
+@app.post("/api/import/bookmarks")
+def save_import_bookmark(body: ImportBookmarkRequest) -> dict[str, Any]:
+    try:
+        safe_url = media_resolver.validate_http_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return storage.upsert_saved_import_source(safe_url, body.title, body.kind)
+
+
+@app.delete("/api/import/bookmarks/{source_id}")
+def delete_import_bookmark(source_id: int) -> dict[str, Any]:
+    ok = storage.delete_saved_import_source(source_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="收藏记录不存在")
+    return {"ok": True}
+
+
+@app.get("/api/import/assets/{asset_id}")
+def get_import_asset_detail(asset_id: str) -> dict[str, Any]:
+    asset = storage.get_import_asset(asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="缓存音频不存在")
+    path = (storage.CACHE_DIR / Path(asset["audio_file"]).name).resolve()
+    if storage.CACHE_DIR.resolve() not in path.parents or not path.exists():
+        raise HTTPException(status_code=404, detail="缓存音频文件已丢失")
+    return {"type": "asset", "cached": True, **asset}
+
+
+@app.get("/api/import/audio/{asset_id}")
+def serve_import_audio(asset_id: str) -> FileResponse:
+    asset = storage.get_import_asset(asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="缓存音频不存在")
+    path = (storage.CACHE_DIR / Path(asset["audio_file"]).name).resolve()
+    if storage.CACHE_DIR.resolve() not in path.parents or not path.exists():
+        raise HTTPException(status_code=404, detail="缓存音频文件已丢失")
+    return FileResponse(path)
+
+
+@app.post("/api/import/resolve")
+def import_resolve(body: ImportResolveRequest) -> dict[str, Any]:
+    try:
+        safe_url = media_resolver.validate_http_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    proxy, cookies = _get_import_proxy_and_cookies()
+    kind = media_resolver.route_url_kind(safe_url, proxy=proxy)
+
+    try:
+        if kind == "apple":
+            feed_res = media_resolver.resolve_apple_podcasts(safe_url, proxy=proxy)
+            return feed_res
+
+        if kind == "rss":
+            return media_resolver.resolve_rss_url(safe_url, proxy=proxy)
+
+        if kind == "direct_audio":
+            audio_path, audio_file = media_resolver.download_audio_url(
+                safe_url, storage.CACHE_DIR, proxy=proxy
+            )
+            title = Path(safe_url.split("?", 1)[0]).stem or "Audio Track"
+            asset = _persist_downloaded_asset(
+                source_url=safe_url,
+                cache_key_url=safe_url,
+                audio_path=audio_path,
+                audio_file=audio_file,
+                title=title,
+                subtitle_source="none",
+                segments=[],
+            )
+            return {"type": "asset", **asset}
+
+        # web: primary yt-dlp, fallback HTML <audio>/<source>/og:audio extractor
+        yt_err: str | None = None
+        try:
+            res = media_resolver.resolve_with_ytdlp(
+                safe_url,
+                storage.CACHE_DIR,
+                proxy=proxy,
+                cookies_from_browser=cookies,
+            )
+            asset = _persist_downloaded_asset(
+                source_url=safe_url,
+                cache_key_url=safe_url,
+                audio_path=res["audio_path"],
+                audio_file=res["audio_file"],
+                title=res["title"],
+                subtitle_source=res["subtitle_source"],
+                segments=res["segments"],
+            )
+            return {"type": "asset", "cached": res["cached"], **asset}
+        except Exception as exc:
+            yt_err = str(exc)
+
+        fallback = media_resolver.resolve_html_audio_fallback(safe_url, proxy=proxy)
+        if fallback:
+            if fallback["type"] == "feed":
+                return fallback
+            audio_path, audio_file = media_resolver.download_audio_url(
+                fallback["audio_url"], storage.CACHE_DIR, proxy=proxy
+            )
+            asset = _persist_downloaded_asset(
+                source_url=safe_url,
+                cache_key_url=fallback["audio_url"],
+                audio_path=audio_path,
+                audio_file=audio_file,
+                title=fallback["title"],
+                subtitle_source="none",
+                segments=[],
+            )
+            return {"type": "asset", **asset}
+
+        raise HTTPException(
+            status_code=400,
+            detail=f"未能解析该链接音频（yt-dlp: {yt_err}；网页中也未检测到 <audio> 直链）。",
+        )
+    except HTTPException:
+        raise
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"解析链接失败：{exc}")
+
+
+@app.post("/api/import/fetch_episode")
+def import_fetch_episode(body: ImportFetchEpisodeRequest) -> dict[str, Any]:
+    try:
+        audio_url = media_resolver.validate_http_url(body.audio_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    proxy, _ = _get_import_proxy_and_cookies()
+    digest = media_resolver.hash_url(audio_url)
+    existing = storage.get_import_asset(f"imp_{digest}")
+    if existing:
+        cached_path = storage.CACHE_DIR / Path(existing["audio_file"]).name
+        if cached_path.exists():
+            # If caller newly provides a transcript_url and we had none, try enriching once
+            if body.transcript_url and not existing.get("segments"):
+                segs, sub_src = media_resolver.fetch_and_parse_transcript(body.transcript_url, proxy=proxy)
+                if segs:
+                    existing = storage.upsert_import_asset(
+                        asset_id=existing["asset_id"],
+                        source_url=existing["source_url"],
+                        audio_url_hash=digest,
+                        title=existing["title"],
+                        audio_file=existing["audio_file"],
+                        duration=existing["duration"],
+                        subtitle_source=sub_src,
+                        segments=segs,
+                    )
+            return {"type": "asset", "cached": True, **existing}
+
+    try:
+        audio_path, audio_file = media_resolver.download_audio_url(
+            audio_url, storage.CACHE_DIR, proxy=proxy
+        )
+        segs, sub_src = (
+            media_resolver.fetch_and_parse_transcript(body.transcript_url, proxy=proxy)
+            if body.transcript_url
+            else ([], "none")
+        )
+        asset = _persist_downloaded_asset(
+            source_url=body.source_url or audio_url,
+            cache_key_url=audio_url,
+            audio_path=audio_path,
+            audio_file=audio_file,
+            title=body.title.strip() or "Podcast Episode",
+            subtitle_source=sub_src,
+            segments=segs,
+        )
+        return {"type": "asset", "cached": False, **asset}
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"拉取播客单集失败：{exc}")
+
+
+@app.post("/api/import/transcribe_clip")
+def import_transcribe_clip(body: ImportTranscribeClipRequest) -> dict[str, Any]:
+    """Transcribe ONLY the selected short clip (~30s) via Groq Whisper (avoids transcribing full podcast!)."""
+    if body.end_sec <= body.start_sec:
+        raise HTTPException(status_code=400, detail="结束时间必须大于开始时间")
+    if (body.end_sec - body.start_sec) > 120.0:
+        raise HTTPException(status_code=400, detail="单次仅支持转写 ≤120 秒片段，请先缩短区间。")
+
+    settings = storage.get_all_settings()
+    groq_key = settings.get("groq_api_key", "")
+    groq_model = settings.get("groq_model", "whisper-large-v3-turbo")
+    if not groq_key:
+        raise HTTPException(status_code=400, detail="未配置 Groq API Key，请前往「插件设置」填写。")
+
+    asset = storage.get_import_asset(body.asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="缓存音频不存在")
+    src_path = (storage.CACHE_DIR / Path(asset["audio_file"]).name).resolve()
+    if storage.CACHE_DIR.resolve() not in src_path.parents or not src_path.exists():
+        raise HTTPException(status_code=404, detail="缓存音频文件不存在")
+
+    with tempfile.TemporaryDirectory() as td:
+        clip_wav = Path(td) / "clip_asr.wav"
+        try:
+            trim_wav_segment(src_path, clip_wav, body.start_sec, body.end_sec, pad_sec=0.0)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        res = groq_asr.transcribe_audio(clip_wav, api_key=groq_key, model=groq_model, language="en")
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("message", "转写失败"))
+        return res
+
+
+@app.post("/api/import/clip")
+def import_clip(body: ImportClipRequest) -> dict[str, Any]:
+    if body.start_sec < 0 or body.end_sec <= body.start_sec:
+        raise HTTPException(status_code=400, detail="请提供有效的起止时间（结束时间须大于开始时间）")
+    if (body.end_sec - body.start_sec) > 180.0:
+        raise HTTPException(status_code=400, detail="单次切片不能超过 180 秒，建议控制在 30 秒内以获得最佳评估效果。")
+
+    asset = storage.get_import_asset(body.asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="缓存音频不存在，请重新解析链接")
+    src_path = (storage.CACHE_DIR / Path(asset["audio_file"]).name).resolve()
+    if storage.CACHE_DIR.resolve() not in src_path.parents or not src_path.exists():
+        raise HTTPException(status_code=404, detail="缓存音频文件已丢失，请重新拉取单集")
+
+    wav_name = f"ref_{uuid.uuid4().hex[:10]}.wav"
+    out_wav = storage.AUDIO_DIR / wav_name
+    try:
+        trim_wav_segment(src_path, out_wav, body.start_sec, body.end_sec, pad_sec=0.0)
+        duration = get_audio_duration(out_wav)
+    except (ValueError, RuntimeError) as exc:
+        out_wav.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Persist progress so next day user can click "接着上次进度切下一段 (+30s)"
+    storage.update_import_asset_progress(body.asset_id, body.end_sec)
+
+    mm = int(body.start_sec // 60)
+    ss = int(body.start_sec % 60)
+    default_title = f"{asset['title'][:36]} · {mm:02d}:{ss:02d}"
+    final_title = (body.title or "").strip() or default_title
+
+    mat = None
+    if body.create_material:
+        mat = storage.create_material(
+            title=final_title,
+            transcript=(body.transcript or "").strip(),
+            ref_audio_file=wav_name,
+            duration=duration,
+            tags="link-import",
+        )
+        try:
+            mat = _auto_transcribe_if_empty(mat["id"], out_wav, duration) or mat
+        except Exception:
+            pass
+        try:
+            mat = _analyze_and_cache_reference(mat["id"])
+        except Exception:
+            pass
+        try:
+            fresh = storage.get_material(mat["id"])
+            if fresh:
+                guide = build_deterministic_guide(
+                    wav_path=out_wav,
+                    transcript=fresh.get("transcript", ""),
+                    ref_words=fresh.get("ref_words"),
+                    ref_azure=fresh.get("ref_azure"),
+                    ref_asr_raw=fresh.get("ref_asr_raw"),
+                )
+                mat = storage.save_material_guide(mat["id"], guide) or fresh
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "asset_id": body.asset_id,
+        "start_sec": round(body.start_sec, 2),
+        "end_sec": round(body.end_sec, 2),
+        "last_end_sec": round(body.end_sec, 2),
+        "duration": duration,
+        "audio_file": wav_name,
+        "audio_url": f"/api/audio/{wav_name}",
+        "material": mat,
+    }
+
+
 # ---- Serve built frontend statically for fast single-process daily usage ----
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 if (FRONTEND_DIST / "assets").exists():
@@ -1155,5 +1589,8 @@ def serve_spa(full_path: str) -> FileResponse:
         return FileResponse(candidate)
     index_file = FRONTEND_DIST / "index.html"
     if index_file.exists():
-        return FileResponse(index_file)
+        return FileResponse(
+            index_file,
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
     raise HTTPException(status_code=404, detail="Frontend build not found. Run npm run build in frontend/.")

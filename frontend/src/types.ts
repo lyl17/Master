@@ -19,6 +19,49 @@ export interface TranscribeResponse {
   raw_payload?: Record<string, unknown>;
 }
 
+export interface ImportEpisode {
+  id: string;
+  title: string;
+  pub_date: string;
+  duration: number;
+  audio_url: string;
+  transcript_url: string | null;
+}
+
+export interface ImportFeedResponse {
+  type: "feed";
+  show_title: string;
+  feed_url: string;
+  selected_episode: ImportEpisode | null;
+  episodes: ImportEpisode[];
+}
+
+export interface ImportAssetResponse {
+  type: "asset";
+  cached?: boolean;
+  asset_id: string;
+  source_url: string;
+  title: string;
+  audio_file: string;
+  audio_url: string;
+  duration: number;
+  subtitle_source: "youtube_manual" | "youtube_auto" | "podcast_transcript" | "podcast_transcript_json" | "none" | string;
+  segments: AsrSegmentTimestamp[];
+  last_end_sec: number;
+}
+
+export interface ImportClipResponse {
+  ok: boolean;
+  asset_id: string;
+  start_sec: number;
+  end_sec: number;
+  last_end_sec: number;
+  duration: number;
+  audio_file: string;
+  audio_url: string;
+  material: Material | null;
+}
+
 export interface SegmentInfo {
   index: number;
   start_sec: number;
@@ -370,4 +413,29 @@ export interface PublicSettings {
     llm_any: boolean;
   };
   secret_set: Record<string, boolean>;
+}
+
+export interface SavedImportSource {
+  id: number;
+  url: string;
+  title: string;
+  kind: "feed" | "asset";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecentImportAsset {
+  asset_id: string;
+  source_url: string;
+  title: string;
+  duration: number;
+  subtitle_source: string;
+  segments_count: number;
+  last_end_sec: number;
+  updated_at: string;
+}
+
+export interface ImportBookmarksResponse {
+  sources: SavedImportSource[];
+  recent_assets: RecentImportAsset[];
 }

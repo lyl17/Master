@@ -38,10 +38,26 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
     );
   }
 
-  if (!guide || guide.groups.length === 0) {
+  if (!guide || (guide.groups.length === 0 && !guide.ai_guide?.parsed)) {
+    const busy = loading || aiLoading;
     return (
-      <div className="py-10 text-center text-xs text-slate-400">
-        暂无预习总谱数据，请确保参考材料已填写英文原稿。
+      <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 px-6 py-10 text-center">
+        <p className="text-xs text-slate-500">
+          该材料尚未生成预习总谱（可能缺少英文原稿或尚未运行声学标注）。
+        </p>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => (geminiReady ? onGenerateAi() : onRefreshLocal())}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-600 to-violet-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:brightness-105 disabled:opacity-50"
+        >
+          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+          {busy
+            ? "正在自动转写并生成美式音标与语调总谱…"
+            : geminiReady
+            ? "一键转写并生成预习总谱 + 原声导读"
+            : "一键转写并生成预习总谱"}
+        </button>
       </div>
     );
   }
@@ -140,6 +156,20 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
       )}
 
       {/* ONE Continuous Flowing Editorial Sheet with Fixed 3-Row Grid per Word */}
+      {guide.groups.length === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-900">
+          <span>Gemini 原声导读已就绪，但该材料暂无英文原稿，点击右侧按钮一键自动转写并补全逐词美式音标总谱：</span>
+          <button
+            type="button"
+            disabled={loading || aiLoading}
+            onClick={onRefreshLocal}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+          >
+            {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+            补全英文原稿与音标总谱
+          </button>
+        </div>
+      ) : (
       <div className="rounded-2xl border border-slate-200/90 bg-[#fcfdff] px-4 py-5 sm:px-6">
         <div className="flex flex-wrap items-start gap-x-0.5 gap-y-3">
           {guide.groups.map((g, gPos) => {
@@ -323,6 +353,7 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
           </span>
         </div>
       </div>
+      )}
 
       {/* Gemini Native-Audio Reading Guide */}
       {aiParsed && (

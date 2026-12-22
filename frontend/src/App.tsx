@@ -153,6 +153,7 @@ export default function App() {
             settings={settings}
             onActivateSession={handleActivateSession}
             onUpdateSessionCache={handleUpdateSessionCache}
+            onClearActiveSession={() => setActiveSession(null)}
             onMaterialCreated={(m) => setMaterials((prev) => [m, ...prev])}
             onGoSettings={() => setPage("settings")}
           />

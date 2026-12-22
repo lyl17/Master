@@ -2,9 +2,14 @@ import type {
   DetectSegmentsResponse,
   Material,
   HabitStatsResponse,
+  ImportAssetResponse,
+  ImportBookmarksResponse,
+  ImportClipResponse,
+  ImportFeedResponse,
   MistakeStat,
   PracticeSession,
   PublicSettings,
+  SavedImportSource,
   SegmentInfo,
   StudyGuide,
   TranscribeResponse,
@@ -33,6 +38,55 @@ export const api = {
     req<DetectSegmentsResponse>("/api/audio/detect-segments", { method: "POST", body: form }),
   transcribeAudio: (form: FormData) =>
     req<TranscribeResponse>("/api/audio/transcribe", { method: "POST", body: form }),
+
+  // Multi-source link import
+  importResolve: (url: string) =>
+    req<ImportFeedResponse | ImportAssetResponse>("/api/import/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    }),
+  importFetchEpisode: (body: {
+    audio_url: string;
+    title: string;
+    transcript_url?: string | null;
+    source_url?: string;
+  }) =>
+    req<ImportAssetResponse>("/api/import/fetch_episode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  importTranscribeClip: (body: { asset_id: string; start_sec: number; end_sec: number }) =>
+    req<TranscribeResponse>("/api/import/transcribe_clip", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  importClip: (body: {
+    asset_id: string;
+    start_sec: number;
+    end_sec: number;
+    title?: string;
+    transcript?: string;
+    create_material?: boolean;
+  }) =>
+    req<ImportClipResponse>("/api/import/clip", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  listImportBookmarks: () => req<ImportBookmarksResponse>("/api/import/bookmarks"),
+  saveImportBookmark: (body: { url: string; title: string; kind: "feed" | "asset" }) =>
+    req<SavedImportSource>("/api/import/bookmarks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteImportBookmark: (sourceId: number) =>
+    req<{ ok: boolean }>(`/api/import/bookmarks/${sourceId}`, { method: "DELETE" }),
+  getImportAsset: (assetId: string) =>
+    req<ImportAssetResponse>(`/api/import/assets/${encodeURIComponent(assetId)}`),
 
   // Materials
   listMaterials: () => req<Material[]>("/api/materials"),
