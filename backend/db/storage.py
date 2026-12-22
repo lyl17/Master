@@ -884,6 +884,46 @@ def update_import_asset_progress(asset_id: str, last_end_sec: float) -> None:
         conn.close()
 
 
+def merge_import_asset_segments(
+    asset_id: str,
+    new_segments: list[dict[str, Any]],
+    window_start: float,
+    window_end: float,
+    subtitle_source: str = "groq_window",
+) -> dict[str, Any] | None:
+    """Incrementally merge newly transcribed timestamped sentences into import_assets."""
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM import_assets WHERE asset_id=?", (asset_id,)).fetchone()
+        if not row:
+            return None
+        existing = json.loads(row["segments_json"]) if row["segments_json"] else []
+        kept: list[dict[str, Any]] = []
+        for seg in existing:
+            s = float(seg.get("start", 0.0))
+            e = float(seg.get("end", s))
+            mid = 0.5 * (s + e)
+            # Replace segments inside the freshly transcribed window to prevent duplicates
+            if mid < window_start - 0.05 or mid > window_end + 0.05:
+                kept.append(seg)
+        merged = kept + new_segments
+        merged.sort(key=lambda x: (float(x.get("start", 0.0)), float(x.get("end", 0.0))))
+
+        next_source = row["subtitle_source"]
+        if not next_source or next_source == "none":
+            next_source = subtitle_source
+
+        conn.execute(
+            "UPDATE import_assets SET segments_json=?, subtitle_source=?, updated_at=? WHERE asset_id=?",
+            (json.dumps(merged, ensure_ascii=False), next_source, _now_iso(), asset_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM import_assets WHERE asset_id=?", (asset_id,)).fetchone()
+        return _import_asset_to_dict(updated) if updated else None
+    finally:
+        conn.close()
+
+
 def list_import_assets(limit: int = 15) -> list[dict[str, Any]]:
     """List recent cached import assets whose audio files still exist on disk."""
     conn = get_conn()

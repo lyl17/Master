@@ -11,8 +11,8 @@ import {
   Eye,
   EyeOff,
 } from "lucide-react";
-import type { GuideGroup, GuideWord, StudyGuide } from "../types";
-import { splitIpaPrimaryStress, splitWordPrimaryStress } from "../utils/syllableStress";
+import type { GuideGroup, GuideWord, LetterMark, StudyGuide } from "../types";
+import { splitIpaPrimaryStress, splitWordPrimaryStress, type StressSplit } from "../utils/syllableStress";
 
 type GuideDisplayMode = "full" | "stress_only" | "blind";
 type IpaDisplayMode = "key" | "all" | "off";
@@ -92,6 +92,91 @@ function findPhraseRange(
   return null;
 }
 
+function renderAnnotatedWord(
+  word: string,
+  wordStress: StressSplit | null,
+  letterMarks: LetterMark[] | undefined,
+  isNuc: boolean,
+  showRedPen: boolean
+): React.ReactNode {
+  const activeMarks = showRedPen && letterMarks ? letterMarks : [];
+  if (!wordStress && activeMarks.length === 0) return word;
+
+  const stressStart = wordStress ? wordStress.before.length : -1;
+  const stressEnd = wordStress ? stressStart + wordStress.stressed.length : -1;
+
+  // Build character-level spans and merge adjacent chars with identical styling
+  type CharStyle = { markKind: LetterMark["kind"] | null; tip: string; inStress: boolean };
+  const runs: { text: string; style: CharStyle }[] = [];
+
+  for (let i = 0; i < word.length; i++) {
+    const m = activeMarks.find((mk) => i >= mk.start && i < mk.end);
+    const inStress = stressStart >= 0 && i >= stressStart && i < stressEnd;
+    const style: CharStyle = {
+      markKind: m ? m.kind : null,
+      tip: m ? m.tip : "",
+      inStress,
+    };
+    const prev = runs[runs.length - 1];
+    if (
+      prev &&
+      prev.style.markKind === style.markKind &&
+      prev.style.inStress === style.inStress &&
+      prev.style.tip === style.tip
+    ) {
+      prev.text += word[i];
+    } else {
+      runs.push({ text: word[i], style });
+    }
+  }
+
+  return runs.map((r, idx) => {
+    const { markKind, inStress, tip } = r.style;
+    if (markKind === "lp") {
+      return (
+        <span
+          key={idx}
+          title={tip}
+          className="text-rose-500/85 line-through decoration-rose-500 decoration-[1.5px]"
+        >
+          {r.text}
+        </span>
+      );
+    }
+    if (markKind === "ft") {
+      return (
+        <span
+          key={idx}
+          title={tip}
+          className="text-amber-700 underline decoration-amber-600 decoration-wavy decoration-[1.5px] underline-offset-[3px]"
+        >
+          {r.text}
+        </span>
+      );
+    }
+    if (markKind === "sil") {
+      return (
+        <span key={idx} title={tip} className="font-normal text-slate-300">
+          {r.text}
+        </span>
+      );
+    }
+    if (inStress) {
+      return (
+        <span
+          key={idx}
+          className={`underline decoration-[1.5px] underline-offset-[4px] ${
+            isNuc ? "decoration-blue-400/90" : "decoration-slate-400/80"
+          }`}
+        >
+          {r.text}
+        </span>
+      );
+    }
+    return <React.Fragment key={idx}>{r.text}</React.Fragment>;
+  });
+}
+
 export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
   guide,
   loading,
@@ -122,6 +207,10 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
     return showIpa ? "key" : "off";
   });
   const [selectedFocusIdx, setSelectedFocusIdx] = useState<number | null>(null);
+  const [showRedPen, setShowRedPen] = useState<boolean>(true);
+  const [checkedAlerts, setCheckedAlerts] = useState<Record<string, boolean>>({});
+  const [showAlertsPanel, setShowAlertsPanel] = useState<boolean>(true);
+  const [showAllAlerts, setShowAllAlerts] = useState<boolean>(false);
 
   const effectiveIpaMode: IpaDisplayMode = showIpa ? ipaMode : "off";
   const handleSelectIpaMode = (next: IpaDisplayMode) => {
@@ -228,7 +317,7 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
             </div>
           ) : guide.has_timing ? (
             <span className="hidden text-xs text-slate-500 sm:inline">
-              点词听意群
+              单击听意群 · 双击精听单词
             </span>
           ) : null}
         </div>
@@ -274,6 +363,17 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                 </button>
               ))}
             </div>
+          )}
+          {guide.groups.length > 0 && (
+            <button
+              type="button"
+              aria-pressed={showRedPen}
+              onClick={() => setShowRedPen((v) => !v)}
+              title="显示/隐藏老师同款字母级红笔批注（失去爆破删除线 / Flap T 波浪线 / 不发音淡灰）"
+              className="studio-action aria-pressed:bg-rose-50 aria-pressed:text-rose-700"
+            >
+              红笔批注
+            </button>
           )}
           <button
             type="button"
@@ -436,6 +536,21 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                       onMouseEnter={() => setHoveredGroupIdx(g.index)}
                       onMouseLeave={() => setHoveredGroupIdx(null)}
                       onClick={activateGroup}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        if (
+                          guide.has_timing &&
+                          onPlayRange &&
+                          typeof w.start_sec === "number" &&
+                          typeof w.end_sec === "number"
+                        ) {
+                          onPlayRange(
+                            Math.max(0, w.start_sec - 0.14),
+                            w.end_sec + 0.16,
+                            `guide-word-${wi}`
+                          );
+                        }
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
@@ -485,7 +600,7 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                           ) : null}
                         </span>
 
-                        {/* Row 2: 3-tier typographic stress + subtle multi-syllable primary stress underline */}
+                        {/* Row 2: 3-tier typographic stress + multi-syllable underline + letter-level red-pen marks */}
                         <span
                           className={`flex h-[26px] items-center whitespace-nowrap text-[17px] leading-[26px] sm:text-[18px] tracking-[-0.012em] ${
                             maskInStressMode
@@ -497,23 +612,9 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                               : "font-medium text-slate-800"
                           }`}
                         >
-                          {maskInStressMode ? (
-                            "___"
-                          ) : wordStress ? (
-                            <>
-                              {wordStress.before}
-                              <span
-                                className={`underline decoration-[1.5px] underline-offset-[4px] ${
-                                  isNuc ? "decoration-blue-400/90" : "decoration-slate-400/80"
-                                }`}
-                              >
-                                {wordStress.stressed}
-                              </span>
-                              {wordStress.after}
-                            </>
-                          ) : (
-                            w.word
-                          )}
+                          {maskInStressMode
+                            ? "___"
+                            : renderAnnotatedWord(w.word, wordStress, w.letter_marks, isNuc, showRedPen)}
                           {w.punct && (
                             <span className={isEmphasized ? "font-normal text-blue-400" : "font-normal text-slate-400"}>
                               {w.punct}
@@ -615,12 +716,145 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
           <span className="inline-flex items-center gap-1">
             <span className="text-slate-400">|</span> 短停 <span className="text-blue-500">‖</span> 长停
           </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="font-semibold text-rose-500">‿</span> 失爆
-            <span className="ml-1 font-semibold text-amber-600">ɾ</span> 闪音
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-slate-700">
+              jus<span className="text-rose-500 line-through decoration-rose-500">t</span>
+            </span>{" "}
+            失爆
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-slate-700">
+              ge<span className="text-amber-700 underline decoration-amber-600 decoration-wavy underline-offset-[3px]">tt</span>ing
+            </span>{" "}
+            Flap T
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-slate-700">
+              <span className="text-slate-300">k</span>now
+            </span>{" "}
+            不发音
           </span>
         </div>
       </div>
+      )}
+
+      {/* ⭐ Personal High-Frequency Traps & Self-Check Checklist (from THIS clip's words only) */}
+      {guide.personal_alerts && guide.personal_alerts.length > 0 && (
+        <div className="rounded-xl border border-amber-200/70 bg-amber-50/30 p-3 sm:p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAlertsPanel((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-950"
+            >
+              <span>⭐ 本段重点排雷 & 体感自查</span>
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[10.5px] text-amber-800 tabular-nums">
+                {Object.values(checkedAlerts).filter(Boolean).length}/{guide.personal_alerts.length}
+              </span>
+              {showAlertsPanel ? <ChevronUp className="h-3.5 w-3.5 text-amber-700" /> : <ChevronDown className="h-3.5 w-3.5 text-amber-700" />}
+            </button>
+            <span className="text-[11px] text-amber-800/80">
+              点击例词直听原声 · 仅取自本段原稿
+            </span>
+          </div>
+
+          {showAlertsPanel && (() => {
+            const allAlerts = guide.personal_alerts ?? [];
+            const starCount = allAlerts.filter((a) => a.star).length;
+            const defaultLimit = Math.max(4, starCount + 2);
+            const visibleAlerts = showAllAlerts ? allAlerts : allAlerts.slice(0, defaultLimit);
+            const hiddenCount = Math.max(0, allAlerts.length - visibleAlerts.length);
+            return (
+            <>
+            <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+              {visibleAlerts.map((al) => {
+                const done = Boolean(checkedAlerts[al.id]);
+                return (
+                  <div
+                    key={al.id}
+                    className={`rounded-xl border p-2.5 text-xs transition ${
+                      done
+                        ? "border-emerald-200 bg-emerald-50/40 opacity-80"
+                        : al.star
+                        ? "border-amber-200/90 bg-white"
+                        : "border-slate-200/80 bg-white"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <label className="flex cursor-pointer items-center gap-2 font-semibold text-slate-900">
+                        <input
+                          type="checkbox"
+                          checked={done}
+                          onChange={() =>
+                            setCheckedAlerts((prev) => ({ ...prev, [al.id]: !prev[al.id] }))
+                          }
+                          className="h-3.5 w-3.5 rounded border-slate-300 accent-emerald-600"
+                        />
+                        <span className={done ? "line-through text-slate-400" : ""}>{al.title}</span>
+                      </label>
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {al.words.map((aw, idx) => (
+                        <button
+                          key={`${aw.word_idx}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            if (guide.has_timing && onPlayRange) {
+                              onPlayRange(
+                                Math.max(0, aw.start_sec - 0.15),
+                                aw.end_sec + 0.18,
+                                `alert-${al.id}-${aw.word_idx}`
+                              );
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-800 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800"
+                        >
+                          {guide.has_timing && onPlayRange && (
+                            <Volume2 className="h-2.5 w-2.5 text-sky-600" />
+                          )}
+                          <span className="font-medium">{aw.word}</span>
+                          {aw.ipa && (
+                            <span className="font-ipa text-[10.5px] text-slate-400">{aw.ipa}</span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+
+                    <p className="mt-1.5 text-[11.5px] leading-relaxed text-slate-600">{al.fix}</p>
+                    <p className="mt-1 rounded-md bg-slate-50 px-2 py-1 text-[11px] text-slate-700">
+                      {al.self_check}
+                    </p>
+                    {al.note && (
+                      <p className="mt-1 text-[10.5px] text-emerald-700">{al.note}</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {(hiddenCount > 0 || showAllAlerts) && allAlerts.length > defaultLimit && (
+              <div className="mt-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setShowAllAlerts((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-white px-3 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-50"
+                >
+                  {showAllAlerts ? (
+                    <>
+                      收起其余自查项 <ChevronUp className="h-3 w-3" />
+                    </>
+                  ) : (
+                    <>
+                      展开其余 {hiddenCount} 项中国学习者常见自查 <ChevronDown className="h-3 w-3" />
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+            </>
+            );
+          })()}
+        </div>
       )}
 
       {/* Gemini Native-Audio Reading Guide */}

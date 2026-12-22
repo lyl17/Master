@@ -1,5 +1,6 @@
 import type {
   DetectSegmentsResponse,
+  FullAudioReviewParsed,
   Material,
   HabitStatsResponse,
   ImportAssetResponse,
@@ -8,11 +9,15 @@ import type {
   ImportFeedResponse,
   MistakeStat,
   PracticeSession,
+  ProgressJudgeParsed,
   PublicSettings,
+  RecommendedClipPick,
   SavedImportSource,
   SegmentInfo,
   StudyGuide,
   TranscribeResponse,
+  TransferChallengeParsed,
+  TransferEvalParsed,
 } from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -63,6 +68,28 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  importTranscribeWindow: (body: { asset_id: string; start_sec: number; window_sec?: number }) =>
+    req<{
+      ok: boolean;
+      window_start: number;
+      window_end: number;
+      added_count: number;
+      model: string;
+      asset: ImportAssetResponse;
+    }>("/api/import/transcribe_window", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  importRecommendClip: (assetId: string) =>
+    req<{ ok: boolean; provider?: string; model?: string; picks: RecommendedClipPick[] }>(
+      "/api/import/recommend_clip",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ asset_id: assetId }),
+      }
+    ),
   importSnap: (body: {
     asset_id: string;
     start_sec: number;
@@ -194,6 +221,29 @@ export const api = {
     req<{ ok: boolean; message: string; doc_id?: string }>(`/api/sessions/${sessionId}/push-siyuan`, {
       method: "POST",
     }),
+  fullAudioReview: (sessionId: number) =>
+    req<{ ok: boolean; model?: string; raw_text: string; parsed: FullAudioReviewParsed | null }>(
+      `/api/sessions/${sessionId}/full-audio-review`,
+      { method: "POST" }
+    ),
+  progressJudge: (sessionId: number) =>
+    req<{
+      ok: boolean;
+      model?: string;
+      prev_session_id?: number;
+      raw_text: string;
+      parsed: ProgressJudgeParsed | null;
+    }>(`/api/sessions/${sessionId}/progress-judge`, { method: "POST" }),
+  transferChallenge: (materialId: number) =>
+    req<{ ok: boolean; model?: string; parsed: TransferChallengeParsed | null }>(
+      `/api/materials/${materialId}/transfer-challenge`,
+      { method: "POST" }
+    ),
+  transferEval: (materialId: number, form: FormData) =>
+    req<{ ok: boolean; model?: string; parsed: TransferEvalParsed | null }>(
+      `/api/materials/${materialId}/transfer-eval`,
+      { method: "POST", body: form }
+    ),
 
   // Mistakes & Habits
   listMistakes: () => req<MistakeStat[]>("/api/mistakes"),

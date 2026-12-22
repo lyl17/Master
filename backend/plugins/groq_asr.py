@@ -24,9 +24,10 @@ def transcribe_audio(
         return {"ok": False, "message": "待转写的音频文件不存在。"}
 
     try:
+        mime = "audio/mpeg" if wav_path.suffix.lower() == ".mp3" else "audio/wav"
         with wav_path.open("rb") as f:
             # httpx requires repeated multipart fields as a dict with list value (not list of tuples)
-            files = {"file": (wav_path.name, f, "audio/wav")}
+            files = {"file": (wav_path.name, f, mime)}
             data = {
                 "model": model or "whisper-large-v3-turbo",
                 "language": language,
@@ -38,7 +39,7 @@ def transcribe_audio(
                 headers={"Authorization": f"Bearer {api_key}"},
                 files=files,
                 data=data,
-                timeout=35.0,
+                timeout=45.0,
             )
 
         if resp.status_code != 200:

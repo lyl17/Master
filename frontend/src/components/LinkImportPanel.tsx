@@ -14,6 +14,7 @@ import {
   Star,
   Clock,
   Trash2,
+  SlidersHorizontal,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -22,12 +23,14 @@ import type {
   ImportFeedResponse,
   Material,
   RecentImportAsset,
+  RecommendedClipPick,
   SavedImportSource,
 } from "../types";
 
 interface LinkImportPanelProps {
   playbackBlocked?: boolean;
   groqReady: boolean;
+  geminiReady?: boolean;
   onMaterialLoaded: (mat: Material) => void;
   onGoSettings: () => void;
   onCancel?: () => void;
@@ -68,6 +71,7 @@ function parseMMSS(raw: string): number | null {
 export const LinkImportPanel: React.FC<LinkImportPanelProps> = ({
   playbackBlocked,
   groqReady,
+  geminiReady = false,
   onMaterialLoaded,
   onGoSettings,
   onCancel,
@@ -88,8 +92,14 @@ export const LinkImportPanel: React.FC<LinkImportPanelProps> = ({
   const [transcript, setTranscript] = useState("");
   const [transcriptLocked, setTranscriptLocked] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [transcribingWindow, setTranscribingWindow] = useState(false);
   const [snapping, setSnapping] = useState(false);
   const [clipping, setClipping] = useState(false);
+  const [curPlaySec, setCurPlaySec] = useState<number | null>(null);
+  const [selectedSegRange, setSelectedSegRange] = useState<[number, number] | null>(null);
+  const [showManualTime, setShowManualTime] = useState(false);
+  const [aiPicks, setAiPicks] = useState<RecommendedClipPick[]>([]);
+  const [recommending, setRecommending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hintMsg, setHintMsg] = useState<string | null>(null);
   const [savedSources, setSavedSources] = useState<SavedImportSource[]>([]);
@@ -149,18 +159,134 @@ export const LinkImportPanel: React.FC<LinkImportPanelProps> = ({
     }
   };
 
+  const selectSentenceRange = (
+    a: ImportAssetResponse,
+    lo: number,
+    hi: number,
+    autoSeek = true
+  ) => {
+    if (!a.segments || a.segments.length === 0) return;
+    const clampedLo = Math.max(0, Math.min(a.segments.length - 1, lo));
+    const clampedHi = Math.max(clampedLo, Math.min(a.segments.length - 1, hi));
+    setSelectedSegRange([clampedLo, clampedHi]);
+    const s = Math.max(0, a.segments[clampedLo].start - 0.08);
+    const e = Math.min(a.duration, a.segments[clampedHi].end + 0.12);
+    setStartText(formatMMSSFine(s));
+    setEndText(formatMMSSFine(e));
+    setClipTitle(`${a.title.slice(0, 38)} · ${formatMMSS(s)}`);
+    setTranscript(
+      a.segments
+        .slice(clampedLo, clampedHi + 1)
+        .map((seg) => seg.text.trim())
+        .join(" ")
+        .trim()
+    );
+    setTranscriptLocked(false);
+    if (autoSeek && audioRef.current) {
+      audioRef.current.currentTime = s;
+    }
+  };
+
+  const pickAuto30sFromSentence = (a: ImportAssetResponse, startIdx: number, autoSeek = true) => {
+    if (!a.segments || !a.segments[startIdx]) return;
+    const baseStart = a.segments[startIdx].start;
+    let endIdx = startIdx;
+    for (let i = startIdx + 1; i < a.segments.length; i++) {
+      const candidateDur = a.segments[i].end - baseStart;
+      if (candidateDur <= 29.5) {
+        endIdx = i;
+      } else {
+        break;
+      }
+    }
+    selectSentenceRange(a, startIdx, endIdx, autoSeek);
+  };
+
+  const handleClickSentence = (idx: number, shiftKey: boolean) => {
+    if (!asset) return;
+    if (shiftKey && selectedSegRange) {
+      const anchor = selectedSegRange[0];
+      selectSentenceRange(asset, Math.min(anchor, idx), Math.max(anchor, idx), false);
+    } else {
+      pickAuto30sFromSentence(asset, idx, true);
+    }
+  };
+
+  const handleSetSentenceEnd = (idx: number) => {
+    if (!asset) return;
+    const startIdx = selectedSegRange ? Math.min(selectedSegRange[0], idx) : idx;
+    selectSentenceRange(asset, startIdx, Math.max(startIdx, idx), false);
+  };
+
+  const handleTranscribeWindow = async (explicitStart?: number) => {
+    if (!asset || transcribingWindow) return;
+    setError(null);
+    setTranscribingWindow(true);
+    const anchor =
+      explicitStart !== undefined
+        ? explicitStart
+        : Math.max(0, (audioRef.current?.currentTime ?? startSec) - 2.0);
+    try {
+      const res = await api.importTranscribeWindow({
+        asset_id: asset.asset_id,
+        start_sec: anchor,
+        window_sec: 120,
+      });
+      const updated = res.asset;
+      setAsset(updated);
+      setShowManualTime(false);
+      // Auto-select the first complete <=30s sentence chunk inside the newly transcribed window
+      const firstInWin = updated.segments.findIndex((seg) => seg.end >= res.window_start + 0.1);
+      if (firstInWin >= 0) {
+        pickAuto30sFromSentence(updated, firstInWin, false);
+      }
+      setHintMsg(
+        `已识别 ${formatMMSS(res.window_start)}–${formatMMSS(res.window_end)} 共 ${res.added_count} 句，点击任意句子即可按完整句切片`
+      );
+      loadBookmarks();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "窗口转写失败");
+    } finally {
+      setTranscribingWindow(false);
+    }
+  };
+
+  const handleRecommendClips = async () => {
+    if (!asset || recommending) return;
+    setError(null);
+    setRecommending(true);
+    try {
+      const res = await api.importRecommendClip(asset.asset_id);
+      setAiPicks(res.picks || []);
+      if (res.picks && res.picks.length > 0) {
+        selectSentenceRange(asset, res.picks[0].start_idx, res.picks[0].end_idx, true);
+        setHintMsg(`Gemini 已精选 ${res.picks.length} 个高价值 ≤30s 片段，已自动选中第 1 个`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "AI 挑段失败");
+    } finally {
+      setRecommending(false);
+    }
+  };
+
   const activateAsset = (res: ImportAssetResponse) => {
     setAsset(res);
+    setAiPicks([]);
     setError(null);
     setTranscriptLocked(false);
+    setSelectedSegRange(null);
+    setCurPlaySec(null);
     const resumeS = res.last_end_sec > 0 && res.last_end_sec < res.duration - 2 ? res.last_end_sec : 0;
-    const initE = Math.min(res.duration, resumeS + 30);
-    setStartText(formatMMSS(resumeS));
-    setEndText(formatMMSS(initE));
-    setClipTitle(`${res.title.slice(0, 38)} · ${formatMMSS(resumeS)}`);
     if (res.segments.length > 0) {
-      syncTranscriptFromSegments(res, resumeS, initE);
+      setShowManualTime(false);
+      const idx = res.segments.findIndex((seg) => seg.end > resumeS + 0.1);
+      pickAuto30sFromSentence(res, idx >= 0 ? idx : 0, false);
     } else {
+      setShowManualTime(false);
+      const initE = Math.min(res.duration, resumeS + 29.5);
+      setStartText(formatMMSSFine(resumeS));
+      setEndText(formatMMSSFine(initE));
+      setClipTitle(`${res.title.slice(0, 38)} · ${formatMMSS(resumeS)}`);
       setTranscript("");
     }
     setHintMsg(
@@ -358,14 +484,16 @@ export const LinkImportPanel: React.FC<LinkImportPanelProps> = ({
     applyRangeFine(asset, startSec, nextE, false);
   };
 
-  const previewEdge = (edge: "start" | "end") => {
+  const previewEdge = (edge: "start" | "end" | "full") => {
     if (!asset || !audioRef.current || playbackBlocked || isRangeInvalid) return;
     if (edgeTimerRef.current) {
       window.clearTimeout(edgeTimerRef.current);
       edgeTimerRef.current = null;
     }
-    const playFrom = edge === "start" ? startSec : Math.max(startSec, endSec - 3.0);
-    const playUntil = edge === "start" ? Math.min(endSec, startSec + 3.0) : endSec;
+    const playFrom =
+      edge === "start" || edge === "full" ? startSec : Math.max(startSec, endSec - 3.0);
+    const playUntil =
+      edge === "start" ? Math.min(endSec, startSec + 3.0) : endSec;
     const durSec = Math.max(0.4, playUntil - playFrom);
     audioRef.current.currentTime = playFrom;
     audioRef.current.playbackRate = playbackRate;
@@ -688,6 +816,9 @@ export const LinkImportPanel: React.FC<LinkImportPanelProps> = ({
               ref={audioRef}
               src={asset.audio_url}
               controls={!playbackBlocked}
+              onTimeUpdate={() => {
+                if (audioRef.current) setCurPlaySec(audioRef.current.currentTime);
+              }}
               className="h-10 w-full shrink-0 sm:flex-1"
             />
             <div className="flex shrink-0 items-center gap-1">
@@ -708,138 +839,387 @@ export const LinkImportPanel: React.FC<LinkImportPanelProps> = ({
             </div>
           </div>
 
-          {/* MM:SS Range + Fine-Tune + Smart <=30s Sentence Snap */}
+          {/* Transcript-Driven Sentence Picker (No More Blind Cutting!) */}
+          {asset.segments.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-sky-200/80 bg-sky-50/50 px-3.5 py-3">
+              <div className="min-w-0 flex-1 text-xs text-slate-700">
+                <div className="font-semibold text-slate-900">先出逐字稿，再按完整句子选切（不截断）</div>
+                <div className="mt-0.5 text-[11px] text-slate-500">
+                  自动识别当前播放位置后 2 分钟（约 1–2 秒，自动缓存），点一下句子就自动凑满 ≤30s 的完整段落。
+                </div>
+              </div>
+              {groqReady ? (
+                <button
+                  type="button"
+                  disabled={transcribingWindow}
+                  onClick={() => void handleTranscribeWindow()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-sky-500 disabled:opacity-50"
+                >
+                  {transcribingWindow ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {transcribingWindow
+                    ? "正在识别 2 分钟逐字稿…"
+                    : `识别 ${formatMMSS(curPlaySec ?? startSec)} 后 2 分钟`}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onGoSettings}
+                  className="shrink-0 rounded-lg border border-sky-200 bg-white px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-50"
+                >
+                  配置免费 Groq Key 解锁按句切片 →
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold text-slate-800">
+                    逐字稿选句（共 {asset.segments.length} 句）
+                  </span>
+                  {selectedSegRange && (
+                    <span className="rounded-full bg-sky-100 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-sky-800 tabular-nums">
+                      已选 {selectedSegRange[1] - selectedSegRange[0] + 1} 句 · {clipDuration.toFixed(1)}s
+                    </span>
+                  )}
+                  <span className="hidden text-[11px] text-slate-400 sm:inline">
+                    单击一句自动选满 ≤30s · Shift+点选调整终点
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {geminiReady && (
+                    <button
+                      type="button"
+                      disabled={recommending}
+                      onClick={() => void handleRecommendClips()}
+                      title="让 Gemini 从逐字稿里挑选最适合练你 4 大弱点（R化/z≠dz/L/aɪ）的 ≤30s 精华段落"
+                      className="inline-flex items-center gap-1 rounded-md border border-violet-200 bg-violet-50 px-2 py-1 text-[11px] font-semibold text-violet-700 hover:bg-violet-100 disabled:opacity-50"
+                    >
+                      {recommending ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" />
+                      )}
+                      {recommending ? "AI 挑段中…" : "AI 挑 30s 精华"}
+                    </button>
+                  )}
+                  {groqReady && (
+                  <>
+                    {curPlaySec !== null &&
+                      !asset.segments.some(
+                        (s) => curPlaySec >= s.start - 1 && curPlaySec <= s.end + 1
+                      ) && (
+                        <button
+                          type="button"
+                          disabled={transcribingWindow}
+                          onClick={() => void handleTranscribeWindow(Math.max(0, curPlaySec - 2))}
+                          className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-white px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-50"
+                        >
+                          {transcribingWindow ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3 w-3" />
+                          )}
+                          识别 {formatMMSS(curPlaySec)} 附近 2 分钟
+                        </button>
+                      )}
+                    {asset.segments[asset.segments.length - 1].end < asset.duration - 2 && (
+                      <button
+                        type="button"
+                        disabled={transcribingWindow}
+                        onClick={() =>
+                          void handleTranscribeWindow(
+                            Math.max(0, asset.segments[asset.segments.length - 1].end - 1)
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                      >
+                        {transcribingWindow ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" />
+                        )}
+                        续识下 2 分钟
+                      </button>
+                    )}
+                  </>
+                  )}
+                </div>
+              </div>
+
+              {aiPicks.length > 0 && (
+                <div className="mb-2 grid gap-1.5 sm:grid-cols-2">
+                  {aiPicks.map((pk, pIdx) => (
+                    <button
+                      key={`${pk.start_idx}-${pk.end_idx}-${pIdx}`}
+                      type="button"
+                      onClick={() => selectSentenceRange(asset, pk.start_idx, pk.end_idx, true)}
+                      className={`rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition ${
+                        selectedSegRange?.[0] === pk.start_idx && selectedSegRange?.[1] === pk.end_idx
+                          ? "border-violet-400 bg-violet-50 ring-1 ring-violet-200"
+                          : "border-violet-200/80 bg-white hover:border-violet-300 hover:bg-violet-50/40"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-violet-900">
+                          ✨ 推荐 {pIdx + 1} · {pk.title_tag}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-violet-700 tabular-nums">
+                          {pk.duration.toFixed(1)}s
+                        </span>
+                      </div>
+                      {pk.reason && (
+                        <p className="mt-0.5 line-clamp-2 text-[10.5px] text-slate-600">{pk.reason}</p>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                {asset.segments.map((seg, idx) => {
+                  const inSel =
+                    selectedSegRange !== null &&
+                    idx >= selectedSegRange[0] &&
+                    idx <= selectedSegRange[1];
+                  const isStart = selectedSegRange?.[0] === idx;
+                  const isEnd = selectedSegRange?.[1] === idx;
+                  const isPlayingNow =
+                    curPlaySec !== null &&
+                    curPlaySec >= seg.start - 0.1 &&
+                    curPlaySec <= seg.end + 0.1;
+                  return (
+                    <div
+                      key={`${idx}-${seg.start}`}
+                      onClick={(e) => handleClickSentence(idx, e.shiftKey)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleClickSentence(idx, e.shiftKey);
+                        }
+                      }}
+                      className={`group flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                        isPlayingNow
+                          ? "border-amber-300 bg-amber-50/90"
+                          : inSel
+                          ? "border-sky-300 bg-sky-50/90"
+                          : "border-transparent bg-white hover:border-slate-200 hover:bg-slate-50"
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 shrink-0 font-mono text-[10.5px] tabular-nums ${
+                          isPlayingNow
+                            ? "font-semibold text-amber-700"
+                            : inSel
+                            ? "font-semibold text-sky-700"
+                            : "text-slate-400"
+                        }`}
+                      >
+                        {formatMMSS(seg.start)}
+                      </span>
+                      <span
+                        className={`min-w-0 flex-1 leading-relaxed ${
+                          inSel ? "font-medium text-slate-900" : "text-slate-700"
+                        }`}
+                      >
+                        {seg.text}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {isStart && (
+                          <span className="rounded bg-sky-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white">
+                            起
+                          </span>
+                        )}
+                        {isEnd && !isStart && (
+                          <span className="rounded bg-sky-500 px-1.5 py-0.5 text-[9.5px] font-semibold text-white">
+                            止
+                          </span>
+                        )}
+                        {selectedSegRange && idx > selectedSegRange[0] && !isEnd && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSetSentenceEnd(idx);
+                            }}
+                            className="hidden rounded border border-sky-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-sky-700 hover:bg-sky-50 group-hover:inline-flex"
+                          >
+                            到这句
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Compact Selected Range Summary + Collapsible Manual Fine-Tuning */}
           <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                <span className="text-slate-600">切片：</span>
-                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white">
-                  <button
-                    type="button"
-                    onClick={() => nudgeStart(-1)}
-                    title="起点提前 1 秒"
-                    className="px-1.5 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    -1s
-                  </button>
-                  <input
-                    type="text"
-                    value={startText}
-                    onChange={(e) => setStartText(e.target.value)}
-                    onBlur={() => {
-                      const s = parseMMSS(startText);
-                      if (s !== null && !transcriptLocked && asset.segments.length > 0 && endSec > s) {
-                        syncTranscriptFromSegments(asset, s, endSec);
-                      }
-                    }}
-                    placeholder="00:00"
-                    className="h-7 w-16 border-x border-slate-200 px-1 text-center font-mono text-xs tabular-nums focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => nudgeStart(1)}
-                    title="起点延后 1 秒"
-                    className="px-1.5 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    +1s
-                  </button>
-                </div>
-                <span className="text-slate-400">—</span>
-                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white">
-                  <button
-                    type="button"
-                    onClick={() => nudgeEnd(-1)}
-                    title="终点提前 1 秒"
-                    className="px-1.5 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    -1s
-                  </button>
-                  <input
-                    type="text"
-                    value={endText}
-                    onChange={(e) => setEndText(e.target.value)}
-                    onBlur={() => {
-                      const e = parseMMSS(endText);
-                      if (e !== null && !transcriptLocked && asset.segments.length > 0 && e > startSec) {
-                        syncTranscriptFromSegments(asset, startSec, e);
-                      }
-                    }}
-                    placeholder="00:30"
-                    className="h-7 w-16 border-x border-slate-200 px-1 text-center font-mono text-xs tabular-nums focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => nudgeEnd(1)}
-                    title="终点延后 1 秒"
-                    className="px-1.5 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    +1s
-                  </button>
-                </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-slate-500">已选区间：</span>
+                <span className="rounded-md bg-slate-100 px-2 py-1 font-mono text-[11.5px] font-semibold text-slate-800 tabular-nums">
+                  {startText} — {endText}
+                </span>
                 <span
                   className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${
                     isRangeInvalid
                       ? "bg-rose-50 text-rose-700"
                       : isOver30s
                       ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
-                      : "bg-slate-100 text-slate-700"
+                      : "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
                   }`}
                 >
                   {isRangeInvalid ? "区间无效" : `${clipDuration.toFixed(1)}s`}
                 </span>
+                <button
+                  type="button"
+                  disabled={isRangeInvalid || playbackBlocked}
+                  onClick={() => previewEdge("full")}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-45"
+                >
+                  <Play className="h-2.5 w-2.5" />
+                  试听所选
+                </button>
+                <button
+                  type="button"
+                  disabled={isRangeInvalid || playbackBlocked}
+                  onClick={() => previewEdge("start")}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-45"
+                >
+                  <Play className="h-2.5 w-2.5" />
+                  听开头 3s
+                </button>
+                <button
+                  type="button"
+                  disabled={isRangeInvalid || playbackBlocked}
+                  onClick={() => previewEdge("end")}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-45"
+                >
+                  <Play className="h-2.5 w-2.5" />
+                  听结尾 3s
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
+                {asset.last_end_sec > 0 && (
+                  <button
+                    type="button"
+                    disabled={snapping}
+                    onClick={handleCutNextFromLast}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50"
+                  >
+                    续切下一段 ≤30s
+                  </button>
+                )}
                 <button
                   type="button"
-                  disabled={snapping}
-                  onClick={handleCutFromCurrent}
-                  className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-50"
+                  onClick={() => setShowManualTime((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900"
                 >
-                  {snapping ? <Loader2 className="h-3 w-3 animate-spin" /> : <Scissors className="h-3 w-3" />}
-                  从播放处智能切 ≤30s
-                </button>
-                <button
-                  type="button"
-                  disabled={snapping}
-                  onClick={handleCutNextFromLast}
-                  className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50"
-                >
-                  续切下一段 ≤30s
+                  <SlidersHorizontal className="h-3 w-3" />
+                  {showManualTime ? "收起微调" : "微调时间"}
                 </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <button
-                type="button"
-                disabled={isRangeInvalid || playbackBlocked}
-                onClick={() => previewEdge("start")}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-45"
-              >
-                <Play className="h-2.5 w-2.5" />
-                听开头 3s
-              </button>
-              <button
-                type="button"
-                disabled={isRangeInvalid || playbackBlocked}
-                onClick={() => previewEdge("end")}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:border-sky-300 hover:text-sky-700 disabled:opacity-45"
-              >
-                <Play className="h-2.5 w-2.5" />
-                听结尾 3s
-              </button>
-              <button
-                type="button"
-                disabled={snapping || isRangeInvalid}
-                onClick={() => void runSmartSnap(startSec, endSec, false)}
-                title="在 ≤30s 内自动将结尾对齐到最近的完整句末/停顿处"
-                className="inline-flex items-center gap-1 rounded-md border border-violet-200 bg-violet-50/70 px-2 py-1 font-medium text-violet-700 hover:bg-violet-100 disabled:opacity-45"
-              >
-                {snapping ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Sparkles className="h-2.5 w-2.5" />}
-                自动对齐句尾 (≤30s)
-              </button>
-            </div>
+            {showManualTime && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white">
+                    <button
+                      type="button"
+                      onClick={() => nudgeStart(-1)}
+                      title="起点提前 1 秒"
+                      className="px-1.5 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    >
+                      -1s
+                    </button>
+                    <input
+                      type="text"
+                      value={startText}
+                      onChange={(e) => setStartText(e.target.value)}
+                      onBlur={() => {
+                        const s = parseMMSS(startText);
+                        if (s !== null && !transcriptLocked && asset.segments.length > 0 && endSec > s) {
+                          syncTranscriptFromSegments(asset, s, endSec);
+                        }
+                      }}
+                      placeholder="00:00"
+                      className="h-7 w-16 border-x border-slate-200 px-1 text-center font-mono text-xs tabular-nums focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => nudgeStart(1)}
+                      title="起点延后 1 秒"
+                      className="px-1.5 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    >
+                      +1s
+                    </button>
+                  </div>
+                  <span className="text-slate-400">—</span>
+                  <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white">
+                    <button
+                      type="button"
+                      onClick={() => nudgeEnd(-1)}
+                      title="终点提前 1 秒"
+                      className="px-1.5 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    >
+                      -1s
+                    </button>
+                    <input
+                      type="text"
+                      value={endText}
+                      onChange={(e) => setEndText(e.target.value)}
+                      onBlur={() => {
+                        const e = parseMMSS(endText);
+                        if (e !== null && !transcriptLocked && asset.segments.length > 0 && e > startSec) {
+                          syncTranscriptFromSegments(asset, startSec, e);
+                        }
+                      }}
+                      placeholder="00:30"
+                      className="h-7 w-16 border-x border-slate-200 px-1 text-center font-mono text-xs tabular-nums focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => nudgeEnd(1)}
+                      title="终点延后 1 秒"
+                      className="px-1.5 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    >
+                      +1s
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={snapping}
+                    onClick={handleCutFromCurrent}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-white px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-50"
+                  >
+                    <Scissors className="h-3 w-3" />
+                    从播放处切 ≤30s
+                  </button>
+                  <button
+                    type="button"
+                    disabled={snapping || isRangeInvalid}
+                    onClick={() => void runSmartSnap(startSec, endSec, false)}
+                    className="inline-flex items-center gap-1 rounded-md border border-violet-200 bg-violet-50/70 px-2 py-1 text-[11px] font-medium text-violet-700 hover:bg-violet-100 disabled:opacity-45"
+                  >
+                    {snapping ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Sparkles className="h-2.5 w-2.5" />}
+                    对齐句尾
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {isOver30s && (

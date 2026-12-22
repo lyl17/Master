@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from backend.core.audio_utils import (
     convert_to_wav16k,
     detect_speech_segments,
+    ensure_ffmpeg,
     get_audio_duration,
     is_video_filename,
     snap_clip_boundaries,
@@ -36,6 +37,7 @@ from backend.core.prosody_analyzer import (
     analyze_dual_tracks,
     extract_word_prosody_features,
 )
+from backend.core import gemini_coach
 from backend.core.study_guide import build_deterministic_guide, generate_ai_reading_guide
 from backend.db import storage
 from backend.plugins import azure_eval, azure_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
@@ -252,6 +254,16 @@ class ImportSnapRequest(BaseModel):
     end_sec: float | None = None
     max_duration: float = 29.5
     snap_start: bool = True
+
+
+class ImportTranscribeWindowRequest(BaseModel):
+    asset_id: str
+    start_sec: float = 0.0
+    window_sec: float = 120.0
+
+
+class ImportRecommendClipRequest(BaseModel):
+    asset_id: str
 
 
 class ImportBookmarkRequest(BaseModel):
@@ -599,6 +611,54 @@ def refresh_material_guide(material_id: int, body: GuideRefreshRequest | None = 
         guide["ai_guide"] = prev_ai
     storage.save_material_guide(material_id, guide)
     return guide
+
+
+@app.post("/api/materials/{material_id}/transfer-challenge")
+def material_transfer_challenge(material_id: int) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="材料不存在")
+    if not (mat.get("transcript") or "").strip():
+        raise HTTPException(status_code=400, detail="该材料缺少英文原稿，无法生成迁移挑战")
+    settings = storage.get_all_settings()
+    res = gemini_coach.generate_transfer_challenge(mat["title"], mat["transcript"], settings)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "生成迁移挑战失败"))
+    return res
+
+
+@app.post("/api/materials/{material_id}/transfer-eval")
+def material_transfer_eval(
+    material_id: int,
+    scenario_cn: str = Form(...),
+    target_chunks: str = Form("[]"),
+    audio: UploadFile = File(...),
+) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="材料不存在")
+    try:
+        chunks = json.loads(target_chunks) if target_chunks else []
+        if not isinstance(chunks, list):
+            chunks = []
+    except Exception:
+        chunks = []
+
+    wav_name, _ = _save_upload_as_wav(audio, prefix="tmp_tx")
+    wav_path = storage.AUDIO_DIR / wav_name
+    try:
+        settings = storage.get_all_settings()
+        res = gemini_coach.evaluate_transfer_speech(
+            user_wav=wav_path,
+            scenario_cn=scenario_cn,
+            target_chunks=[str(c) for c in chunks],
+            settings=settings,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("message", "口语点评失败"))
+        return res
+    finally:
+        wav_path.unlink(missing_ok=True)
 
 
 @app.patch("/api/materials/{material_id}")
@@ -1154,6 +1214,70 @@ def ai_generate(session_id: int, body: GenerateAIRequest) -> dict[str, Any]:
     }
 
 
+@app.post("/api/sessions/{session_id}/full-audio-review")
+def session_full_audio_review(session_id: int) -> dict[str, Any]:
+    s = storage.get_session(session_id)
+    if not s:
+        raise HTTPException(status_code=404, detail="练习记录不存在")
+    mat = storage.get_material(s["material_id"])
+    if not mat:
+        raise HTTPException(status_code=404, detail="对应参考材料不存在")
+
+    ref_wav = storage.AUDIO_DIR / Path(mat["ref_audio_file"]).name
+    usr_wav = storage.AUDIO_DIR / Path(s["user_audio_url"]).name
+    if not ref_wav.exists() or not usr_wav.exists():
+        raise HTTPException(status_code=404, detail="音频文件缺失，无法双轨直听")
+
+    settings = storage.get_all_settings()
+    res = gemini_coach.full_audio_blindspot_review(
+        ref_wav=ref_wav,
+        user_wav=usr_wav,
+        title=s["material_title"],
+        transcript=s["material_transcript"],
+        top_issues=s.get("top_issues") or [],
+        settings=settings,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "整段双轨直听失败"))
+    return res
+
+
+@app.post("/api/sessions/{session_id}/progress-judge")
+def session_progress_judge(session_id: int) -> dict[str, Any]:
+    s = storage.get_session(session_id)
+    if not s:
+        raise HTTPException(status_code=404, detail="练习记录不存在")
+    mat = storage.get_material(s["material_id"])
+    if not mat:
+        raise HTTPException(status_code=404, detail="对应参考材料不存在")
+
+    all_for_mat = storage.list_sessions(material_id=s["material_id"], limit=20)
+    older = [x for x in all_for_mat if x["id"] < session_id]
+    if not older:
+        raise HTTPException(status_code=400, detail="这是该材料的第 1 遍录音，请再重录一遍后再进行三轨进步验收。")
+    prev_s = older[0]
+
+    ref_wav = storage.AUDIO_DIR / Path(mat["ref_audio_file"]).name
+    prev_wav = storage.AUDIO_DIR / Path(prev_s["user_audio_url"]).name
+    curr_wav = storage.AUDIO_DIR / Path(s["user_audio_url"]).name
+    if not (ref_wav.exists() and prev_wav.exists() and curr_wav.exists()):
+        raise HTTPException(status_code=404, detail="历史录音或原声文件缺失，无法对比")
+
+    settings = storage.get_all_settings()
+    res = gemini_coach.judge_retake_progress(
+        ref_wav=ref_wav,
+        prev_wav=prev_wav,
+        curr_wav=curr_wav,
+        title=s["material_title"],
+        transcript=s["material_transcript"],
+        settings=settings,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "三轨进步验收失败"))
+    res["prev_session_id"] = prev_s["id"]
+    return res
+
+
 @app.post("/api/sessions/{session_id}/push-siyuan")
 def push_siyuan(session_id: int) -> dict[str, Any]:
     s = storage.get_session(session_id)
@@ -1545,6 +1669,190 @@ def import_snap_boundaries(body: ImportSnapRequest) -> dict[str, Any]:
         max_duration=max_dur,
         snap_start=body.snap_start,
     )
+
+
+def _build_sentences_from_groq(
+    asr_res: dict[str, Any],
+    offset_sec: float,
+    total_duration: float,
+) -> list[dict[str, Any]]:
+    """
+    Convert Groq verbose_json (segments + words) into clean sentence-level
+    [{start, end, text}] items with absolute timestamps (+offset_sec).
+    """
+    import re
+    import subprocess as _sp  # noqa: F401
+
+    raw_segs = asr_res.get("segments") or []
+    raw_words = asr_res.get("words") or []
+
+    # Build punctuated tokens from segments, pairing each with exact word timestamp when aligned
+    punct_tokens: list[tuple[str, float, float]] = []
+    if raw_segs and raw_words:
+        w_idx = 0
+        n_words = len(raw_words)
+        for seg in raw_segs:
+            s_text = (seg.get("text") or "").strip()
+            if not s_text:
+                continue
+            seg_s = float(seg.get("start", 0.0))
+            seg_e = float(seg.get("end", seg_s + 1.0))
+            toks = s_text.split()
+            for ti, tok in enumerate(toks):
+                norm_tok = re.sub(r"[^a-z0-9']", "", tok.lower())
+                matched_s: float | None = None
+                matched_e: float | None = None
+                # Look ahead up to 4 words to match token
+                for look in range(w_idx, min(n_words, w_idx + 5)):
+                    w_norm = re.sub(r"[^a-z0-9']", "", str(raw_words[look].get("word", "")).lower())
+                    if norm_tok and (w_norm == norm_tok or norm_tok.startswith(w_norm) or w_norm.startswith(norm_tok)):
+                        matched_s = float(raw_words[look].get("start", seg_s))
+                        matched_e = float(raw_words[look].get("end", matched_s + 0.2))
+                        w_idx = look + 1
+                        break
+                if matched_s is None:
+                    frac = ti / max(1, len(toks))
+                    matched_s = seg_s + frac * max(0.1, seg_e - seg_s)
+                    matched_e = seg_s + ((ti + 1) / max(1, len(toks))) * max(0.1, seg_e - seg_s)
+                punct_tokens.append((tok, matched_s, matched_e))
+
+    sentences: list[dict[str, Any]] = []
+    if punct_tokens:
+        cur_toks: list[str] = []
+        cur_s: float | None = None
+        cur_e: float = 0.0
+        for idx, (tok, ts, te) in enumerate(punct_tokens):
+            if cur_s is None:
+                cur_s = ts
+            cur_toks.append(tok)
+            cur_e = max(cur_e, te)
+            next_s = punct_tokens[idx + 1][1] if idx + 1 < len(punct_tokens) else None
+            gap = (next_s - cur_e) if next_s is not None else 0.0
+            ends_sentence = bool(re.search(r'[.?!]["”’\')\]]*$', tok)) and not re.match(
+                r"^(Mr|Mrs|Ms|Dr|Prof|St|U\.S|e\.g|i\.e)\.$", tok, re.I
+            )
+            too_long = (cur_e - cur_s) >= 12.0 and (tok.endswith(",") or gap >= 0.45)
+            if ends_sentence or (gap >= 0.85 and len(cur_toks) >= 4) or too_long or idx == len(punct_tokens) - 1:
+                txt = " ".join(cur_toks).strip()
+                if txt:
+                    abs_s = round(max(0.0, offset_sec + cur_s), 2)
+                    abs_e = round(min(total_duration, max(abs_s + 0.2, offset_sec + cur_e)), 2)
+                    sentences.append({"start": abs_s, "end": abs_e, "text": txt})
+                cur_toks = []
+                cur_s = None
+                cur_e = 0.0
+        return sentences
+
+    # Fallback: use raw Groq segments directly
+    for seg in raw_segs:
+        txt = (seg.get("text") or "").strip()
+        if not txt:
+            continue
+        abs_s = round(max(0.0, offset_sec + float(seg.get("start", 0.0))), 2)
+        abs_e = round(min(total_duration, max(abs_s + 0.2, offset_sec + float(seg.get("end", 0.0)))), 2)
+        sentences.append({"start": abs_s, "end": abs_e, "text": txt})
+    return sentences
+
+
+@app.post("/api/import/transcribe_window")
+def import_transcribe_window(body: ImportTranscribeWindowRequest) -> dict[str, Any]:
+    """
+    Transcribe a 2-minute window around start_sec using Groq Whisper (~1-2s),
+    produce sentence-level timestamps, and incrementally cache them into import_assets.
+    """
+    import subprocess as sp
+
+    settings = storage.get_all_settings()
+    groq_key = settings.get("groq_api_key", "")
+    groq_model = settings.get("groq_model", "whisper-large-v3-turbo")
+    if not groq_key:
+        raise HTTPException(status_code=400, detail="未配置 Groq API Key，请前往「插件设置」填写。")
+
+    asset = storage.get_import_asset(body.asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="缓存音频不存在")
+    src_path = (storage.CACHE_DIR / Path(asset["audio_file"]).name).resolve()
+    if storage.CACHE_DIR.resolve() not in src_path.parents or not src_path.exists():
+        raise HTTPException(status_code=404, detail="缓存音频文件不存在")
+
+    total_dur = float(asset.get("duration") or 0.0)
+    if total_dur <= 0:
+        total_dur = get_audio_duration(src_path)
+
+    win_len = max(30.0, min(180.0, float(body.window_sec or 120.0)))
+    win_start = max(0.0, min(float(body.start_sec or 0.0), max(0.0, total_dur - 2.0)))
+    win_end = min(total_dur, win_start + win_len)
+    actual_dur = max(1.0, win_end - win_start)
+
+    ffmpeg = ensure_ffmpeg()
+    with tempfile.TemporaryDirectory() as td:
+        # Encode 2-min window as 16kHz mono 32kbps MP3 (~480KB) for ultra-fast Groq upload
+        clip_mp3 = Path(td) / "win_asr.mp3"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-ss",
+            f"{win_start:.3f}",
+            "-i",
+            str(src_path),
+            "-t",
+            f"{actual_dur:.3f}",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "32k",
+            str(clip_mp3),
+        ]
+        proc = sp.run(cmd, capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0 or not clip_mp3.exists():
+            # Fallback to WAV if libmp3lame unavailable
+            clip_wav = Path(td) / "win_asr.wav"
+            trim_wav_segment(src_path, clip_wav, win_start, win_end, pad_sec=0.0)
+            target_file = clip_wav
+        else:
+            target_file = clip_mp3
+
+        res = groq_asr.transcribe_audio(target_file, api_key=groq_key, model=groq_model, language="en")
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("message", "Groq 窗口转写失败"))
+
+    new_sentences = _build_sentences_from_groq(res, offset_sec=win_start, total_duration=total_dur)
+    updated_asset = storage.merge_import_asset_segments(
+        asset_id=body.asset_id,
+        new_segments=new_sentences,
+        window_start=win_start,
+        window_end=win_end,
+        subtitle_source="groq_window",
+    )
+    if not updated_asset:
+        raise HTTPException(status_code=404, detail="缓存音频不存在")
+
+    return {
+        "ok": True,
+        "window_start": round(win_start, 2),
+        "window_end": round(win_end, 2),
+        "added_count": len(new_sentences),
+        "model": res.get("model", groq_model),
+        "asset": {"type": "asset", "cached": True, **updated_asset},
+    }
+
+
+@app.post("/api/import/recommend_clip")
+def import_recommend_clip(body: ImportRecommendClipRequest) -> dict[str, Any]:
+    asset = storage.get_import_asset(body.asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="缓存音频不存在")
+    segs = asset.get("segments") or []
+    if not segs:
+        raise HTTPException(status_code=400, detail="请先点击「识别 2 分钟逐字稿」后再让 AI 挑段。")
+    settings = storage.get_all_settings()
+    res = gemini_coach.recommend_best_clips(asset["title"], segs, settings)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "AI 挑段失败"))
+    return res
 
 
 @app.post("/api/import/transcribe_clip")

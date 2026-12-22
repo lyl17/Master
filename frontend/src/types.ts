@@ -85,6 +85,31 @@ export interface GuideLinkHint {
   label: string;
 }
 
+export interface LetterMark {
+  start: number;
+  end: number;
+  kind: "lp" | "ft" | "sil";
+  tip: string;
+}
+
+export interface PersonalAlertWord {
+  word: string;
+  word_idx: number;
+  start_sec: number;
+  end_sec: number;
+  ipa: string;
+}
+
+export interface PersonalAlertItem {
+  id: string;
+  star: boolean;
+  title: string;
+  words: PersonalAlertWord[];
+  fix: string;
+  self_check: string;
+  note?: string;
+}
+
 export interface GuideWord {
   idx: number;
   word: string;
@@ -99,6 +124,7 @@ export interface GuideWord {
   stress_level: "primary" | "secondary" | "weak" | "neutral";
   is_nucleus: boolean;
   link_after: GuideLinkHint | null;
+  letter_marks?: LetterMark[];
 }
 
 export interface GuideSparkPoint {
@@ -141,6 +167,7 @@ export interface StudyGuide {
   total_duration: number;
   words: GuideWord[];
   groups: GuideGroup[];
+  personal_alerts?: PersonalAlertItem[];
   ai_guide?: {
     ok: boolean;
     provider?: string;
@@ -438,4 +465,42 @@ export interface RecentImportAsset {
 export interface ImportBookmarksResponse {
   sources: SavedImportSource[];
   recent_assets: RecentImportAsset[];
+}
+
+export interface RecommendedClipPick {
+  start_idx: number;
+  end_idx: number;
+  start_sec: number;
+  end_sec: number;
+  duration: number;
+  title_tag: string;
+  reason: string;
+}
+
+export interface FullAudioReviewParsed {
+  overall_verdict?: string;
+  azure_blindspots?: { phrase: string; issue: string; fix: string }[];
+  personal_radar?: { target: string; status: string; note: string }[];
+  next_take_focus?: string;
+}
+
+export interface ProgressJudgeParsed {
+  verdict_level?: "improved" | "partial" | "flat";
+  headline?: string;
+  improved?: string[];
+  still_needs_work?: string[];
+  coach_next_step?: string;
+}
+
+export interface TransferChallengeParsed {
+  target_chunks?: { chunk: string; meaning_cn: string }[];
+  scenario_cn?: string;
+  sample_opener?: string;
+}
+
+export interface TransferEvalParsed {
+  transcript?: string;
+  chunk_feedback?: string;
+  pronunciation_carryover?: string;
+  more_native_version?: string;
 }

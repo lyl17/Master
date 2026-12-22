@@ -16,6 +16,390 @@ _STOP_FINAL = {"t", "d", "p", "b", "k", "g"}
 _VOWEL_INITIAL_CHARS = set("aeiou")
 _VOWEL_IPA_CHARS = set("iɪeɛæɑɒɔʊuʌəɜɚɝo")
 _STRONG_PUNCT = re.compile(r"[,.;:?!—–]+$")
+_SILENT_LETTER_WORDS: dict[str, tuple[int, int, str]] = {
+    "know": (0, 1, "词首 kn- 的 k 不发音"),
+    "knew": (0, 1, "词首 kn- 的 k 不发音"),
+    "known": (0, 1, "词首 kn- 的 k 不发音"),
+    "knowledge": (0, 1, "词首 kn- 的 k 不发音"),
+    "write": (0, 1, "词首 wr- 的 w 不发音"),
+    "written": (0, 1, "词首 wr- 的 w 不发音"),
+    "wrong": (0, 1, "词首 wr- 的 w 不发音"),
+    "could": (3, 4, "could 里的 l 不发音"),
+    "should": (4, 5, "should 里的 l 不发音"),
+    "would": (3, 4, "would 里的 l 不发音"),
+    "couldn't": (3, 4, "couldn't 里的 l 不发音"),
+    "shouldn't": (4, 5, "shouldn't 里的 l 不发音"),
+    "wouldn't": (3, 4, "wouldn't 里的 l 不发音"),
+    "hour": (0, 1, "hour 词首 h 不发音"),
+    "hours": (0, 1, "hours 词首 h 不发音"),
+    "honest": (0, 1, "honest 词首 h 不发音"),
+    "doubt": (3, 4, "doubt 里的 b 不发音"),
+    "subtle": (2, 3, "subtle 里的 b 不发音"),
+    "listen": (3, 4, "listen 里的 t 不发音"),
+    "often": (2, 3, "often 里的 t 常不发音"),
+    "castle": (3, 4, "castle 里的 t 不发音"),
+    "muscle": (3, 4, "muscle 里的 c 不发音"),
+    "wednesday": (2, 3, "Wednesday 第一个 d 不发音"),
+    "island": (2, 3, "island 里的 s 不发音"),
+    "answer": (3, 4, "answer 里的 w 不发音"),
+    "talk": (2, 3, "talk 里的 l 不发音"),
+    "walk": (2, 3, "walk 里的 l 不发音"),
+    "half": (2, 3, "half 里的 l 不发音"),
+    "calm": (2, 3, "calm 里的 l 不发音"),
+}
+_WEAK_H_WORDS = {"have", "has", "had", "he", "him", "his", "her", "here"}
+
+
+def _detect_word_letter_marks(
+    word: str,
+    ipa: str | None,
+    link_after: dict[str, str] | None,
+    prev_word: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """
+    Generate teacher-style letter-level red-pen marks for a single word:
+      - lp  (strikethrough): unreleased plosive (失去爆破)
+      - ft  (wavy underline): Flap T (美音闪音 /t̬/)
+      - sil (faded grey): silent letter or weak-h drop
+    """
+    marks: list[dict[str, Any]] = []
+    if not word:
+        return marks
+    low = word.lower()
+    base_low = re.sub(r"[^a-z']+", "", low)
+    clean_ipa = (ipa or "").replace("/", "")
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= m["start"] or s >= m["end"]) for m in marks)
+
+    # 1. Known silent letters (e.g. know, hours, doubt, could, listen)
+    if base_low in _SILENT_LETTER_WORDS:
+        s, e, tip = _SILENT_LETTER_WORDS[base_low]
+        if e <= len(word):
+            marks.append({"start": s, "end": e, "kind": "sil", "tip": tip})
+
+    # 2. Weak-h drop after a consonant-ending word with small gap (e.g. "what have", "is he", "been here")
+    if (
+        low in _WEAK_H_WORDS
+        and low.startswith("h")
+        and prev_word is not None
+        and (prev_word.get("gap_after_ms") is None or prev_word["gap_after_ms"] <= 140.0)
+        and not prev_word.get("punct")
+    ):
+        prev_ipa = re.sub(r"[ˈˌː/]", "", prev_word.get("ipa") or "")
+        if prev_ipa and prev_ipa[-1] not in _VOWEL_IPA_CHARS:
+            if not _overlaps(0, 1):
+                marks.append({"start": 0, "end": 1, "kind": "sil", "tip": f"弱读 h 消失：{prev_word['word']}‿{word} 连读时 h 常不发音"})
+
+    # 3. Cross-word boundary Flap T or Unreleased Stop on word-final letter
+    if link_after:
+        kind = link_after.get("kind")
+        if kind == "flap_t" and low[-1] in ("t", "d"):
+            s, e = len(word) - 1, len(word)
+            if not _overlaps(s, e):
+                marks.append({"start": s, "end": e, "kind": "ft", "tip": link_after.get("label", "Flap T 闪音")})
+        elif kind == "stop_unreleased" and low[-1] in _STOP_FINAL:
+            s, e = len(word) - 1, len(word)
+            if not _overlaps(s, e):
+                marks.append({"start": s, "end": e, "kind": "lp", "tip": link_after.get("label", "失去爆破：摆好口型不放气")})
+
+    # 4. Word-internal Flap T: vowel + (t|tt) + unstressed vowel (e.g. getting, water, better, little, later, matter, pretty, city)
+    # Guard: never mark if primary stress ˈ falls directly before this t (e.g. particular /pərˈtɪk/)
+    if "t" in low[1:-1]:
+        for m in re.finditer(r"(?<=[aeiouy])(tt|t)(?=[aeiouy])", low):
+            s, e = m.start(), m.end()
+            if _overlaps(s, e):
+                continue
+            # Skip if IPA shows primary stress right on this t (ˈt)
+            if "ˈt" in clean_ipa and clean_ipa.index("ˈt") > 0:
+                continue
+            # Skip -tion / -tial / -ture where t is /ʃ/ or /tʃ/
+            after_chunk = low[e:]
+            if after_chunk.startswith(("ion", "ial", "ian", "ious", "ure")):
+                continue
+            # Verify the following vowel is not clearly stressed (common unstressed endings: -ing, -er, -ed, -y, -le, -al, -en)
+            if re.match(r"^(ing|er|ers|ed|y|ie|ies|le|al|ic|ish|or|ar|en|el|on|es|a|o)\b", after_chunk):
+                marks.append({"start": s, "end": e, "kind": "ft", "tip": f"词内 Flap T：{word} 里的 {word[s:e]} 舌尖轻弹一下近似轻 d"})
+                break
+
+    # 5. Word-internal unreleased stop before another consonant (e.g. countless, football, output, laptop, doctor, actually)
+    for m in re.finditer(r"(?<=[aeiouynlr])([tdpkbg])(?=[bcdfghjklmnpqrstvwxz])", low):
+        s, e = m.start(), m.end()
+        if _overlaps(s, e):
+            continue
+        ch = m.group(1)
+        nxt = low[e]
+        # Skip digraphs/blends: th, tr, dr, pr, br, kr, gr, pl, bl, cl, gl, ph, gh, ck, ch, sh, ng
+        if (ch + nxt) in ("th", "tr", "dr", "pr", "br", "kr", "gr", "pl", "bl", "cl", "gl", "ph", "gh", "ck", "ch", "dg", "ts", "ds"):
+            continue
+        if nxt == ch:  # doubled letter like tt, dd, pp
+            continue
+        if s == 0:
+            continue
+        marks.append({"start": s, "end": e, "kind": "lp", "tip": f"词内失去爆破：{word} 里的 {word[s:e]} 舌位/唇位到位即停，不送气"})
+        break
+
+    marks.sort(key=lambda x: x["start"])
+    return marks
+
+
+def _build_personal_alerts(words_out: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Scan ONLY the words actually present in this clip and build targeted self-check cards:
+    - ⭐ User's top 3 recurring personal traps (R-coloring, /z/ vs /dz/, Light/Dark L)
+    - High-value General American vowel & consonant traps (including /ɪr/ -> tense /iːr/, w, th, v, /s/+stop, nasal plosion)
+    """
+    seen_by_cat: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def _add(cat: str, w: dict[str, Any]) -> None:
+        nw = _norm(w["word"])
+        if not nw:
+            return
+        bucket = seen_by_cat.setdefault(cat, {})
+        if nw not in bucket:
+            bucket[nw] = {
+                "word": w["word"],
+                "word_idx": w["idx"],
+                "start_sec": w["start_sec"],
+                "end_sec": w["end_sec"],
+                "ipa": w.get("ipa") or "",
+            }
+
+    for w in words_out:
+        nw = _norm(w["word"])
+        ipa = (w.get("ipa") or "").replace("/", "")
+        if not nw or not ipa:
+            continue
+        clean = re.sub(r"[ˈˌ]", "", ipa)
+
+        # ⭐ 1. R-colored vowels (including weak /ər/ like for, particular, hours, working, toward)
+        if re.search(r"(?:ər|ɜːr|ɑːr|ɔːr|ɪr|ɛr|ʊr|aʊər|aɪər)", clean):
+            _add("r_coloring", w)
+
+        # ⭐ 2. /z/ vs /dz/ (flag true /z/ words, and track /dz/ exceptions separately!)
+        if "dz" in clean:
+            _add("dz_valid", w)
+        elif "z" in clean and "dʒ" not in clean.replace("dʒ", ""):
+            # True /z/ sound (not just part of /dʒ/)
+            if re.search(r"z", clean.replace("dʒ", "")):
+                _add("z_not_dz", w)
+
+        # ⭐ 3. Light L (before vowel) vs Dark L (after vowel / coda)
+        if "l" in clean:
+            if re.search(r"l(?=[iɪeɛæɑɔoʊuʌə])", clean):
+                _add("light_l", w)
+            if re.search(r"l(?![iɪeɛæɑɔoʊuʌə])", clean):
+                _add("dark_l", w)
+
+        # ⭐ 4. Diphthong /aɪ/ (user's personal focus: open /a/ -> glide /ɪ/, avoid flat Chinese "爱")
+        if "aɪ" in clean:
+            _add("ai_diphthong", w)
+
+        # 5. Other diphthongs /eɪ/ /oʊ/ /aʊ/ glide movement
+        if any(d in clean for d in ("eɪ", "oʊ", "aʊ")) and nw not in ("so", "no", "go", "how", "now", "out"):
+            _add("diphthongs_glide", w)
+
+        # 6. American /ɪr/ -> tense /iːr/ (here, near, clear, year, weird, period, experience, serious)
+        if "ɪr" in clean or re.search(r"iː?r", clean):
+            if "ɪr" in clean or nw in ("here", "near", "clear", "year", "years", "weird", "fear", "hear", "dear", "career", "experience", "period", "serious", "real", "really"):
+                _add("ir_tense", w)
+
+        # 7. Open-mouth /æ/ vs narrow /ɛ/ (happening, maddening, landing, matter, bad, man)
+        if "æ" in clean and nw not in ("and", "at", "as", "an", "am", "that", "have", "has", "had", "can"):
+            _add("ae_open", w)
+
+        # 8. Lax short /ɪ/ vs tense /iː/
+        if "ɪ" in clean and "aɪ" not in clean and "eɪ" not in clean and "ɔɪ" not in clean and nw not in ("in", "is", "it", "if", "it's"):
+            _add("short_i_lax", w)
+
+        # 9. Lax short /ʊ/ vs long /uː/ (good, could, would, should, look, book, full, put)
+        if "ʊ" in clean and "aʊ" not in clean and "oʊ" not in clean:
+            _add("short_u_lax", w)
+
+        # 10. Velar nasal /ŋ/ vs /n/ (getting, working, finding, landing, something, everything)
+        if "ŋ" in clean:
+            _add("ng_velar", w)
+
+        # 11. w / wh lip rounding
+        if clean.startswith("w") and nw not in ("was", "with", "we"):
+            _add("w_round", w)
+
+        # 12. th (/θ/ /ð/) tongue tip between teeth
+        if ("θ" in clean or "ð" in clean) and nw not in ("the", "that", "this", "they", "them"):
+            _add("th_tongue", w)
+
+        # 13. v upper teeth on lower lip
+        if "v" in clean and nw not in ("of",):
+            _add("v_bite", w)
+
+        # 14. Unaspirated stop after /s/ (spent, stand, speak, school, struggling, start, stop)
+        if re.search(r"^s[ptk]", clean):
+            _add("s_unaspirated", w)
+
+        # 15. Nasal plosion /t.ən/ /d.ən/ (maddening, certain, button, written, important, didn't, couldn't)
+        if re.search(r"[td]ən", clean) or nw in ("didn't", "couldn't", "wouldn't", "shouldn't", "button", "written", "certain", "maddening", "important"):
+            _add("nasal_plosion", w)
+
+        # 16. Word-final voiced consonant devoicing (job, love, need, find, live, have)
+        if re.search(r"[bdɡv]$", clean) and nw not in ("and", "had", "did", "could", "would", "should", "have", "of"):
+            _add("final_voiced", w)
+
+        # 17. Word-final stop epenthesis (adding extra /ə/ like "梅克/伊特/道特")
+        if re.search(r"[ptk]$", clean) and nw not in ("it", "at", "out", "up", "not", "but", "that", "what", "get", "got"):
+            _add("final_stop_clean", w)
+
+    catalog = [
+        (
+            "r_coloring",
+            True,
+            "⭐ R 化元音卷舌到底",
+            "元音一发出舌尖就向后卷起悬空（不碰上颚），保持卷着直到音节结束；弱读的 /ər/（如 for）也要轻轻卷，别吞掉 r。",
+            "🎙 录完听结尾别像中文“打/佛”；🪞 读完停住，舌尖应卷起悬空。",
+        ),
+        (
+            "z_not_dz",
+            True,
+            "⭐ /z/ 保持纯摩擦，别读成 /dz/",
+            "舌尖靠近上齿龈但不碰、留缝持续摩擦并振动声带（先拉长 ssss，舌头不动打开声带变成 zzzz）。",
+            "✋ 摸喉结持续震动 2 秒；开头有“舌尖顶一下”的感觉就是读成了 dz。",
+        ),
+        (
+            "dark_l",
+            True,
+            "⭐ 词尾 Dark L 别读成“欧”或丢掉",
+            "舌后抬起发闷，最后舌尖一定要轻顶上齿龈收尾，不能只靠嘴唇收圆发“欧”。",
+            "🪞 读完保持嘴型，舌尖应贴在上门牙后的硬坎上。",
+        ),
+        (
+            "light_l",
+            True,
+            "⭐ 元音前 Light L 舌尖顶实",
+            "舌尖结实顶住上齿龈（上门牙后硬坎），气流从舌两侧出，停一下再放开滑入元音，别扫一下就过或读成 n。",
+            "👃 捏住鼻子照样能发出来才是 l；发不出来就是读成了 n。",
+        ),
+        (
+            "ai_diphthong",
+            True,
+            "⭐ 双元音 /aɪ/ 开口度做满再滑向 /ɪ/",
+            "起点 /a/ 下巴必须明显往下张开（别读成中文扁平、挤在一起的“爱”），然后下巴自然上抬流畅滑向 /ɪ/，保证滑音动程和饱满时长。",
+            "🪞 照镜子看发开头瞬间下巴明显下掉、嘴张开，再慢慢收拢；🎙 对比原声听元音是否够饱满。",
+        ),
+        (
+            "ir_tense",
+            False,
+            "美音 /ɪr/ 实际偏紧长 /iːr/",
+            "美音里 ir / ear / eer 组合（如 here / clear / experience）前面的短 /ɪ/ 实际发得非常接近紧长 /iː/ 再顺滑卷舌 /r/（接近“衣儿”而非松短的“一儿”）。",
+            "🪞 嘴角先略微向两边拉开、舌面抬高发紧，再向后卷舌过渡到 r。",
+        ),
+        (
+            "diphthongs_glide",
+            False,
+            "双元音 /eɪ/ /oʊ/ /aʊ/ 滑到位，别读成单元音",
+            "/eɪ/ 从“诶”滑向“衣”；/oʊ/ 嘴唇从半圆收成更紧的小圆；/aʊ/ 大开口 /a/ 滑向撅嘴收圆 /ʊ/，嘴型必须有明显的动态变化。",
+            "🪞 照镜子看发 /oʊ/ 和 /aʊ/ 时嘴唇必须越来越圆，不能从头到尾定格一个口型。",
+        ),
+        (
+            "ae_open",
+            False,
+            "大口音 /æ/ 别偷懒读成窄 /ɛ/",
+            "下巴明显往下拉，上下牙之间大约能竖塞两根手指，嘴角略向两边撑开，舌尖抵下齿背。",
+            "🪞 镜子里能看到明显的张口度，对比 bed (/ɛ/) ↔ bad (/æ/) 的下巴位置差。",
+        ),
+        (
+            "short_i_lax",
+            False,
+            "短松 /ɪ/ 别咧嘴读成长 /iː/",
+            "嘴角完全放松不向两边拉，声音短促松垮，听感介于“衣”和“呃”之间，别发成中文“一”。",
+            "🪞 发 /ɪ/ 时嘴角完全不往两边扯；🎙 录完听是否足够短松。",
+        ),
+        (
+            "short_u_lax",
+            False,
+            "短松 /ʊ/ 放松靠向央元音 /ə/，别撅嘴读成 /uː/",
+            "美音里短松 /ʊ/（如 good / could / would / look / book）非常放松，可以直接朝中央元音 /ə/ 的位置去发，嘴唇几乎不用刻意撅圆，千万别读成紧长“乌”。",
+            "🪞 照镜子看嘴唇完全放松、不向前嘟起；🎙 录完对比 good 和 goose，元音应明显短松偏央。",
+        ),
+        (
+            "ng_velar",
+            False,
+            "后鼻音 /ŋ/ 舌尖放平、结尾不蹦 /ɡ/",
+            "发 -ing / -ng 时舌尖放平不碰上齿龈，舌后部抬起抵住软腭让气流从鼻腔出，收尾直接停住不要多加“哥”。",
+            "🪞 镜子里看结尾时舌尖稳稳待在下方；顶到上门牙后就是读成了 /n/。",
+        ),
+        (
+            "nasal_plosion",
+            False,
+            "鼻腔除阻 /tən/ /dən/",
+            "发 t/d 时舌尖顶住上齿龈不放开，气流直接从鼻腔冲出成 n，中间不要多垫一个饱满的“腾/登”。",
+            "👃 舌尖顶住时捏住鼻子会立刻憋住出不来气。",
+        ),
+        (
+            "s_unaspirated",
+            False,
+            "/s/ 后 p/t/k 不送气",
+            "紧跟在 s 后的清塞音（如 spent / stand / speak）不要猛喷气，听感更接近轻柔的 b/d/g。",
+            "🧻 手背或纸巾放嘴前 5 cm，读该词时几乎感觉不到强气流。",
+        ),
+        (
+            "w_round",
+            False,
+            "w / wh 先撅嘴成小圆孔",
+            "发音前先把双唇向前撅成小圆孔（像吹蜡烛），再迅速张开滑向后面的元音，别咧嘴读成“哇/我”。",
+            "🪞 照镜子看发 w 的瞬间嘴唇必须向前突出，嘴角不往两边拉。",
+        ),
+        (
+            "th_tongue",
+            False,
+            "th 露舌尖轻咬摩擦",
+            "舌尖轻放在上下齿之间，气流从舌齿缝出（/ð/ 震动声带，/θ/ 只出气不震），别缩回去读成 s/z/d。",
+            "🪞 镜子里能看到一点舌尖；✋ 摸喉结区分清浊。",
+        ),
+        (
+            "v_bite",
+            False,
+            "v 上齿轻搭下唇内侧",
+            "上齿轻碰下唇内侧摩擦并振动声带，千万别像中文“我”那样撅嘴圆唇读成 w。",
+            "🪞 看到上齿碰下唇；✋ 喉结有持续震动。",
+        ),
+        (
+            "final_voiced",
+            False,
+            "词尾浊辅音别清化、前面元音略拉长",
+            "以 /b d ɡ v/ 结尾的词，前面的元音要稍微拉长一点，结尾声带保持轻轻振动，别读成硬邦邦的 /p t k f/。",
+            "✋ 手指摸喉结，结尾能感觉到轻微余震，不要收得过短过急。",
+        ),
+        (
+            "final_stop_clean",
+            False,
+            "词尾辅音后别多加中文“特/克/普”",
+            "以 /p t k/ 结尾的词，舌位或唇位做完轻轻放气或停住即可，千万不要顺嘴再张嘴吐出一个元音 /ə/。",
+            "🎙 录音回听：单音节词不能听起来变成两个音节，结尾嘴型不再张开。",
+        ),
+    ]
+
+    alerts: list[dict[str, Any]] = []
+    dz_valid = list(seen_by_cat.get("dz_valid", {}).values())[:4]
+
+    for key, is_star, title, fix, check in catalog:
+        items = list(seen_by_cat.get(key, {}).values())
+        if not items:
+            continue
+        entry: dict[str, Any] = {
+            "id": key,
+            "star": is_star,
+            "title": title,
+            "words": items[:6],
+            "fix": fix,
+            "self_check": check,
+        }
+        if key == "z_not_dz" and dz_valid:
+            entry["note"] = f"例外：{', '.join(x['word'] for x in dz_valid)} 拼写自带 d，读 /dz/ 是对的，不用去掉 d。"
+        alerts.append(entry)
+
+    # Return all ⭐ alerts first, followed by up to 8 matched Chinese-learner alerts (frontend collapses overflow cleanly)
+    star_alerts = [a for a in alerts if a["star"]]
+    other_alerts = [a for a in alerts if not a["star"]][:8]
+    return star_alerts + other_alerts
 
 
 def _norm(word: str) -> str:
@@ -325,6 +709,11 @@ def build_deterministic_guide(
             link = None
         words_out[i]["link_after"] = link
 
+    # Detect teacher-style letter-level red-pen marks (失去爆破删除线 / Flap T 波浪线 / 不发音字母淡灰)
+    for i, w in enumerate(words_out):
+        prev_w = words_out[i - 1] if i > 0 else None
+        w["letter_marks"] = _detect_word_letter_marks(w["word"], w.get("ipa"), w.get("link_after"), prev_w)
+
     # Segment into natural Thought Groups using real pauses + punctuation + max length
     groups_raw: list[list[int]] = []
     cur: list[int] = []
@@ -433,13 +822,16 @@ def build_deterministic_guide(
             }
         )
 
+    personal_alerts = _build_personal_alerts(words_out)
+
     return {
-        "version": 1,
+        "version": 2,
         "source_mode": source_mode,
         "has_timing": has_timing,
         "total_duration": total_duration,
         "words": words_out,
         "groups": groups_out,
+        "personal_alerts": personal_alerts,
         "ai_guide": None,
     }
 
@@ -481,11 +873,18 @@ def generate_ai_reading_guide(
 {json.dumps(compact_groups, ensure_ascii=False, indent=2)}
 ```
 
-### 要求：
-1. 明确区分 **「原声里确实这样读」** 和 **「一般美音规则提醒」**，不要瞎编原声里不存在的缩读。
-2. 禁止堆砌纯语言学黑话（用“停住不爆破”“轻弹成 d”“带过”等大白话）。
-3. 如果原声里有自然思考填充词（如 `and uh`、`um`），请明确标注「不用刻意模仿」。
-4. 严格只输出一个 ```json 代码块，格式如下：
+### 要求（请严格遵守）：
+1. **只用本段原稿里实际出现的词举例**，禁止生造段外无关例词（如不要拿段外词对比）。
+2. 明确区分 **「原声里确实这样读」** 和 **「一般美音规则提醒」**，不要瞎编原声里不存在的缩读。
+3. **重点盯防学习者的 4 大高频弱点**（如本段出现对应词，请在 `key_traps` 或 `focus_words` 里点出来）：
+   - ⭐ 元音后 R 化不卷舌（含弱读 `/ər/` 如 `for`，以及美音 `/ɪr/` 实际偏紧长 `/iːr/`）
+   - ⭐ `/z/` 容易读成 `/dz/`（但拼写自带 d 如 `words/needs` 读 `/dz/` 是对的）
+   - ⭐ Light L 舌尖不到位 / Dark L 读成“欧”或丢掉
+   - ⭐ 双元音 `/aɪ/` 开口度与滑音不够（以及 `/eɪ/ /oʊ/ /aʊ/` 滑音到位、`/æ/` 张口度、短松 `/ʊ/` 放松偏央元音 `/ə/` 不撅嘴）
+4. 音标严格使用剑桥美音规范：卷舌元音用 `ər / ɜːr / ɑːr / ɔːr`（不用 `ɚ / ɝ`），Flap T 用 `/t̬/`（不用 `ɾ`）。
+5. 禁止堆砌纯语言学黑话，用可感知的口腔动作大白话（如“停住不爆破”“轻弹成 d”“舌尖顶住上齿龈”“捏鼻子自查”）。
+6. 如果原声里有自然思考填充词（如 `and uh`、`um`），请明确标注「不用刻意模仿」。
+7. 严格只输出一个 ```json 代码块，格式如下：
 ```json
 {{
   "overall_feel": "一句话概括原声的整体语气、语速和起伏特征",
