@@ -319,8 +319,14 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ values }),
     }),
-  testConnection: (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan") =>
-    req<{ ok: boolean; message: string; notebooks?: { id: string; name: string; closed: boolean }[] }>(
+  testConnection: (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan" | "search" | "tts_sentence") =>
+    req<{
+      ok: boolean;
+      message: string;
+      notebooks?: { id: string; name: string; closed: boolean }[];
+      audio_url?: string;
+      voice?: string;
+    }>(
       "/api/settings/test",
       {
         method: "POST",

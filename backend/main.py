@@ -46,7 +46,9 @@ from backend.core.study_guide import (
     generate_ai_reading_guide,
 )
 from backend.db import storage
-from backend.plugins import azure_eval, azure_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
+from backend.plugins import article_search, azure_eval, azure_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
+from backend.topics import service as topic_service
+from backend.topics.router import router as topics_router
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT_DIR / ".env")
@@ -64,7 +66,7 @@ app.add_middleware(
     allow_origins=LOCAL_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["Content-Type", "Authorization", "Idempotency-Key", "If-Match"],
 )
 
 
@@ -601,7 +603,8 @@ def refresh_material_guide(material_id: int, body: GuideRefreshRequest | None = 
     )
     if with_ai:
         settings = storage.get_all_settings()
-        if settings.get("gemini_api_key"):
+        # R06 fix: never send reference audio/text to Gemini for background guide unless external consent is granted!
+        if settings.get("gemini_api_key") and topic_service.has_external_consent(settings, "llm"):
             ai_res = generate_ai_reading_guide(
                 wav_path=ref_p,
                 title=mat["title"],
@@ -951,115 +954,187 @@ def compare_recording(
     start_sec: float = Form(-1.0),
     end_sec: float = Form(-1.0),
     audio_file: str = Form(""),
+    unit_id: str = Form(""),
+    drill_id: str = Form(""),
+    attempt_id: str = Form(""),
     audio: UploadFile | None = File(None),
 ) -> dict[str, Any]:
-    mat = storage.get_material(material_id)
-    if not mat:
-        raise HTTPException(status_code=404, detail="所选参考材料不存在")
+    # R04 fix: topic mode MUST validate ownership + atomically reserve attempt_id BEFORE processing audio/Azure!
+    topic_mode = bool(unit_id or drill_id)
+    attempt_reserved = False
+    if topic_mode:
+        if not (unit_id and drill_id):
+            raise HTTPException(status_code=400, detail="主题模式对比需要同时提供 unit_id 与 drill_id")
+        if not attempt_id:
+            raise HTTPException(status_code=400, detail="主题模式对比必须提供 attempt_id")
+        from backend.db import topics as topics_db
+        u_check = topics_db.get_unit(unit_id)
+        if not u_check:
+            raise HTTPException(status_code=404, detail="主题单元不存在")
+        drills = (u_check.get("snapshot") or {}).get("drills") or []
+        if not any(d.get("id") == drill_id and int(d.get("material_id", -1)) == int(material_id) for d in drills):
+            raise HTTPException(status_code=400, detail="该材料不属于当前主题精修任务")
 
-    ref_wav = storage.AUDIO_DIR / mat["ref_audio_file"]
-    if not ref_wav.exists():
-        raise HTTPException(status_code=404, detail="参考音频文件丢失")
+        res_state, existing_sid = topic_service.reserve_compare_attempt(
+            attempt_id=attempt_id,
+            unit_id=unit_id,
+            drill_id=drill_id,
+            material_id=material_id,
+        )
+        if res_state == "conflict":
+            raise HTTPException(status_code=409, detail="相同的 attempt_id 被用于不同的主题或材料，请重新提交")
+        if res_state == "in_progress":
+            raise HTTPException(status_code=409, detail="相同的对比请求正在处理中，请稍候刷新")
+        if res_state == "hit" and existing_sid is not None:
+            existing_sess = storage.get_session(existing_sid)
+            if existing_sess:
+                return existing_sess
+        attempt_reserved = True
 
-    src_tmp_to_clean: Path | None = None
-    if audio_file:
-        src_path = storage.AUDIO_DIR / Path(audio_file).name
-        if not src_path.exists():
-            raise HTTPException(status_code=404, detail="待对比的临时录音不存在，请重新上传")
-        if src_path.name.startswith("tmp_"):
-            src_tmp_to_clean = src_path
-        user_wav_name = f"usr_{uuid.uuid4().hex[:10]}.wav"
-        user_wav = storage.AUDIO_DIR / user_wav_name
-        if start_sec >= 0 and end_sec > start_sec:
-            trim_wav_segment(src_path, user_wav, start_sec, end_sec, pad_sec=0.0)
-        else:
-            shutil.copy2(src_path, user_wav)
-        user_dur = get_audio_duration(user_wav)
-    elif audio is not None:
-        try:
-            raw_wav_name, raw_dur = _save_upload_as_wav(audio, prefix="usr")
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        raw_wav = storage.AUDIO_DIR / raw_wav_name
-        if start_sec >= 0 and end_sec > start_sec:
+    user_wav: Path | None = None
+    try:
+        mat = storage.get_material(material_id)
+        if not mat:
+            raise HTTPException(status_code=404, detail="所选参考材料不存在")
+
+        ref_wav = storage.AUDIO_DIR / mat["ref_audio_file"]
+        if not ref_wav.exists():
+            raise HTTPException(status_code=404, detail="参考音频文件丢失")
+
+        src_tmp_to_clean: Path | None = None
+        if audio_file:
+            src_path = storage.AUDIO_DIR / Path(audio_file).name
+            if not src_path.exists():
+                raise HTTPException(status_code=404, detail="待对比的临时录音不存在，请重新上传")
+            if src_path.name.startswith("tmp_"):
+                src_tmp_to_clean = src_path
             user_wav_name = f"usr_{uuid.uuid4().hex[:10]}.wav"
             user_wav = storage.AUDIO_DIR / user_wav_name
-            trim_wav_segment(raw_wav, user_wav, start_sec, end_sec, pad_sec=0.0)
-            raw_wav.unlink(missing_ok=True)
+            if start_sec >= 0 and end_sec > start_sec:
+                trim_wav_segment(src_path, user_wav, start_sec, end_sec, pad_sec=0.0)
+            else:
+                shutil.copy2(src_path, user_wav)
             user_dur = get_audio_duration(user_wav)
+        elif audio is not None:
+            try:
+                raw_wav_name, raw_dur = _save_upload_as_wav(audio, prefix="usr")
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            raw_wav = storage.AUDIO_DIR / raw_wav_name
+            if start_sec >= 0 and end_sec > start_sec:
+                user_wav_name = f"usr_{uuid.uuid4().hex[:10]}.wav"
+                user_wav = storage.AUDIO_DIR / user_wav_name
+                trim_wav_segment(raw_wav, user_wav, start_sec, end_sec, pad_sec=0.0)
+                raw_wav.unlink(missing_ok=True)
+                user_dur = get_audio_duration(user_wav)
+            else:
+                user_wav_name = raw_wav_name
+                user_wav = raw_wav
+                user_dur = raw_dur
         else:
-            user_wav_name = raw_wav_name
-            user_wav = raw_wav
-            user_dur = raw_dur
-    else:
-        raise HTTPException(status_code=400, detail="请先录制或上传模仿音频")
+            raise HTTPException(status_code=400, detail="请先录制或上传模仿音频")
 
-    # 1. Local quality validation + prosody analysis + unrounded [0.65x, 1.50x] circuit breaker
-    prosody = analyze_dual_tracks(ref_wav, user_wav)
-    summary = prosody["summary"]
-    comparable = bool(summary.get("can_compare_global", True))
+        # 1. Local quality validation + prosody analysis + unrounded [0.65x, 1.50x] circuit breaker
+        prosody = analyze_dual_tracks(ref_wav, user_wav)
+        summary = prosody["summary"]
+        comparable = bool(summary.get("can_compare_global", True))
 
-    # 2. Optional Azure Speech ONLY when audio quality & duration ratio are comparable!
-    settings = storage.get_all_settings()
-    azure_result: dict[str, Any] | None = None
-    word_alignment: list[dict[str, Any]] = []
-    word_prosody_issues: list[dict[str, Any]] = []
+        # 2. Optional Azure Speech ONLY when audio quality & duration ratio are comparable!
+        settings = storage.get_all_settings()
+        azure_result: dict[str, Any] | None = None
+        word_alignment: list[dict[str, Any]] = []
+        word_prosody_issues: list[dict[str, Any]] = []
 
-    azure_ready = bool(settings.get("azure_speech_key") and settings.get("azure_speech_region"))
-    if not comparable:
-        azure_result = {
-            "enabled": False,
-            "reason": summary.get("duration_warning") or "音频不可比，已自动跳过云端评估以避免误诊与额度浪费。",
-        }
-    elif use_azure and azure_ready:
-        if not mat.get("ref_words") and mat.get("transcript", "").strip():
-            mat = _analyze_and_cache_reference(material_id)
+        azure_ready = bool(settings.get("azure_speech_key") and settings.get("azure_speech_region"))
+        if not comparable:
+            azure_result = {
+                "enabled": False,
+                "reason": summary.get("duration_warning") or "音频不可比，已自动跳过云端评估以避免误诊与额度浪费。",
+            }
+        elif use_azure and azure_ready:
+            if not mat.get("ref_words") and mat.get("transcript", "").strip():
+                mat = _analyze_and_cache_reference(material_id)
 
-        azure_result = azure_eval.evaluate_pronunciation(
-            wav_path=user_wav,
-            reference_text=mat["transcript"],
-            speech_key=settings["azure_speech_key"],
-            speech_region=settings["azure_speech_region"],
+            azure_result = azure_eval.evaluate_pronunciation(
+                wav_path=user_wav,
+                reference_text=mat["transcript"],
+                speech_key=settings["azure_speech_key"],
+                speech_region=settings["azure_speech_region"],
+            )
+
+            if azure_result.get("enabled") and azure_result.get("words") and mat.get("ref_words"):
+                user_words = extract_word_prosody_features(user_wav, azure_result["words"])
+                word_alignment, word_prosody_issues = align_and_diagnose_word_prosody(
+                    mat["ref_words"], user_words
+                )
+        elif use_azure:
+            azure_result = {
+                "enabled": False,
+                "reason": "未配置 Azure Speech Key，当前为纯本地韵律对比模式。",
+            }
+
+        # Return all actionable issues (up to 30), with top 5 diverse items marked is_focus=True
+        top_issues = filter_top_issues(
+            prosody_issues=prosody["prosody_issues"],
+            azure_result=azure_result,
+            word_alignment=word_alignment,
+            word_prosody_issues=word_prosody_issues,
+            ref_azure=mat.get("ref_azure"),
+            prosody_summary=summary,
+            top_k=30,
+            focus_k=5,
         )
 
-        if azure_result.get("enabled") and azure_result.get("words") and mat.get("ref_words"):
-            user_words = extract_word_prosody_features(user_wav, azure_result["words"])
-            word_alignment, word_prosody_issues = align_and_diagnose_word_prosody(
-                mat["ref_words"], user_words
+        if unit_id and drill_id:
+            conn = storage.get_conn()
+            try:
+                session = storage.create_session_in_conn(
+                    conn=conn,
+                    material_id=material_id,
+                    user_audio_file=user_wav_name,
+                    user_duration=user_dur,
+                    prosody=prosody,
+                    azure=azure_result,
+                    top_issues=top_issues,
+                    word_alignment=word_alignment,
+                )
+                topic_service.attach_compare_session_in_conn(
+                    conn=conn,
+                    unit_id=unit_id,
+                    drill_id=drill_id,
+                    material_id=material_id,
+                    attempt_id=attempt_id,
+                    session_id=int(session["id"]),
+                )
+                conn.commit()
+                attempt_reserved = False
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        else:
+            session = storage.create_session(
+                material_id=material_id,
+                user_audio_file=user_wav_name,
+                user_duration=user_dur,
+                prosody=prosody,
+                azure=azure_result,
+                top_issues=top_issues,
+                word_alignment=word_alignment,
             )
-    elif use_azure:
-        azure_result = {
-            "enabled": False,
-            "reason": "未配置 Azure Speech Key，当前为纯本地韵律对比模式。",
-        }
 
-    # Return all actionable issues (up to 30), with top 5 diverse items marked is_focus=True
-    top_issues = filter_top_issues(
-        prosody_issues=prosody["prosody_issues"],
-        azure_result=azure_result,
-        word_alignment=word_alignment,
-        word_prosody_issues=word_prosody_issues,
-        ref_azure=mat.get("ref_azure"),
-        prosody_summary=summary,
-        top_k=30,
-        focus_k=5,
-    )
+        # Clean up temporary detect-segments file once persisted
+        if src_tmp_to_clean is not None and src_tmp_to_clean.exists():
+            src_tmp_to_clean.unlink(missing_ok=True)
 
-    session = storage.create_session(
-        material_id=material_id,
-        user_audio_file=user_wav_name,
-        user_duration=user_dur,
-        prosody=prosody,
-        azure=azure_result,
-        top_issues=top_issues,
-        word_alignment=word_alignment,
-    )
-
-    # Clean up temporary detect-segments file once persisted
-    if src_tmp_to_clean is not None and src_tmp_to_clean.exists():
-        src_tmp_to_clean.unlink(missing_ok=True)
-
-    return session
+        return session
+    except Exception:
+        if attempt_reserved:
+            topic_service.release_compare_attempt(attempt_id)
+        if user_wav is not None and user_wav.exists():
+            user_wav.unlink(missing_ok=True)
+        raise
 
 
 @app.patch("/api/sessions/{session_id}")
@@ -1703,6 +1778,26 @@ def test_connection(body: TestConnectionRequest) -> dict[str, Any]:
             settings.get("siyuan_url", ""),
             settings.get("siyuan_token", ""),
         )
+    if p == "search":
+        return article_search.test_search_connection(settings)
+    if p == "tts_sentence":
+        voice = settings.get("tts_voice") or azure_tts.DEFAULT_VOICE
+        res = azure_tts.synthesize_sentence(
+            text="I find myself checking every line twice before I ship a change.",
+            speech_key=settings.get("azure_speech_key", ""),
+            speech_region=settings.get("azure_speech_region", ""),
+            output_dir=storage.AUDIO_DIR,
+            voice=voice,
+            rate=1.0,
+        )
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "message": f"美音整句示范合成成功（{res['voice']}，{res['duration_sec']}s）",
+                "audio_url": f"/api/audio/{res['filename']}",
+                "voice": res["voice"],
+            }
+        return {"ok": False, "message": res.get("message", "整句合成失败")}
     raise HTTPException(status_code=400, detail=f"未知插件类型: {body.provider}")
 
 
@@ -2320,6 +2415,10 @@ def api_coach_voice_demo(body: VoiceCoachDemoRequest) -> dict[str, Any]:
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("message") or "语音示范生成失败")
     return res
+
+
+# ---- Register Master V2 Topics & Expressions Router BEFORE SPA fallback ----
+app.include_router(topics_router)
 
 
 # ---- Serve built frontend statically for fast single-process daily usage ----

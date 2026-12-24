@@ -16,6 +16,7 @@ import {
   Square,
   BookOpenCheck,
   Check,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -225,6 +226,26 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
   const [showAllAlerts, setShowAllAlerts] = useState<boolean>(false);
   const [dictMode, setDictMode] = useState<boolean>(false);
   const [dictTarget, setDictTarget] = useState<WordPopoverTarget | null>(null);
+  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState<boolean>(false);
+  const settingsDrawerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!settingsDrawerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (settingsDrawerRef.current && !settingsDrawerRef.current.contains(e.target as Node)) {
+        setSettingsDrawerOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSettingsDrawerOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [settingsDrawerOpen]);
 
   // Sentence / thought-group range drill state
   const [drillEndGroupIdx, setDrillEndGroupIdx] = useState<number | null>(null);
@@ -410,35 +431,6 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                 <Play className="h-2.5 w-2.5" />
                 再听
               </button>
-              {drillHi !== null && drillHi < guide.groups.length - 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextHi = Math.min(guide.groups.length - 1, drillHi + 1);
-                    setDrillEndGroupIdx(nextHi);
-                    setDrillResult(null);
-                    if (onPlayRange) {
-                      onPlayRange(
-                        Math.max(0, drillStartSec - 0.08),
-                        guide.groups[nextHi].end_sec + 0.12,
-                        "drill-range-play"
-                      );
-                    }
-                  }}
-                  title="把下一个意群也合并进来一起练（或 Shift+点击任意意群）"
-                  className="inline-flex items-center rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-sky-300 hover:text-sky-700"
-                >
-                  + 扩选下组
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onEchoGroup(activeGroup)}
-                className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 font-medium text-slate-700 hover:bg-sky-100"
-              >
-                <Headphones className="h-2.5 w-2.5" />
-                Echo
-              </button>
               {materialId && (
                 <button
                   type="button"
@@ -453,109 +445,178 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                   }`}
                 >
                   <Mic className="h-3 w-3" />
-                  {drillOpen ? "收起单句对比" : "练这句对比"}
+                  {drillOpen ? "收起精练" : "练这句"}
                 </button>
               )}
             </div>
           ) : guide.has_timing ? (
             <span className="hidden text-xs text-slate-500 sm:inline">
-              {dictMode ? "查词模式：单击单词查释义与美音" : "单击听意群 · 双击查单词释义与美音"}
+              {dictMode ? "查词模式：单击查词" : "单击听意群 · 双击查词"}
             </span>
           ) : null}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {guide.groups.length > 0 && (
-            <div className="studio-segments">
-              {(
-                [
-                  ["full", "完整"],
-                  ["stress_only", "只看重读"],
-                  ["blind", "盲听"],
-                ] as [GuideDisplayMode, string][]
-              ).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => setDisplayMode(mode)}
-                  aria-pressed={displayMode === mode}
-                  className="text-slate-500 hover:text-slate-900"
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
-          {guide.groups.length > 0 && (
-            <div className="studio-segments" title="音标显示范围">
-              {(
-                [
-                  ["key", "核心音标"],
-                  ["all", "全音标"],
-                  ["off", "隐音标"],
-                ] as [IpaDisplayMode, string][]
-              ).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => handleSelectIpaMode(mode)}
-                  aria-pressed={effectiveIpaMode === mode}
-                  className="text-slate-500 hover:text-slate-900"
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
-          {guide.groups.length > 0 && (
+
+        {/* Single clean settings/display drawer trigger */}
+        <div ref={settingsDrawerRef} className="relative flex items-center gap-1.5">
+          {dictMode && (
             <button
               type="button"
-              aria-pressed={dictMode}
               onClick={() => {
-                setDictMode((v) => !v);
+                setDictMode(false);
                 setDictTarget(null);
               }}
-              title="开启后单击任意单词直接查词；关闭时单击听意群、双击查词"
-              className="studio-action aria-pressed:bg-blue-50 aria-pressed:text-blue-700"
+              className="rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 ring-1 ring-blue-200 hover:bg-blue-100"
+              title="点击退出查词模式"
             >
-              查词模式
+              查词中 ×
             </button>
           )}
-          {guide.groups.length > 0 && (
+          {displayMode !== "full" && (
             <button
               type="button"
-              aria-pressed={showRedPen}
-              onClick={() => setShowRedPen((v) => !v)}
-              title="显示/隐藏老师同款字母级红笔批注（失去爆破删除线 / Flap T 波浪线 / 不发音淡灰）"
-              className="studio-action aria-pressed:bg-rose-50 aria-pressed:text-rose-700"
+              onClick={() => setDisplayMode("full")}
+              className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200"
+              title="点击恢复完整文本"
             >
-              红笔批注
+              {displayMode === "stress_only" ? "只看重读 ×" : "盲听 ×"}
             </button>
+          )}
+          {aiLoading && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-violet-700">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              导读生成中…
+            </span>
           )}
           <button
             type="button"
-            title="重算本地总谱" aria-label="重算"
-            disabled={loading}
-            onClick={onRefreshLocal}
-            className="studio-action"
+            aria-expanded={settingsDrawerOpen}
+            onClick={() => setSettingsDrawerOpen((v) => !v)}
+            className={`studio-action ${
+              settingsDrawerOpen ? "border-sky-300 bg-sky-50 text-sky-700" : ""
+            }`}
           >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            <span className="hidden sm:inline">重算</span>
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>总谱与显示</span>
           </button>
-          <button
-            type="button"
-            aria-label={guide.ai_guide?.ok ? "刷新导读" : "原声导读"}
-            disabled={!geminiReady || aiLoading}
-            onClick={onGenerateAi}
-            title={
-              geminiReady
-                ? "让 Gemini 亲耳听参考原声，补充连读/失爆/易错点导读"
-                : "请先在插件设置配置 Gemini API Key"
-            }
-            className="studio-action bg-violet-50 text-violet-700 hover:bg-violet-100"
-          >
-            {aiLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
-            <span className="hidden sm:inline">{aiLoading ? "Gemini 正在听原声…" : guide.ai_guide?.ok ? "刷新导读" : "原声导读"}</span>
-          </button>
+
+          {settingsDrawerOpen && (
+            <div className="absolute right-0 top-full z-40 mt-2 w-72 space-y-3 rounded-2xl border border-slate-200 bg-white p-3.5 text-xs shadow-xl shadow-slate-900/10">
+              {guide.groups.length > 0 && (
+                <>
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-slate-500">文本脱稿模式</div>
+                    <div className="studio-segments w-full">
+                      {(
+                        [
+                          ["full", "完整"],
+                          ["stress_only", "只看重读"],
+                          ["blind", "盲听"],
+                        ] as [GuideDisplayMode, string][]
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setDisplayMode(mode)}
+                          aria-pressed={displayMode === mode}
+                          className="flex-1 text-slate-500 hover:text-slate-900"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-slate-500">美式音标显示</div>
+                    <div className="studio-segments w-full">
+                      {(
+                        [
+                          ["key", "核心音标"],
+                          ["all", "全音标"],
+                          ["off", "隐音标"],
+                        ] as [IpaDisplayMode, string][]
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => handleSelectIpaMode(mode)}
+                          aria-pressed={effectiveIpaMode === mode}
+                          className="flex-1 text-slate-500 hover:text-slate-900"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      aria-pressed={dictMode}
+                      onClick={() => {
+                        setDictMode((v) => !v);
+                        setDictTarget(null);
+                      }}
+                      className="studio-action justify-center aria-pressed:border-blue-300 aria-pressed:bg-blue-50 aria-pressed:text-blue-700"
+                    >
+                      查词模式
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={showRedPen}
+                      onClick={() => setShowRedPen((v) => !v)}
+                      className="studio-action justify-center aria-pressed:border-rose-300 aria-pressed:bg-rose-50 aria-pressed:text-rose-700"
+                    >
+                      红笔批注
+                    </button>
+                  </div>
+                </>
+              )}
+
+              <div className="space-y-1.5 border-t border-slate-100 pt-2.5">
+                <div className="text-[11px] font-semibold text-slate-500">总谱维护</div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => {
+                      setSettingsDrawerOpen(false);
+                      onRefreshLocal();
+                    }}
+                    className="studio-action flex-1 justify-center"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+                    重算声学
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!geminiReady || aiLoading}
+                    onClick={() => {
+                      setSettingsDrawerOpen(false);
+                      onGenerateAi();
+                    }}
+                    className="studio-action flex-1 justify-center border-violet-200 bg-violet-50 text-violet-700 hover:bg-violet-100"
+                  >
+                    {aiLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                    {guide.ai_guide?.ok ? "刷新导读" : "生成导读"}
+                  </button>
+                </div>
+                {activeGroup && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsDrawerOpen(false);
+                      onEchoGroup(activeGroup);
+                    }}
+                    className="studio-action w-full justify-center"
+                  >
+                    <Headphones className="h-3.5 w-3.5" />
+                    Echo 跟读当前意群
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -573,9 +634,26 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                 {" · "}
                 {(drillEndSec - drillStartSec).toFixed(1)}s
               </span>
-              <span className="hidden text-[11px] text-slate-400 sm:inline">
-                Shift+点击其他意群可扩选整句
-              </span>
+              {drillHi !== null && drillHi < guide.groups.length - 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextHi = Math.min(guide.groups.length - 1, drillHi + 1);
+                    setDrillEndGroupIdx(nextHi);
+                    setDrillResult(null);
+                    if (onPlayRange) {
+                      onPlayRange(
+                        Math.max(0, drillStartSec - 0.08),
+                        guide.groups[nextHi].end_sec + 0.12,
+                        "drill-range-play"
+                      );
+                    }
+                  }}
+                  className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-sky-300 hover:text-sky-700"
+                >
+                  + 扩选下组
+                </button>
+              )}
             </div>
             <div className="flex items-center gap-1.5">
               {drillLo !== null && drillLo > 0 && (
@@ -629,7 +707,7 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
             {drillText}
           </div>
 
-          {/* Single unified control bar (no duplicate play buttons!) */}
+          {/* Primary action row (max 3 main actions) */}
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -655,24 +733,14 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
             />
 
             {drillResult && !drillComparing && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => playDrillUrl(drillResult.user_audio_url)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-white px-3 py-2 text-xs font-semibold text-teal-700 hover:bg-teal-50"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  听我的
-                </button>
-                <button
-                  type="button"
-                  onClick={() => playDrillUrl(drillResult.user_audio_url, drillResult.ref_audio_url)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-                >
-                  <Repeat className="h-3.5 w-3.5" />
-                  我 → 原声 A/B
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => playDrillUrl(drillResult.user_audio_url, drillResult.ref_audio_url)}
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                <Repeat className="h-3.5 w-3.5" />
+                我 → 原声 A/B
+              </button>
             )}
 
             {drillComparing && (
@@ -681,140 +749,155 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                 正在运行 Azure 逐词打分 + Gemini 听音点评…
               </span>
             )}
-
-            {geminiReady && !drillComparing && (
-              <div className="ml-auto flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={drillCoachBusyMode !== null}
-                  onClick={async () => {
-                    if (drillCoachDemo?.mode === "bilingual" && drillCoachPlaying && drillAudioRef.current) {
-                      drillAudioRef.current.pause();
-                      setDrillCoachPlaying(false);
-                      return;
-                    }
-                    setDrillCoachError(null);
-                    setDrillCoachBusyMode("bilingual");
-                    try {
-                      const diag = drillResult?.gemini_feedback?.parsed?.verdict || "";
-                      const tips = [
-                        ...(drillResult?.gemini_feedback?.parsed?.fixes || []),
-                        ...(drillResult?.top_issues || []).slice(0, 2).map((i) => `${i.title}: ${i.detail}`),
-                      ];
-                      const phonemeIssues = (drillResult?.azure?.words || [])
-                        .filter((w) => w.error_type === "Omission" || (w.accuracy_score !== null && w.accuracy_score < 88))
-                        .slice(0, 4)
-                        .map((w) => {
-                          const lowPh = (w.phonemes || [])
-                            .filter((p) => p.accuracy_score !== null && p.accuracy_score < 85)
-                            .map((p) => `/${p.phoneme}/(${Math.round(p.accuracy_score ?? 0)})`)
-                            .join(" ");
-                          return `${w.word}(${w.accuracy_score !== null ? Math.round(w.accuracy_score) : w.error_type})${lowPh ? " 偏低音素: " + lowPh : ""}`;
-                        });
-                      const res = await api.generateVoiceCoachDemo({
-                        mode: "bilingual",
-                        target_kind: "sentence",
-                        text: drillText,
-                        diagnosis_summary: diag,
-                        tips,
-                        phoneme_issues: phonemeIssues,
-                      });
-                      setDrillCoachDemo(res);
-                      if (drillAudioRef.current) drillAudioRef.current.pause();
-                      const a = new Audio(res.audio_url);
-                      drillAudioRef.current = a;
-                      setDrillCoachPlaying(true);
-                      a.onended = () => setDrillCoachPlaying(false);
-                      a.onpause = () => setDrillCoachPlaying(false);
-                      await a.play();
-                    } catch (err) {
-                      setDrillCoachError(err instanceof Error ? err.message : "私教语音示范失败");
-                    } finally {
-                      setDrillCoachBusyMode(null);
-                    }
-                  }}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-2 text-xs font-semibold transition ${
-                    drillCoachPlaying && drillCoachDemo?.mode === "bilingual"
-                      ? "border-violet-500 bg-violet-600 text-white"
-                      : "border-violet-200 bg-violet-50/80 text-violet-700 hover:bg-violet-100"
-                  }`}
-                >
-                  {drillCoachBusyMode === "bilingual" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : drillCoachPlaying && drillCoachDemo?.mode === "bilingual" ? (
-                    <Square className="h-3 w-3 fill-current" />
-                  ) : (
-                    <Volume2 className="h-3.5 w-3.5" />
-                  )}
-                  中英唇舌示范
-                </button>
-                <button
-                  type="button"
-                  disabled={drillCoachBusyMode !== null}
-                  onClick={async () => {
-                    if (drillCoachDemo?.mode === "english" && drillCoachPlaying && drillAudioRef.current) {
-                      drillAudioRef.current.pause();
-                      setDrillCoachPlaying(false);
-                      return;
-                    }
-                    setDrillCoachError(null);
-                    setDrillCoachBusyMode("english");
-                    try {
-                      const diag = drillResult?.gemini_feedback?.parsed?.verdict || "";
-                      const tips = [
-                        ...(drillResult?.gemini_feedback?.parsed?.fixes || []),
-                        ...(drillResult?.top_issues || []).slice(0, 2).map((i) => `${i.title}: ${i.detail}`),
-                      ];
-                      const phonemeIssues = (drillResult?.azure?.words || [])
-                        .filter((w) => w.error_type === "Omission" || (w.accuracy_score !== null && w.accuracy_score < 88))
-                        .slice(0, 4)
-                        .map((w) => {
-                          const lowPh = (w.phonemes || [])
-                            .filter((p) => p.accuracy_score !== null && p.accuracy_score < 85)
-                            .map((p) => `/${p.phoneme}/(${Math.round(p.accuracy_score ?? 0)})`)
-                            .join(" ");
-                          return `${w.word}(${w.accuracy_score !== null ? Math.round(w.accuracy_score) : w.error_type})${lowPh ? " 偏低音素: " + lowPh : ""}`;
-                        });
-                      const res = await api.generateVoiceCoachDemo({
-                        mode: "english",
-                        target_kind: "sentence",
-                        text: drillText,
-                        diagnosis_summary: diag,
-                        tips,
-                        phoneme_issues: phonemeIssues,
-                      });
-                      setDrillCoachDemo(res);
-                      if (drillAudioRef.current) drillAudioRef.current.pause();
-                      const a = new Audio(res.audio_url);
-                      drillAudioRef.current = a;
-                      setDrillCoachPlaying(true);
-                      a.onended = () => setDrillCoachPlaying(false);
-                      a.onpause = () => setDrillCoachPlaying(false);
-                      await a.play();
-                    } catch (err) {
-                      setDrillCoachError(err instanceof Error ? err.message : "私教语音示范失败");
-                    } finally {
-                      setDrillCoachBusyMode(null);
-                    }
-                  }}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-2 text-xs font-semibold transition ${
-                    drillCoachPlaying && drillCoachDemo?.mode === "english"
-                      ? "border-sky-500 bg-sky-600 text-white"
-                      : "border-slate-200 bg-white text-slate-700 hover:border-sky-300 hover:text-sky-700"
-                  }`}
-                >
-                  {drillCoachBusyMode === "english" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : drillCoachPlaying && drillCoachDemo?.mode === "english" ? (
-                    <Square className="h-3 w-3 fill-current" />
-                  ) : (
-                    <Volume2 className="h-3.5 w-3.5" />
-                  )}
-                  纯英示范
-                </button>
-              </div>
-            )}
           </div>
+
+          {/* Secondary subtle utility bar */}
+          {!drillComparing && (drillResult || geminiReady) && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+              {drillResult && (
+                <button
+                  type="button"
+                  onClick={() => playDrillUrl(drillResult.user_audio_url)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 font-medium text-slate-700 hover:border-teal-300 hover:text-teal-700"
+                >
+                  <Play className="h-3 w-3" />
+                  只听我的
+                </button>
+              )}
+              {geminiReady && (
+                <>
+                  <button
+                    type="button"
+                    disabled={drillCoachBusyMode !== null}
+                    onClick={async () => {
+                      if (drillCoachDemo?.mode === "bilingual" && drillCoachPlaying && drillAudioRef.current) {
+                        drillAudioRef.current.pause();
+                        setDrillCoachPlaying(false);
+                        return;
+                      }
+                      setDrillCoachError(null);
+                      setDrillCoachBusyMode("bilingual");
+                      try {
+                        const diag = drillResult?.gemini_feedback?.parsed?.verdict || "";
+                        const tips = [
+                          ...(drillResult?.gemini_feedback?.parsed?.fixes || []),
+                          ...(drillResult?.top_issues || []).slice(0, 2).map((i) => `${i.title}: ${i.detail}`),
+                        ];
+                        const phonemeIssues = (drillResult?.azure?.words || [])
+                          .filter((w) => w.error_type === "Omission" || (w.accuracy_score !== null && w.accuracy_score < 88))
+                          .slice(0, 4)
+                          .map((w) => {
+                            const lowPh = (w.phonemes || [])
+                              .filter((p) => p.accuracy_score !== null && p.accuracy_score < 85)
+                              .map((p) => `/${p.phoneme}/(${Math.round(p.accuracy_score ?? 0)})`)
+                              .join(" ");
+                            return `${w.word}(${w.accuracy_score !== null ? Math.round(w.accuracy_score) : w.error_type})${lowPh ? " 偏低音素: " + lowPh : ""}`;
+                          });
+                        const res = await api.generateVoiceCoachDemo({
+                          mode: "bilingual",
+                          target_kind: "sentence",
+                          text: drillText,
+                          diagnosis_summary: diag,
+                          tips,
+                          phoneme_issues: phonemeIssues,
+                        });
+                        setDrillCoachDemo(res);
+                        if (drillAudioRef.current) drillAudioRef.current.pause();
+                        const a = new Audio(res.audio_url);
+                        drillAudioRef.current = a;
+                        setDrillCoachPlaying(true);
+                        a.onended = () => setDrillCoachPlaying(false);
+                        a.onpause = () => setDrillCoachPlaying(false);
+                        await a.play();
+                      } catch (err) {
+                        setDrillCoachError(err instanceof Error ? err.message : "私教语音示范失败");
+                      } finally {
+                        setDrillCoachBusyMode(null);
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium transition ${
+                      drillCoachPlaying && drillCoachDemo?.mode === "bilingual"
+                        ? "border-violet-500 bg-violet-600 text-white"
+                        : "border-slate-200 bg-white text-violet-700 hover:border-violet-300 hover:bg-violet-50"
+                    }`}
+                  >
+                    {drillCoachBusyMode === "bilingual" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : drillCoachPlaying && drillCoachDemo?.mode === "bilingual" ? (
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                    ) : (
+                      <Volume2 className="h-3 w-3" />
+                    )}
+                    中英唇舌示范
+                  </button>
+                  <button
+                    type="button"
+                    disabled={drillCoachBusyMode !== null}
+                    onClick={async () => {
+                      if (drillCoachDemo?.mode === "english" && drillCoachPlaying && drillAudioRef.current) {
+                        drillAudioRef.current.pause();
+                        setDrillCoachPlaying(false);
+                        return;
+                      }
+                      setDrillCoachError(null);
+                      setDrillCoachBusyMode("english");
+                      try {
+                        const diag = drillResult?.gemini_feedback?.parsed?.verdict || "";
+                        const tips = [
+                          ...(drillResult?.gemini_feedback?.parsed?.fixes || []),
+                          ...(drillResult?.top_issues || []).slice(0, 2).map((i) => `${i.title}: ${i.detail}`),
+                        ];
+                        const phonemeIssues = (drillResult?.azure?.words || [])
+                          .filter((w) => w.error_type === "Omission" || (w.accuracy_score !== null && w.accuracy_score < 88))
+                          .slice(0, 4)
+                          .map((w) => {
+                            const lowPh = (w.phonemes || [])
+                              .filter((p) => p.accuracy_score !== null && p.accuracy_score < 85)
+                              .map((p) => `/${p.phoneme}/(${Math.round(p.accuracy_score ?? 0)})`)
+                              .join(" ");
+                            return `${w.word}(${w.accuracy_score !== null ? Math.round(w.accuracy_score) : w.error_type})${lowPh ? " 偏低音素: " + lowPh : ""}`;
+                          });
+                        const res = await api.generateVoiceCoachDemo({
+                          mode: "english",
+                          target_kind: "sentence",
+                          text: drillText,
+                          diagnosis_summary: diag,
+                          tips,
+                          phoneme_issues: phonemeIssues,
+                        });
+                        setDrillCoachDemo(res);
+                        if (drillAudioRef.current) drillAudioRef.current.pause();
+                        const a = new Audio(res.audio_url);
+                        drillAudioRef.current = a;
+                        setDrillCoachPlaying(true);
+                        a.onended = () => setDrillCoachPlaying(false);
+                        a.onpause = () => setDrillCoachPlaying(false);
+                        await a.play();
+                      } catch (err) {
+                        setDrillCoachError(err instanceof Error ? err.message : "私教语音示范失败");
+                      } finally {
+                        setDrillCoachBusyMode(null);
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium transition ${
+                      drillCoachPlaying && drillCoachDemo?.mode === "english"
+                        ? "border-sky-500 bg-sky-600 text-white"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-sky-300 hover:text-sky-700"
+                    }`}
+                  >
+                    {drillCoachBusyMode === "english" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : drillCoachPlaying && drillCoachDemo?.mode === "english" ? (
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                    ) : (
+                      <Volume2 className="h-3 w-3" />
+                    )}
+                    纯英示范
+                  </button>
+                </>
+              )}
+            </div>
+          )}
 
           {drillCoachError && (
             <p className="rounded-lg bg-rose-50 px-3 py-2 text-rose-700 ring-1 ring-rose-200">{drillCoachError}</p>

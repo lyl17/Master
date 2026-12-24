@@ -1,23 +1,40 @@
 import React, { useEffect, useState } from "react";
-import { Trash2, Clock, FolderOpen, AlertCircle, Play, Scissors, RefreshCw, Loader2, Check, Pencil, Sparkles } from "lucide-react";
+import { Trash2, Clock, FolderOpen, AlertCircle, Play, Scissors, RefreshCw, Loader2, Check, Pencil, Sparkles, Archive, VolumeX, Search } from "lucide-react";
 import { api } from "../api";
+import { topicsApi } from "../api/topics";
 import { MiniCropWaveform } from "../components/MiniCropWaveform";
+import { ExpressionBankView } from "../components/topic/ExpressionBankView";
+import { WeeklyReportView } from "../components/topic/WeeklyReportView";
 import type { HabitStatsResponse, Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
+import type { TopicSkill, TopicSummaryItem } from "../types/topics";
+
+export type LibrarySection = "topics" | "expressions" | "weekly" | "materials" | "history" | "habits";
 
 interface LibraryPageProps {
   materials: Material[];
   sessions: PracticeSession[];
+  initialSection?: LibrarySection;
   onRefresh: () => void;
   onOpenSession: (s: PracticeSession) => void;
+  onOpenSessionById?: (sessionId: number) => void;
+  onOpenTopic?: (unitId: string) => void;
+  onStartTopicWithSkill?: (skill: TopicSkill) => void;
 }
 
 export const LibraryPage: React.FC<LibraryPageProps> = ({
   materials,
   sessions,
+  initialSection,
   onRefresh,
   onOpenSession,
+  onOpenSessionById,
+  onOpenTopic,
+  onStartTopicWithSkill,
 }) => {
-  const [section, setSection] = useState<"materials" | "history" | "habits">("materials");
+  const [section, setSection] = useState<LibrarySection>(initialSection || "materials");
+  const [topicItems, setTopicItems] = useState<TopicSummaryItem[]>([]);
+  const [topicQuery, setTopicQuery] = useState("");
+  const [showArchivedTopics, setShowArchivedTopics] = useState(false);
   const [mistakes, setMistakes] = useState<MistakeStat[]>([]);
   const [habits, setHabits] = useState<HabitStatsResponse | null>(null);
   const [cropMatId, setCropMatId] = useState<number | null>(null);
@@ -31,9 +48,62 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    if (initialSection) setSection(initialSection);
+  }, [initialSection]);
+
+  const loadTopics = async () => {
+    try {
+      const res = await topicsApi.listTopics({
+        archived: showArchivedTopics ? true : false,
+        q: topicQuery,
+        limit: 50,
+      });
+      setTopicItems(res.items);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void loadTopics();
+  }, [showArchivedTopics]);
+
+  useEffect(() => {
     api.listMistakes().then(setMistakes).catch(() => {});
     api.getHabits().then(setHabits).catch(() => {});
   }, [sessions.length]);
+
+  const handleArchiveTopic = async (u: TopicSummaryItem) => {
+    await topicsApi.patchTopic(u.id, { archived: !u.archived_at }, u.revision);
+    showNotice(u.archived_at ? `已取消归档「${u.title}」` : `已归档「${u.title}」`);
+    await loadTopics();
+  };
+
+  const handleClearTopicAudio = async (u: TopicSummaryItem) => {
+    const pre = await topicsApi.clearTopicAudio(u.id, true);
+    const ok = window.confirm(
+      `清理主题「${u.title}」的个人录音？\n将删除 ${pre.impact.audio_files_count} 个录音文件，保留文本、复盘与已确认的表达证据。`
+    );
+    if (!ok) return;
+    await topicsApi.clearTopicAudio(u.id, false, pre.impact.revision);
+    showNotice(`已清理「${u.title}」的原声文件`);
+    await loadTopics();
+  };
+
+  const handleDeleteTopic = async (u: TopicSummaryItem) => {
+    const pre = await topicsApi.deleteTopic(u.id, true);
+    const im = pre.impact;
+    const ok = window.confirm(
+      `确认删除主题「${im.title}」？\n` +
+        `• 将删除：${im.turns_count} 条对话、${im.audio_files_count} 个原声、${im.events_count} 条表达事件` +
+        (im.orphan_expressions_count > 0 ? `（含 ${im.orphan_expressions_count} 条仅来源于此的表达）` : "") +
+        `\n• 将保留：${im.preserved_materials_count} 份已建档的独立发音跟读材料。`
+    );
+    if (!ok) return;
+    await topicsApi.deleteTopic(u.id, false, im.revision);
+    showNotice(`已删除主题「${im.title}」`);
+    await loadTopics();
+  };
 
   const showNotice = (msg: string) => {
     setNotice(msg);
@@ -161,7 +231,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="studio-title">材料与记录</h1>
         <div className="studio-segments" aria-label="浏览内容">
-          {([["materials", "材料库"], ["history", "历史练习"], ["habits", "发音档案"]] as const).map(([id, label]) => (
+          {([
+            ["topics", "主题记录"],
+            ["expressions", "表达库"],
+            ["weekly", "每周周报"],
+            ["materials", "材料库"],
+            ["history", "历史练习"],
+            ["habits", "发音档案"],
+          ] as const).map(([id, label]) => (
             <button key={id} type="button" aria-pressed={section === id} onClick={() => setSection(id)}
               className="text-slate-600 hover:text-slate-900">{label}</button>
           ))}
@@ -172,6 +249,121 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           <Check className="h-4 w-4 text-emerald-600" />
           {notice}
         </div>
+      )}
+
+      {/* Master V2 Topic Units */}
+      {section === "topics" && (
+        <div className="studio-card p-4 sm:p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">主题学习记录 ({topicItems.length})</h2>
+              <p className="mt-0.5 text-xs text-slate-500">支持按标题或内容检索、归档、单独清理原声或预览后删除。</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <form
+                className="flex items-center gap-1.5"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void loadTopics();
+                }}
+              >
+                <input
+                  value={topicQuery}
+                  onChange={(e) => setTopicQuery(e.target.value)}
+                  placeholder="搜索主题或关键词…"
+                  className="studio-input px-3 py-1.5 text-xs"
+                />
+                <button type="submit" className="studio-action">
+                  <Search className="h-3.5 w-3.5" />
+                </button>
+              </form>
+              <button
+                type="button"
+                onClick={() => setShowArchivedTopics((v) => !v)}
+                className={`studio-action text-xs ${showArchivedTopics ? "bg-sky-50 text-sky-700" : ""}`}
+              >
+                {showArchivedTopics ? "查看进行中/已完成" : "查看已归档"}
+              </button>
+            </div>
+          </div>
+
+          {topicItems.length === 0 ? (
+            <p className="rounded-xl bg-slate-50 p-4 text-xs text-slate-500">暂无符合条件的主题记录。</p>
+          ) : (
+            <div className="space-y-2.5">
+              {topicItems.map((u) => (
+                <div key={u.id} className="studio-subcard flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900">{u.title}</span>
+                      <span className="rounded bg-white px-2 py-0.5 text-[11px] text-slate-600 ring-1 ring-slate-200">
+                        {u.stage} · {u.level}
+                      </span>
+                      <span className="text-xs text-slate-500">
+                        {u.learner_turn_count} 轮对话 · {u.drills_count} 句精修
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-500">
+                      更新于 {u.updated_at.replace("T", " ").slice(0, 19)}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onOpenTopic && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTopic(u.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-100"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        打开
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleArchiveTopic(u)}
+                      className="studio-action text-xs"
+                      title={u.archived_at ? "取消归档" : "归档"}
+                    >
+                      <Archive className="h-3.5 w-3.5" />
+                      {u.archived_at ? "恢复" : "归档"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleClearTopicAudio(u)}
+                      className="studio-action text-xs"
+                      title="仅清理原声，保留文本与证据"
+                    >
+                      <VolumeX className="h-3.5 w-3.5" />
+                      清原声
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTopic(u)}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      title="删除主题"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Master V2 Expression Bank */}
+      {section === "expressions" && (
+        <ExpressionBankView onOpenUnit={(id) => onOpenTopic?.(id)} />
+      )}
+
+      {/* Master V2.3 Weekly Evidence Report */}
+      {section === "weekly" && (
+        <WeeklyReportView
+          onOpenUnit={(id) => onOpenTopic?.(id)}
+          onOpenSessionId={(sid) => onOpenSessionById?.(sid)}
+          onStartWithSkill={(sk) => onStartTopicWithSkill?.(sk)}
+        />
       )}
 
       {/* Fossilized Phoneme & Habit Archive */}

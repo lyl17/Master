@@ -438,6 +438,9 @@ export interface PublicSettings {
     groq: boolean;
     siyuan: boolean;
     llm_any: boolean;
+    search_ready?: boolean;
+    tts_ready?: boolean;
+    asr_ready?: boolean;
   };
   secret_set: Record<string, boolean>;
 }

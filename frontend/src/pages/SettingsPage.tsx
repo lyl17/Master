@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Save, CheckCircle2, XCircle, Loader2, PlugZap, Sparkles, Mic2, BookText, FileText, RefreshCw } from "lucide-react";
+import { Save, CheckCircle2, XCircle, Loader2, PlugZap, Sparkles, Mic2, BookText, FileText, RefreshCw, Globe, Volume2 } from "lucide-react";
 import { api } from "../api";
 import type { PublicSettings } from "../types";
 
@@ -75,7 +75,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
     }
   };
 
-  const handleTest = async (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan") => {
+  const handleTest = async (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan" | "search" | "tts_sentence") => {
     setTesting(provider);
     setSaveError(null);
     try {
@@ -85,6 +85,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       setTestResults((prev) => ({ ...prev, [provider]: { ok: res.ok, message: res.message } }));
       if (provider === "siyuan" && res.notebooks) {
         setNotebooks(res.notebooks);
+      }
+      if (provider === "tts_sentence" && res.ok && res.audio_url) {
+        const audio = new Audio(res.audio_url);
+        audio.play().catch(() => {});
       }
     } catch (err) {
       setTestResults((prev) => ({
@@ -454,6 +458,176 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
           </div>
         </div>
         {renderTestMsg("siyuan")}
+      </div>
+
+      {/* Master V2: Web Search Adapter for Real Article Discovery */}
+      <div className="studio-card p-4 sm:p-5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
+              <Globe className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">联网检索 · 今日热点与领域文章</h3>
+                {renderBadge(settings?.configured.search_ready)}
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                独立于文本模型。未配置时不会虚构新闻或假链接，仍可正常创作与粘贴原文。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={testing === "search"}
+            onClick={() => handleTest("search")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-700"
+          >
+            {testing === "search" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
+            测试联网检索
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs text-slate-600">检索服务提供方</label>
+            <select
+              value={form.search_provider ?? "none"}
+              onChange={(e) => setField("search_provider", e.target.value)}
+              className="studio-input w-full px-3 py-2 text-xs"
+            >
+              <option value="none">未启用（仅离线创作 / 粘贴原文）</option>
+              <option value="tavily">Tavily Search API（推荐 · 支持新闻日期与正文）</option>
+              <option value="brave">Brave Search API</option>
+              <option value="serper">Serper (Google Search API)</option>
+              <option value="gemini_search">Gemini Google Search Grounding（复用 Gemini Key）</option>
+            </select>
+          </div>
+
+          {form.search_provider === "tavily" && (
+            <div>
+              <label className="mb-1 block text-xs text-slate-600">Tavily API Key</label>
+              <input
+                type="password"
+                value={form.tavily_api_key ?? ""}
+                onChange={(e) => setField("tavily_api_key", e.target.value)}
+                placeholder="tvly-..."
+                className="studio-input w-full px-3 py-2 text-xs"
+              />
+            </div>
+          )}
+          {form.search_provider === "brave" && (
+            <div>
+              <label className="mb-1 block text-xs text-slate-600">Brave Search API Key</label>
+              <input
+                type="password"
+                value={form.brave_api_key ?? ""}
+                onChange={(e) => setField("brave_api_key", e.target.value)}
+                placeholder="BSA..."
+                className="studio-input w-full px-3 py-2 text-xs"
+              />
+            </div>
+          )}
+          {form.search_provider === "serper" && (
+            <div>
+              <label className="mb-1 block text-xs text-slate-600">Serper API Key</label>
+              <input
+                type="password"
+                value={form.serper_api_key ?? ""}
+                onChange={(e) => setField("serper_api_key", e.target.value)}
+                placeholder="Serper Key"
+                className="studio-input w-full px-3 py-2 text-xs"
+              />
+            </div>
+          )}
+          {form.search_provider === "gemini_search" && (
+            <div className="flex items-end text-xs text-slate-500">
+              复用上方已配置的 Gemini API Key，仅取真实 Google Grounding 来源网址。
+            </div>
+          )}
+        </div>
+        {renderTestMsg("search")}
+      </div>
+
+      {/* Master V2: General American Sentence TTS & Conversation Playback */}
+      <div className="studio-card p-4 sm:p-5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
+              <Volume2 className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">主题对话与美音整句示范</h3>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                复用 Azure Speech 合成 16kHz 标准 WAV 整句示范（支持完整句不截断），可先试听再选用音色。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={testing === "tts_sentence"}
+            onClick={() => handleTest("tts_sentence")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-700"
+          >
+            {testing === "tts_sentence" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
+            试听当前音色
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs text-slate-600">General American 示范音色</label>
+            <select
+              value={form.tts_voice ?? "en-US-AriaNeural"}
+              onChange={(e) => setField("tts_voice", e.target.value)}
+              className="studio-input w-full px-3 py-2 text-xs"
+            >
+              <option value="en-US-AriaNeural">en-US-AriaNeural（默认美音女声）</option>
+              <option value="en-US-JennyNeural">en-US-JennyNeural（清晰美音女声）</option>
+              <option value="en-US-GuyNeural">en-US-GuyNeural（自然美音男声）</option>
+              <option value="en-US-AndrewNeural">en-US-AndrewNeural（沉稳美音男声）</option>
+              <option value="en-US-AvaNeural">en-US-AvaNeural（轻快美音女声）</option>
+              <option value="en-US-AndrewMultilingualNeural">en-US-AndrewMultilingualNeural（多语候选 · 请试听）</option>
+              <option value="en-US-AvaMultilingualNeural">en-US-AvaMultilingualNeural（多语候选 · 请试听）</option>
+            </select>
+          </div>
+          <div className="flex items-end pb-1">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={form.coach_auto_play === "1"}
+                onChange={(e) => setField("coach_auto_play", e.target.checked ? "1" : "0")}
+              />
+              对话中收到教练追问时自动播报语音（关闭则点击「重播」按需听）
+            </label>
+          </div>
+        </div>
+        {renderTestMsg("tts_sentence")}
+      </div>
+
+      {/* R06: External Data Processing Consent */}
+      <div className="studio-card p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">外部 AI 与音频处理授权</h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500">
+              使用 AI 阅读生成、对话教练、语音转写、联网检索或 Azure 整句合成时，会将当前文本或录音发送到你配置的第三方接口。关闭后将阻止外部调用，仅保留本地浏览。
+            </p>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700">
+            <input
+              type="checkbox"
+              checked={form.external_consent_ack === "1"}
+              onChange={(e) => {
+                setField("external_consent_ack", e.target.checked ? "1" : "0");
+                if (e.target.checked && !form.external_consent_scopes) {
+                  setField("external_consent_scopes", "llm,asr,tts,search");
+                }
+              }}
+            />
+            {form.external_consent_ack === "1" ? "已授权外部处理" : "未授权（将弹窗确认）"}
+          </label>
+        </div>
       </div>
     </div>
   );

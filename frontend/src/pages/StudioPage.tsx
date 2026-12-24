@@ -27,6 +27,7 @@ import {
   Square,
   AudioLines,
   SlidersHorizontal,
+  MoreHorizontal,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -40,6 +41,7 @@ import type {
   PublicSettings,
   StudyGuide,
 } from "../types";
+import type { TopicDrillContext } from "../types/topics";
 import { AudioRecorder, type AudioRecorderHandle } from "../components/AudioRecorder";
 import { DualWaveform, type DualWaveformHandle } from "../components/DualWaveform";
 import { ProsodyChart } from "../components/ProsodyChart";
@@ -63,6 +65,11 @@ interface StudioPageProps {
   materials: Material[];
   activeSession: PracticeSession | null;
   settings: PublicSettings | null;
+  topicDrillContext?: TopicDrillContext | null;
+  onReturnToTopic?: () => void;
+  onExitTopicDrill?: () => void;
+  onNextTopicDrill?: () => void;
+  onGoTopicTransfer?: () => void;
   onActivateSession: (s: PracticeSession) => void;
   onUpdateSessionCache: (s: PracticeSession) => void;
   onClearActiveSession: () => void;
@@ -75,6 +82,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   materials,
   activeSession,
   settings,
+  topicDrillContext = null,
+  onReturnToTopic,
+  onExitTopicDrill,
+  onNextTopicDrill,
+  onGoTopicTransfer,
   onActivateSession,
   onUpdateSessionCache,
   onClearActiveSession,
@@ -101,7 +113,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [activeIssueId, setActiveIssueId] = useState<string | null>(null);
 
   const [selectedMaterialId, setSelectedMaterialId] = useState<number | "">(
-    activeSession?.material_id ?? materials[0]?.id ?? ""
+    topicDrillContext?.materialId ?? activeSession?.material_id ?? materials[0]?.id ?? ""
   );
   const [playingPreviewKey, setPlayingPreviewKey] = useState<string | null>(null);
   const [userFile, setUserFile] = useState<File | null>(null);
@@ -125,6 +137,26 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [showProsodyCurve, setShowProsodyCurve] = useState(false);
   const [showWaveform, setShowWaveform] = useState(false);
   const [showCompareSection, setShowCompareSection] = useState(true);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [moreMenuOpen]);
 
   const [inspectedWordIdx, setInspectedWordIdx] = useState<number | null>(null);
 
@@ -244,8 +276,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   useEffect(() => {
+    if (topicDrillContext?.materialId) {
+      setSelectedMaterialId(topicDrillContext.materialId);
+    }
+  }, [topicDrillContext?.materialId, topicDrillContext?.drillId]);
+
+  useEffect(() => {
     if (activeSession) {
-      setSelectedMaterialId(activeSession.material_id);
+      if (!topicDrillContext || activeSession.material_id === topicDrillContext.materialId) {
+        setSelectedMaterialId(activeSession.material_id);
+      }
       setFeedbackDraft(activeSession.feedback_md || "");
       setStoryDraft(activeSession.next_story_md || "");
       lastSavedTextRef.current = {
@@ -636,10 +676,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       .then((g) => {
         if (cancelled) return;
         setActiveGuide(g);
-        // Automatically trigger Gemini Layer 2 reading guide once for newly prepared materials
+        // Automatically trigger Gemini Layer 2 reading guide once for newly prepared materials (R06: only after external consent)
         const hasGemini = Boolean(settings?.configured.gemini);
+        const hasExternalConsent = settings?.values?.external_consent_ack === "1";
         if (
           hasGemini &&
+          hasExternalConsent &&
           !g.ai_guide?.ok &&
           g.groups.length > 0 &&
           !autoAiGuideTriggeredRef.current.has(targetGuideMatId)
@@ -855,6 +897,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       form.append("material_id", String(matId));
       form.append("use_azure", String(azureFlag));
       form.append("audio_file", detectRes.audio_file);
+      if (topicDrillContext && Number(matId) === topicDrillContext.materialId) {
+        form.append("unit_id", topicDrillContext.unitId);
+        form.append("drill_id", topicDrillContext.drillId);
+        form.append("attempt_id", `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+      }
       const seg = detectRes.segments.find((s) => s.index === takeIdx);
       if (takeIdx > 0 && seg && detectRes.multi_take) {
         form.append("start_sec", String(seg.start_sec));
@@ -936,6 +983,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const form = new FormData();
       form.append("material_id", String(selectedMaterialId));
       form.append("use_azure", String(useAzure));
+      if (topicDrillContext && Number(selectedMaterialId) === topicDrillContext.materialId) {
+        form.append("unit_id", topicDrillContext.unitId);
+        form.append("drill_id", topicDrillContext.drillId);
+        form.append("attempt_id", `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+      }
 
       if (userDetect?.audio_file) {
         form.append("audio_file", userDetect.audio_file);
@@ -1259,6 +1311,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         userReqTokenRef.current += 1;
         const nextId = e.target.value ? Number(e.target.value) : "";
         setSelectedMaterialId(nextId);
+        // F04 fix: explicitly exit topicDrillContext if user switches away to another material
+        if (topicDrillContext && nextId !== topicDrillContext.materialId) {
+          onExitTopicDrill?.();
+        }
         if (activeSession && nextId && nextId !== activeSession.material_id) {
           onClearActiveSession();
         }
@@ -1296,6 +1352,40 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   return (
     <div className="space-y-4">
+      {topicDrillContext && (
+        <div className="studio-card flex flex-wrap items-center justify-between gap-2.5 border-sky-200 bg-sky-50/60 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onReturnToTopic}
+              className="inline-flex min-h-[36px] items-center font-semibold text-sky-700 hover:underline"
+            >
+              ← 返回主题：{topicDrillContext.unitTitle}
+            </button>
+            <span className="rounded-md bg-white px-2 py-0.5 text-slate-600 ring-1 ring-sky-200">
+              精修第 {topicDrillContext.drillIndex + 1} / {topicDrillContext.totalDrills} 句
+            </span>
+            <span className="text-slate-500">· 美音合成示范</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {topicDrillContext.drillIndex + 1 < topicDrillContext.totalDrills && onNextTopicDrill && (
+              <button type="button" onClick={onNextTopicDrill} className="studio-action text-xs">
+                下一句 →
+              </button>
+            )}
+            {onGoTopicTransfer && (
+              <button
+                type="button"
+                onClick={onGoTopicTransfer}
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700"
+              >
+                换题脱稿说 →
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {statusMsg && (
         <div role="status" className="studio-toast flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2.5 text-xs font-medium text-emerald-700 shadow-lg">
           <Check className="h-4 w-4 text-emerald-600" />
@@ -1321,31 +1411,89 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             <h2 className="studio-title shrink-0">预习总谱</h2>
             {materialPicker}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {geminiReady && (activeSession || selectedMaterial) && (
-              <button
-                type="button"
-                disabled={isRecording}
-                onClick={() => setTransferOpen(true)}
-                className="studio-action border-violet-200 bg-violet-50 text-violet-700 hover:bg-violet-100"
-              >
-                <MessageSquareText className="size-3.5" /> 脱稿挑战
-              </button>
-            )}
-            <button type="button" disabled={isRecording} aria-expanded={importing}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={isRecording}
+              aria-expanded={importing}
               onClick={() => {
+                setMoreMenuOpen(false);
                 setControlsOpen(!importing);
                 setShowNewMat(!importing);
               }}
-              className="studio-action">
+              className="studio-action"
+            >
               {importing ? <ChevronUp className="size-4" /> : <Plus className="size-4" />}
               {importing ? "收起导入" : "导入材料"}
             </button>
-            <button type="button" aria-expanded={showCapture && !importing} disabled={isRecording}
-              onClick={() => { setOptionsOpen(importing || !optionsOpen); setShowNewMat(false); }}
-              className="studio-action">
-              <SlidersHorizontal className="size-3.5" /> 录音选项与上传
-            </button>
+
+            <div ref={moreMenuRef} className="relative">
+              <button
+                type="button"
+                disabled={isRecording}
+                aria-expanded={moreMenuOpen}
+                onClick={() => setMoreMenuOpen((v) => !v)}
+                className={`studio-action ${moreMenuOpen ? "border-sky-300 bg-sky-50 text-sky-700" : ""}`}
+              >
+                <MoreHorizontal className="size-4" />
+                <span>更多</span>
+              </button>
+
+              {moreMenuOpen && (
+                <div className="absolute right-0 top-full z-40 mt-2 w-52 space-y-1 rounded-2xl border border-slate-200 bg-white p-1.5 text-xs shadow-xl shadow-slate-900/10">
+                  {geminiReady && (activeSession || selectedMaterial) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setTransferOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-violet-700 hover:bg-violet-50"
+                    >
+                      <MessageSquareText className="size-3.5" />
+                      30s 脱稿挑战
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      openEchoForFull();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    <Headphones className="size-3.5" />
+                    Echo 整段跟读
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setOptionsOpen(importing || !optionsOpen);
+                      setShowNewMat(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    <SlidersHorizontal className="size-3.5" />
+                    {showCapture && !importing ? "收起录音选项" : "录音选项与上传"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setControlsOpen(true);
+                      setShowNewMat(true);
+                      setImportTab("link");
+                      window.scrollTo({ top: 0, behavior: "smooth" });
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    <Scissors className="size-3.5" />
+                    继续切片（播客/链接）
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1818,9 +1966,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               >
                 {refPlaybackRate.toFixed(1)}×
               </button>
-              <button type="button" disabled={isRecording} onClick={openEchoForFull} className="studio-action">
-                <Headphones className="size-4" /> Echo
-              </button>
               {recorder}
             </div>
 
@@ -1851,24 +1996,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   最新对比 ↓
                 </button>
               ) : (
-                <span className="hidden text-xs text-slate-500 lg:inline">
-                  {isRecording ? "R 停止录音" : "← → 切意群　Space 播放　E 跟读　R 录音"}
+                <span className="hidden text-xs text-slate-400 lg:inline">
+                  {isRecording ? "R 停止录音" : "Space 播放 · R 录音 · ← → 切意群"}
                 </span>
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  setControlsOpen(true);
-                  setShowNewMat(true);
-                  setImportTab("link");
-                  window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-                }}
-                disabled={isRecording}
-                title="继续切片" aria-label="继续切片" className="studio-action"
-              >
-                <Scissors className="size-4" />
-                <span className="hidden sm:inline">继续切片</span>
-              </button>
             </div>
           </div>
         </div>

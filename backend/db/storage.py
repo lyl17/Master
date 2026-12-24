@@ -120,6 +120,9 @@ def init_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_material_created ON sessions(material_id, created_at DESC, id DESC)"
         )
+        from backend.db import topics as topics_db
+
+        topics_db.init_topics_tables(conn)
         conn.commit()
     finally:
         conn.close()
@@ -143,6 +146,14 @@ SETTING_ENV_MAP = {
     "siyuan_notebook_id": "SIYUAN_NOTEBOOK_ID",
     "ytdlp_proxy": "YTDLP_PROXY",
     "ytdlp_cookies_from_browser": "YTDLP_COOKIES_FROM_BROWSER",
+    "search_provider": "SEARCH_PROVIDER",
+    "tavily_api_key": "TAVILY_API_KEY",
+    "brave_api_key": "BRAVE_API_KEY",
+    "serper_api_key": "SERPER_API_KEY",
+    "tts_voice": "TTS_VOICE",
+    "coach_auto_play": "COACH_AUTO_PLAY",
+    "external_consent_ack": "EXTERNAL_CONSENT_ACK",
+    "external_consent_scopes": "EXTERNAL_CONSENT_SCOPES",
 }
 
 SETTING_DEFAULTS = {
@@ -153,7 +164,37 @@ SETTING_DEFAULTS = {
     "azure_speech_region": "eastus",
     "groq_model": "whisper-large-v3-turbo",
     "siyuan_url": "http://127.0.0.1:6806",
+    "search_provider": "none",
+    "tts_voice": "en-US-AriaNeural",
+    "coach_auto_play": "0",
+    "external_consent_ack": "",
+    "external_consent_scopes": "",
 }
+
+
+SECRET_SETTING_KEYS = {
+    "gemini_api_key",
+    "openai_api_key",
+    "azure_speech_key",
+    "groq_api_key",
+    "siyuan_token",
+    "tavily_api_key",
+    "brave_api_key",
+    "serper_api_key",
+}
+
+
+def is_search_ready(raw: dict[str, str]) -> bool:
+    sp = (raw.get("search_provider") or "none").strip().lower()
+    if sp == "tavily":
+        return bool(raw.get("tavily_api_key"))
+    if sp == "brave":
+        return bool(raw.get("brave_api_key"))
+    if sp == "serper":
+        return bool(raw.get("serper_api_key"))
+    if sp == "gemini_search":
+        return bool(raw.get("gemini_api_key"))
+    return False
 
 
 def get_all_settings() -> dict[str, str]:
@@ -176,39 +217,45 @@ def get_all_settings() -> dict[str, str]:
 def get_public_settings() -> dict[str, Any]:
     """Return settings with secrets masked so frontend can show configured status safely."""
     raw = get_all_settings()
-    secret_keys = {"gemini_api_key", "openai_api_key", "azure_speech_key", "groq_api_key", "siyuan_token"}
     masked: dict[str, Any] = {}
     status: dict[str, bool] = {}
     for k, v in raw.items():
-        if k in secret_keys:
+        if k in SECRET_SETTING_KEYS:
             status[k] = bool(v)
             masked[k] = (f"{v[:4]}••••{v[-4:]}" if len(v) > 10 else "••••") if v else ""
         else:
             masked[k] = v
+
+    azure_ok = bool(raw.get("azure_speech_key") and raw.get("azure_speech_region"))
+    groq_ok = bool(raw.get("groq_api_key"))
+    llm_ok = bool(raw.get("gemini_api_key") or raw.get("openai_api_key"))
+    search_ok = is_search_ready(raw)
 
     return {
         "values": masked,
         "configured": {
             "gemini": bool(raw.get("gemini_api_key")),
             "openai": bool(raw.get("openai_api_key")),
-            "azure": bool(raw.get("azure_speech_key") and raw.get("azure_speech_region")),
-            "groq": bool(raw.get("groq_api_key")),
+            "azure": azure_ok,
+            "groq": groq_ok,
             "siyuan": bool(raw.get("siyuan_url") and raw.get("siyuan_token")),
-            "llm_any": bool(raw.get("gemini_api_key") or raw.get("openai_api_key")),
+            "llm_any": llm_ok,
+            "search_ready": search_ok,
+            "tts_ready": azure_ok,
+            "asr_ready": groq_ok,
         },
         "secret_set": status,
     }
 
 
 def save_settings(updates: dict[str, str]) -> dict[str, Any]:
-    secret_keys = {"gemini_api_key", "openai_api_key", "azure_speech_key", "groq_api_key", "siyuan_token"}
     conn = get_conn()
     try:
         for k, v in updates.items():
             if k not in SETTING_ENV_MAP:
                 continue
             # Do not overwrite real secret with masked placeholder
-            if k in secret_keys and "••••" in v:
+            if k in SECRET_SETTING_KEYS and "••••" in v:
                 continue
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -222,20 +269,32 @@ def save_settings(updates: dict[str, str]) -> dict[str, Any]:
 
 # ---- Materials CRUD ----
 
-def create_material(title: str, transcript: str, ref_audio_file: str, duration: float, tags: str = "") -> dict[str, Any]:
+def create_material_in_conn(
+    conn: sqlite3.Connection,
+    title: str,
+    transcript: str,
+    ref_audio_file: str,
+    duration: float,
+    tags: str = "",
+) -> dict[str, Any]:
     now = _now_iso()
+    cur = conn.execute(
+        """
+        INSERT INTO materials (title, transcript, ref_audio_file, duration, tags, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (title, transcript, ref_audio_file, duration, tags, now),
+    )
+    row = conn.execute("SELECT * FROM materials WHERE id=?", (cur.lastrowid,)).fetchone()
+    return _material_to_dict(row)
+
+
+def create_material(title: str, transcript: str, ref_audio_file: str, duration: float, tags: str = "") -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute(
-            """
-            INSERT INTO materials (title, transcript, ref_audio_file, duration, tags, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (title, transcript, ref_audio_file, duration, tags, now),
-        )
+        mat = create_material_in_conn(conn, title, transcript, ref_audio_file, duration, tags)
         conn.commit()
-        row = conn.execute("SELECT * FROM materials WHERE id=?", (cur.lastrowid,)).fetchone()
-        return _material_to_dict(row)
+        return mat
     finally:
         conn.close()
 
@@ -422,7 +481,8 @@ def _material_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 # ---- Sessions CRUD ----
 
-def create_session(
+def create_session_in_conn(
+    conn: sqlite3.Connection,
     material_id: int,
     user_audio_file: str,
     user_duration: float,
@@ -432,28 +492,61 @@ def create_session(
     word_alignment: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     now = _now_iso()
+    cur = conn.execute(
+        """
+        INSERT INTO sessions (
+            material_id, user_audio_file, user_duration,
+            prosody_json, azure_json, word_alignment_json, top_issues_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            material_id,
+            user_audio_file,
+            user_duration,
+            json.dumps(prosody, ensure_ascii=False),
+            json.dumps(azure, ensure_ascii=False) if azure is not None else None,
+            json.dumps(word_alignment, ensure_ascii=False) if word_alignment is not None else None,
+            json.dumps(top_issues, ensure_ascii=False),
+            now,
+        ),
+    )
+    row = conn.execute(
+        """
+        SELECT s.*, m.title AS material_title, m.transcript AS material_transcript,
+               m.ref_audio_file AS ref_audio_file, m.duration AS ref_duration,
+               m.ref_azure_json AS ref_azure_json
+        FROM sessions s
+        JOIN materials m ON m.id = s.material_id
+        WHERE s.id=?
+        """,
+        (int(cur.lastrowid),),
+    ).fetchone()
+    return _session_to_dict(row)
+
+
+def create_session(
+    material_id: int,
+    user_audio_file: str,
+    user_duration: float,
+    prosody: dict[str, Any],
+    azure: dict[str, Any] | None,
+    top_issues: list[dict[str, Any]],
+    word_alignment: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute(
-            """
-            INSERT INTO sessions (
-                material_id, user_audio_file, user_duration,
-                prosody_json, azure_json, word_alignment_json, top_issues_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                material_id,
-                user_audio_file,
-                user_duration,
-                json.dumps(prosody, ensure_ascii=False),
-                json.dumps(azure, ensure_ascii=False) if azure is not None else None,
-                json.dumps(word_alignment, ensure_ascii=False) if word_alignment is not None else None,
-                json.dumps(top_issues, ensure_ascii=False),
-                now,
-            ),
+        sess = create_session_in_conn(
+            conn,
+            material_id,
+            user_audio_file,
+            user_duration,
+            prosody,
+            azure,
+            top_issues,
+            word_alignment,
         )
         conn.commit()
-        return get_session(int(cur.lastrowid))  # type: ignore[return-value]
+        return sess
     finally:
         conn.close()
 
