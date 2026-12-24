@@ -69,6 +69,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     target: string;
     data: string;
     message: string;
+    retry?: () => Promise<void> | void;
   } | null>(null);
 
   // R10 fix: hydrate from sessionStorage BEFORE enabling sessionStorage writes!
@@ -155,13 +156,14 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     if (h1) h1.focus({ preventScroll: true });
   }, [view, loading]);
 
-  const handleErrorOrConsent = (err: unknown) => {
+  const handleErrorOrConsent = (err: unknown, retry?: () => Promise<void> | void) => {
     if (err instanceof TopicApiError && err.code === "CONSENT_REQUIRED") {
       setConsentPrompt({
         scope: err.detail.consent_scope || "llm",
         target: err.detail.consent_target || "外部云服务",
         data: err.detail.consent_data || "当前操作所需文本或音频",
         message: err.message,
+        retry,
       });
       return;
     }
@@ -169,11 +171,14 @@ export const TopicPage: React.FC<TopicPageProps> = ({
   };
 
   const handleApproveConsent = async () => {
+    const pendingRetry = consentPrompt?.retry;
     try {
       await topicsApi.patchConsent({ scopes: ["llm", "asr", "tts", "search"] });
       setConsentPrompt(null);
       setError(null);
-      if (unit) {
+      if (pendingRetry) {
+        await pendingRetry();
+      } else if (unit) {
         const fresh = await topicsApi.getTopic(unit.id);
         applyServerUnit(fresh);
       }
@@ -398,7 +403,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
           onGoStudioLinkImport={onGoStudioLinkImport}
           onGoSettings={onGoSettings}
           onGoLibrary={onGoLibrary}
-          onConsentError={(err) => handleErrorOrConsent(err)}
+          onConsentError={(err, retry) => handleErrorOrConsent(err, retry)}
         />
       )}
 

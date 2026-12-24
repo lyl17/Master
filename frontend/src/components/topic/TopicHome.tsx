@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   BookOpen,
@@ -17,6 +17,7 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
+import { api } from "../../api";
 import { TopicApiError, topicsApi } from "../../api/topics";
 import type { Material, PublicSettings } from "../../types";
 import {
@@ -42,7 +43,7 @@ interface TopicHomeProps {
   onGoStudioLinkImport: () => void;
   onGoSettings: () => void;
   onGoLibrary: (tab?: "topics" | "expressions" | "weekly") => void;
-  onConsentError?: (err: TopicApiError) => void;
+  onConsentError?: (err: TopicApiError, retry?: () => Promise<void> | void) => void;
 }
 
 const SUGGESTION_CHIPS = [
@@ -104,6 +105,14 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
   const [discovery, setDiscovery] = useState<DiscoverResponse | null>(null);
   const [seenCandidateIds, setSeenCandidateIds] = useState<string[]>([]);
   const [weeklySummary, setWeeklySummary] = useState<WeeklyReport | null>(null);
+  const [enablingSearch, setEnablingSearch] = useState(false);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (discovery && resultsRef.current) {
+      resultsRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [discovery]);
 
   useEffect(() => {
     topicsApi.getPreferences().then((p) => {
@@ -156,33 +165,47 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
         skill,
       });
       // Immediately prepare reading (or extract chunks for paste/material/link if LLM ready)
-      try {
-        const prepared = await topicsApi.prepareReading(
-          created.id,
-          { level: targetLevel, simplify: kind === "search" },
-          created.revision
+      const runPrepare = async (targetUnit: TopicUnit) => {
+        setBusy(true);
+        setError(null);
+        setBusyLabel(
+          kind === "topic"
+            ? "正在按你的需求写这篇英文文章…"
+            : kind === "search"
+            ? "正在核对来源并整理适读版…"
+            : "正在整理正文与可迁移表达…"
         );
-        onUnitReady(prepared);
-      } catch (prepErr) {
-        if (prepErr instanceof TopicApiError && prepErr.code === "CONSENT_REQUIRED" && onConsentError) {
-          onConsentError(prepErr);
-          if (created.snapshot.reading) onUnitReady(created);
-          return;
+        try {
+          const prepared = await topicsApi.prepareReading(
+            targetUnit.id,
+            { level: targetLevel, simplify: kind === "search" },
+            targetUnit.revision
+          );
+          onUnitReady(prepared);
+        } catch (prepErr) {
+          if (prepErr instanceof TopicApiError && prepErr.code === "CONSENT_REQUIRED" && onConsentError) {
+            onConsentError(prepErr, () => runPrepare(targetUnit));
+            return;
+          }
+          // If paste/material/link already has original reading, still open it gracefully!
+          if (targetUnit.snapshot.reading) {
+            onUnitReady(targetUnit);
+          } else {
+            throw prepErr;
+          }
+        } finally {
+          setBusy(false);
+          setBusyLabel("");
         }
-        // If paste/material/link already has original reading, still open it gracefully!
-        if (created.snapshot.reading) {
-          onUnitReady(created);
-        } else {
-          throw prepErr;
-        }
-      }
+      };
+
+      await runPrepare(created);
     } catch (err) {
       if (err instanceof TopicApiError && err.code === "CONSENT_REQUIRED" && onConsentError) {
-        onConsentError(err);
+        onConsentError(err, () => startCreatedTopic(kind, opts));
       } else {
         setError(err instanceof Error ? err.message : "准备阅读失败，请重试。");
       }
-    } finally {
       setBusy(false);
       setBusyLabel("");
     }
@@ -531,40 +554,64 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
                 maxLength={1200}
                 value={query}
                 onChange={(e) => {
-                  setQuery(e.target.value);
-                  setExplicitMode("auto");
+                  const val = e.target.value;
+                  setQuery(val);
+                  if (!val.trim()) setExplicitMode("auto");
                   setDiscovery(null);
                   setSeenCandidateIds([]);
                   setError(null);
                 }}
-                placeholder="例如：帮我找一篇最近关于 AI 编程效率的研究，英语简单一点 / 写一篇雪山探险故事…"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    if (!busy) void handleDiscoverSubmit();
+                  }
+                }}
+                placeholder="例如：Costco的经营理念 / 帮我找一篇最近关于 AI 编程效率的研究 / 写一篇雪山探险故事…（按 Enter 提交）"
                 className="studio-input w-full px-4 py-3 text-base leading-relaxed"
               />
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
-                {SUGGESTION_CHIPS.map((chip) => (
-                  <button
-                    key={chip.label}
-                    type="button"
-                    aria-pressed={explicitMode === chip.mode && query === chip.prompt}
-                    onClick={() => {
-                      setQuery(chip.prompt);
-                      setExplicitMode(chip.mode);
-                      setTimeFilter(chip.label === "今日热点" ? "today_published" : "any");
-                      setError(null);
-                    }}
-                    className={`min-h-[36px] rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                      explicitMode === chip.mode && query === chip.prompt
-                        ? "border-sky-300 bg-sky-50 text-sky-800"
-                        : "border-slate-200 bg-white text-slate-700 hover:bg-sky-50"
-                    }`}
-                  >
-                    {chip.label === "按兴趣写一篇" && <Sparkles className="mr-1 inline h-3.5 w-3.5 text-sky-600" />}
-                    {chip.label === "今日热点" && <Newspaper className="mr-1 inline h-3.5 w-3.5 text-sky-600" />}
-                    {chip.label === "找领域文章" && <Search className="mr-1 inline h-3.5 w-3.5 text-sky-600" />}
-                    {chip.label}
-                  </button>
-                ))}
+                {SUGGESTION_CHIPS.map((chip) => {
+                  const isSamplePrompt = SUGGESTION_CHIPS.some((c) => c.prompt === query.trim());
+                  const hasCustomQuery = Boolean(query.trim()) && !isSamplePrompt;
+                  return (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={explicitMode === chip.mode}
+                      onClick={() => {
+                        const nextFilter = chip.label === "今日热点" ? "today_published" : "any";
+                        setExplicitMode(chip.mode);
+                        setTimeFilter(nextFilter);
+                        setError(null);
+                        if (hasCustomQuery) {
+                          // Preserve the user's own topic and execute immediately in the chosen mode!
+                          void handleDiscoverSubmit(chip.mode, nextFilter);
+                        } else {
+                          setQuery(chip.prompt);
+                        }
+                      }}
+                      className={`min-h-[36px] rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                        explicitMode === chip.mode && (hasCustomQuery || query === chip.prompt)
+                          ? "border-sky-300 bg-sky-50 text-sky-800"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-sky-50"
+                      }`}
+                    >
+                      {chip.label === "按兴趣写一篇" && <Sparkles className="mr-1 inline h-3.5 w-3.5 text-sky-600" />}
+                      {chip.label === "今日热点" && <Newspaper className="mr-1 inline h-3.5 w-3.5 text-sky-600" />}
+                      {chip.label === "找领域文章" && <Search className="mr-1 inline h-3.5 w-3.5 text-sky-600" />}
+                      {hasCustomQuery
+                        ? chip.label === "按兴趣写一篇"
+                          ? "直接按此话题写一篇"
+                          : chip.label === "今日热点"
+                          ? "查此话题今日热点"
+                          : "联网找此话题英文文章"
+                        : chip.label}
+                    </button>
+                  );
+                })}
                 {prefs?.interests.map((tag) => (
                   <button
                     key={tag}
@@ -780,7 +827,7 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
 
         {/* Discovery results / choose_mode / empty / unavailable */}
         {discovery && (
-          <div className="mt-6 space-y-4 border-t border-slate-200 pt-5">
+          <div ref={resultsRef} className="mt-6 space-y-4 border-t border-slate-200 pt-5">
             {discovery.resolved_mode === "media_url" && (
               <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 text-sm text-sky-900">
                 <p>{discovery.message}</p>
@@ -837,15 +884,41 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
                   {(discovery as DiscoverResponse & { consent_required?: boolean }).consent_required && (
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={async () => {
                         await topicsApi.patchConsent({ scopes: ["llm", "asr", "tts", "search"] });
                         void handleDiscoverSubmit("discover");
                       }}
-                      className="inline-flex min-h-[36px] items-center rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700"
+                      className="inline-flex min-h-[36px] items-center rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                     >
                       同意联网检索并继续
                     </button>
                   )}
+                  {!(discovery as DiscoverResponse & { consent_required?: boolean }).consent_required &&
+                    settings?.configured.gemini &&
+                    !settings?.configured.search_ready && (
+                      <button
+                        type="button"
+                        disabled={busy || enablingSearch}
+                        onClick={async () => {
+                          setEnablingSearch(true);
+                          setError(null);
+                          try {
+                            await api.saveSettings({ search_provider: "gemini_search" });
+                            await topicsApi.patchConsent({ scopes: ["llm", "asr", "tts", "search"] });
+                            await handleDiscoverSubmit("discover");
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : "开启 Gemini 联网检索失败");
+                          } finally {
+                            setEnablingSearch(false);
+                          }
+                        }}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                      >
+                        {enablingSearch ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Globe className="h-3.5 w-3.5" />}
+                        一键用已配置的 Gemini 开启联网搜索并查找
+                      </button>
+                    )}
                   <button type="button" onClick={onGoSettings} className="studio-action text-sky-700">
                     <Settings className="h-3.5 w-3.5" />
                     去配置联网检索
