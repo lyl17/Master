@@ -619,10 +619,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
               type="checkbox"
               checked={form.external_consent_ack === "1"}
               onChange={(e) => {
-                setField("external_consent_ack", e.target.checked ? "1" : "0");
-                if (e.target.checked && !form.external_consent_scopes) {
-                  setField("external_consent_scopes", "llm,asr,tts,search");
-                }
+                const checked = e.target.checked;
+                setField("external_consent_ack", checked ? "1" : "0");
+                setField("external_consent_scopes", checked ? (form.external_consent_scopes || "llm,asr,tts,search") : "");
               }}
             />
             {form.external_consent_ack === "1" ? "已授权外部处理" : "未授权（将弹窗确认）"}

@@ -17,7 +17,7 @@ import {
 import { topicsApi } from "../../api/topics";
 import type { AudioFocusController } from "../../hooks/useAudioFocus";
 import { useVoiceCapture } from "../../hooks/useVoiceCapture";
-import type { TopicUnit } from "../../types/topics";
+import { WEAKNESS_CATEGORY_LABELS, type TopicUnit } from "../../types/topics";
 
 interface TopicTransferViewProps {
   unit: TopicUnit;
@@ -39,7 +39,8 @@ export const TopicTransferView: React.FC<TopicTransferViewProps> = ({
   const transfers = unit.snapshot.transfers || [];
   const activeTransfer = transfers[transfers.length - 1] || null;
 
-  const [showHint, setShowHint] = useState(Boolean(activeTransfer?.used_hint));
+  const [showHint, setShowHint] = useState(Boolean(activeTransfer?.hint_revealed || activeTransfer?.used_hint));
+  const [revealingHint, setRevealingHint] = useState(false);
   const [answerText, setAnswerText] = useState("");
   const [busy, setBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -49,15 +50,31 @@ export const TopicTransferView: React.FC<TopicTransferViewProps> = ({
     unitRef.current = unit;
   }, [unit]);
 
-  const draft = unit.snapshot.draft?.purpose === "transfer" ? unit.snapshot.draft : null;
+  const draft =
+    unit.snapshot.drafts_by_purpose?.transfer ||
+    (unit.snapshot.draft?.purpose === "transfer" ? unit.snapshot.draft : null);
 
   useEffect(() => {
     if (draft?.raw) setAnswerText(draft.raw);
   }, [draft?.draft_id, draft?.raw]);
 
   useEffect(() => {
-    setShowHint(Boolean(activeTransfer?.used_hint));
-  }, [activeTransfer?.id, activeTransfer?.used_hint]);
+    setShowHint(Boolean(activeTransfer?.hint_revealed || activeTransfer?.used_hint));
+  }, [activeTransfer?.id, activeTransfer?.hint_revealed, activeTransfer?.used_hint]);
+
+  const handleRevealHint = async () => {
+    if (!activeTransfer || showHint || revealingHint) return;
+    setRevealingHint(true);
+    try {
+      const res = await topicsApi.revealTransferHint(unit.id, activeTransfer.id, unit.revision);
+      onUnitUpdated(res.unit);
+      setShowHint(true);
+    } catch (err) {
+      onError(err);
+    } finally {
+      setRevealingHint(false);
+    }
+  };
 
   const handleVoiceCaptured = useCallback(
     async (file: File) => {
@@ -65,14 +82,18 @@ export const TopicTransferView: React.FC<TopicTransferViewProps> = ({
       setBusy(true);
       try {
         const uploaded = await topicsApi.uploadDraft(cur.id, file, "transfer", cur.revision);
+        if (uploaded.unit) onUnitUpdated(uploaded.unit);
         try {
           const asr = await topicsApi.transcribeDraft(cur.id, uploaded.draft_id, "auto");
           setAnswerText(asr.raw);
+          if (asr.unit) onUnitUpdated(asr.unit);
         } catch (asrErr) {
           onError(asrErr);
+          if (!uploaded.unit) {
+            const fresh = await topicsApi.getTopic(cur.id);
+            onUnitUpdated(fresh);
+          }
         }
-        const fresh = await topicsApi.getTopic(cur.id);
-        onUnitUpdated(fresh);
       } catch (err) {
         onError(err);
       } finally {
@@ -187,11 +208,12 @@ export const TopicTransferView: React.FC<TopicTransferViewProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={() => setShowHint(true)}
-                className="inline-flex min-h-[38px] items-center gap-1 text-xs font-medium text-sky-700 hover:underline"
+                disabled={revealingHint}
+                onClick={() => void handleRevealHint()}
+                className="inline-flex min-h-[38px] items-center gap-1 text-xs font-medium text-sky-700 hover:underline disabled:opacity-50"
               >
                 <HelpCircle className="h-3.5 w-3.5" />
-                看起手式（如实标记“借助提示”，不扣分）
+                {revealingHint ? "记录中…" : "看起手式（如实标记“借助提示”，不扣分）"}
               </button>
             )}
           </div>
@@ -304,6 +326,21 @@ export const TopicTransferView: React.FC<TopicTransferViewProps> = ({
                   </button>
                 )}
               </div>
+              {fb.error_tags && fb.error_tags.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {fb.error_tags.map((tag) => (
+                    <span key={tag} className="rounded bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                      {WEAKNESS_CATEGORY_LABELS[tag] || tag}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {fb.concise_spoken && (
+                <div className="mt-2 rounded-lg bg-white px-3 py-2 text-xs ring-1 ring-slate-200">
+                  <span className="font-semibold text-slate-500">最简洁口语版：</span>
+                  <span lang="en" className="ml-1 font-medium text-slate-900">{fb.concise_spoken}</span>
+                </div>
+              )}
               <p className="mt-1.5 text-slate-800">{fb.verdict_zh}</p>
               {fb.evidence_span && (
                 <p className="mt-1 text-xs text-slate-600">

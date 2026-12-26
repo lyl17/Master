@@ -27,14 +27,20 @@ from backend.topics.schemas import (
     PatchReadingRequest,
     PatchTopicRequest,
     PatchTurnRequest,
+    PatchWeaknessRequest,
     PrepareReadingRequest,
     QuestionRequest,
+    RehearsalPromptsRequest,
+    RehearsalRetellSubmitRequest,
+    RehearsalWriteSubmitRequest,
     ReviewRequest,
     SaveExpressionRequest,
     SettleTopicRequest,
     SpeechRequest,
     TranscribeDraftRequest,
     TransferAnswerRequest,
+    TransferRevealHintRequest,
+    WeaknessBlindTestRequest,
     raise_topic_error,
 )
 
@@ -49,18 +55,23 @@ VALID_HTTP_URL_RE = re.compile(r"^https?://\S+$", re.I)
 def get_external_consent(settings: dict[str, str] | None = None) -> dict[str, Any]:
     cfg = settings if settings is not None else storage.get_all_settings()
     ack = (cfg.get("external_consent_ack") or "").strip()
+    # P0-3 fix: explicit ack == "0" ALWAYS revokes all scopes!
+    if ack == "0":
+        return {"acknowledged": False, "scopes": []}
     raw_scopes = (cfg.get("external_consent_scopes") or "").strip()
     scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()]
     if ack == "1" and not scopes:
         scopes = ["llm", "asr", "tts", "search"]
     return {
-        "acknowledged": bool(ack == "1" or scopes),
-        "scopes": sorted(set(scopes)),
+        "acknowledged": bool(ack == "1" and scopes),
+        "scopes": sorted(set(scopes)) if ack == "1" else [],
     }
 
 
 def has_external_consent(settings: dict[str, str], scope: str) -> bool:
     c = get_external_consent(settings)
+    if not c["acknowledged"]:
+        return False
     if "all" in c["scopes"] or scope in c["scopes"]:
         return True
     return False
@@ -96,11 +107,16 @@ def require_external_consent(
 def save_external_consent(scopes: list[str], revoke: bool = False) -> dict[str, Any]:
     allowed = {"llm", "asr", "tts", "search", "all"}
     if revoke:
-        storage.save_settings({"external_consent_ack": "", "external_consent_scopes": ""})
+        storage.save_settings({"external_consent_ack": "0", "external_consent_scopes": ""})
         return get_external_consent()
-    clean = sorted({s.strip().lower() for s in scopes if s.strip().lower() in allowed})
+    # P0-3 fix: merge newly approved scope(s) incrementally with existing approved scopes instead of blindly granting all 4!
+    existing = get_external_consent()
+    prev_scopes = set(existing["scopes"]) if existing["acknowledged"] else set()
+    incoming = {s.strip().lower() for s in scopes if s.strip().lower() in allowed}
+    clean = sorted(prev_scopes | incoming) if incoming else sorted(prev_scopes)
     if not clean:
-        clean = ["llm", "asr", "tts", "search"]
+        storage.save_settings({"external_consent_ack": "0", "external_consent_scopes": ""})
+        return get_external_consent()
     storage.save_settings(
         {
             "external_consent_ack": "1",
@@ -264,6 +280,7 @@ def create_topic_unit(body: CreateTopicRequest, idem_key: str = "") -> tuple[dic
                     "title": mat["title"],
                     "raw_text": raw_txt,
                     "ref_audio_file": mat["ref_audio_file"],
+                    "ref_audio_url": mat.get("ref_audio_url") or f"/audio/{mat['ref_audio_file']}",
                     "ref_duration": mat["duration"],
                     "snapshot_at": topics_db.utc_now_iso(),
                 }
@@ -635,10 +652,13 @@ def prepare_reading(
                 )
                 s_idx += 1
 
-    # Extract 3-5 expressions if LLM is ready
+    # Extract 3-5 dual-track skeletons (telling + asking) & blind retell cues ONLY when LLM ready AND NOT pure view_original without consent!
     chunks_out: list[dict[str, Any]] = []
+    retell_cues: list[str] = []
     reason_if_few = ""
-    if llm_ready and sentences:
+    # P0-3 fix: view_original=True is a pure local view — NEVER call LLM when unconsented or view_original!
+    allow_chunk_llm = bool(llm_ready and sentences and not body.view_original and has_external_consent(settings, "llm"))
+    if allow_chunk_llm:
         ch_res = coach.extract_reading_chunks(
             sentences=sentences,
             level=body.level,
@@ -651,6 +671,7 @@ def prepare_reading(
             if not discussion and cdata.get("discussion"):
                 discussion = str(cdata["discussion"]).strip()
             reason_if_few = str(cdata.get("reason_if_few") or "").strip()
+            retell_cues = list(cdata.get("retell_cues") or [])
             for idx, ch in enumerate(cdata.get("chunks") or [], start=1):
                 chunks_out.append(
                     {
@@ -658,8 +679,12 @@ def prepare_reading(
                         **ch,
                     }
                 )
+    elif body.view_original:
+        reason_if_few = "当前为纯本地原版阅读（未向外部模型发送正文）。"
     elif not llm_ready:
-        reason_if_few = "原文已保存。配置文本模型后可自动提取可迁移口语表达。"
+        reason_if_few = "原文已保存。配置文本模型后可自动提取双轨骨架与脱稿关键词。"
+    if not retell_cues and sentences:
+        retell_cues = coach._derive_fallback_retell_cues(sentences)
 
     # Persist in short transaction
     conn = storage.get_conn()
@@ -689,7 +714,23 @@ def prepare_reading(
             and not history[0].get("chunks")
         )
         ver_num = 1 if replacing_v1 else next_ver
-        default_focus = [chunks_out[0]["id"]] if chunks_out else []
+        # Upgrade #1 & §4.1 fix: default dual-focus picks 1 telling + 1 asking skeleton!
+        first_telling = next((c["id"] for c in chunks_out if c.get("track") != "asking"), None)
+        first_asking = next((c["id"] for c in chunks_out if c.get("track") == "asking"), None)
+        default_focus = [x for x in (first_telling, first_asking) if x]
+        if not default_focus and chunks_out:
+            default_focus = [chunks_out[0]["id"]]
+        due_weaknesses_lite = [
+            {
+                "id": w["id"],
+                "category": w["category"],
+                "pattern_key": w["pattern_key"],
+                "label_zh": w["label_zh"],
+                "clean_streak_days": int(w.get("clean_streak_days", 0)),
+                "target_clean_days": int(w.get("target_clean_days", 3)),
+            }
+            for w in scheduler.select_due_weaknesses_in_conn(conn, limit=2)
+        ]
         reading_obj = {
             "version": ver_num,
             "level": body.level,
@@ -701,6 +742,7 @@ def prepare_reading(
             "word_count": coach.count_english_words(passage_text),
             "discussion": discussion,
             "reason_if_few": reason_if_few,
+            "retell_cues": retell_cues,
             "chunks": chunks_out,
             "focus_ids": default_focus,
             "feedback": None,
@@ -714,6 +756,8 @@ def prepare_reading(
         snap["reading"] = reading_obj
         snap["reading_history"] = history
         snap["chunks"] = chunks_out
+        snap["retell_cues"] = retell_cues
+        snap["due_weaknesses"] = due_weaknesses_lite
         snap["focus_ids"] = default_focus
         snap["resume"] = {"view": "reading", "item_id": None, "sentence_id": sentences[0]["id"] if sentences else None}
 
@@ -847,6 +891,7 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
                 for e in sel["selected"]
             ]
             exposed_by_reading = sel["exposed_by_reading"]
+        due_weaknesses = scheduler.select_due_weaknesses_in_conn(conn, limit=2)
     finally:
         conn.close()
 
@@ -861,9 +906,17 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
         )
     require_external_consent(settings, "llm", unit_id=unit_id, revision=unit["revision"])
 
-    # F01 fix: enforce hard 8-turn cap server-side!
+    # F01 & Upgrade #2: allow a closing interviewee reply to the final ask turn even at goal / MAX_CHAT_TURNS!
     learner_turns_done = [t for t in turns if t.get("role") == "learner" and not t.get("excluded")]
-    if len(learner_turns_done) >= MAX_CHAT_TURNS:
+    last_learner = learner_turns_done[-1] if learner_turns_done else None
+    goal_val = int(chat.get("goal", 4))
+    is_closing = bool(
+        body.closing_reply
+        and last_learner is not None
+        and last_learner.get("turn_mode") == "ask"
+        and (not body.after_turn_id or body.after_turn_id == last_learner.get("id"))
+    )
+    if len(learner_turns_done) >= MAX_CHAT_TURNS and not is_closing:
         raise_topic_error(
             409,
             "CHAT_MAX_TURNS_REACHED",
@@ -872,15 +925,33 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
             revision=unit["revision"],
         )
 
+    # V2.4 P0 & Upgrade #2: Determine turn_mode ('answer' vs Role-Reversal 'ask')
+    req_mode = body.chat_mode or chat.get("preferred_mode") or "mixed"
+    if is_closing:
+        turn_mode = "ask"
+    elif req_mode == "ask":
+        turn_mode = "ask"
+    elif req_mode == "answer":
+        turn_mode = "answer"
+    else:
+        if unit["skill"] == "ask":
+            turn_mode = "ask"
+        else:
+            # 2 Answer + 2 Ask for goal=4, 3+3 for goal=6, etc.
+            turn_mode = "ask" if len(learner_turns_done) >= max(2, goal_val // 2) else "answer"
+
     res = coach.generate_coach_question(
         topic_title=unit["title"],
         reading_summary=reading_text or unit["title"],
         skill=unit["skill"],
-        goal=int(chat.get("goal", 6)),
+        goal=goal_val,
         turns=turns,
         focus_chunks=focus_chunks,
         due_expressions=due_exprs,
         settings=settings,
+        turn_mode=turn_mode,
+        due_weaknesses=due_weaknesses,
+        is_closing_reply=is_closing,
     )
     if not res.get("ok"):
         raise_topic_error(
@@ -910,6 +981,8 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
 
         if not chat.get("hidden_due") and due_exprs:
             chat["hidden_due"] = due_exprs
+        if body.chat_mode:
+            chat["preferred_mode"] = body.chat_mode
 
         q_id = f"q_{uuid.uuid4().hex[:8]}"
         now_iso = topics_db.utc_now_iso()
@@ -920,6 +993,10 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
             "role": "coach",
             "after_turn_id": body.after_turn_id,
             "text": qdata["reply"],
+            "turn_mode": qdata.get("turn_mode", turn_mode),
+            "is_closing_reply": bool(qdata.get("is_closing_reply", is_closing)),
+            "ask_mission_zh": qdata.get("ask_mission_zh", ""),
+            "ask_mission_type": qdata.get("ask_mission_type", ""),
             "purpose": qdata.get("purpose", "follow_up"),
             "opportunity_candidates": qdata.get("opportunity_candidates") or [],
             "created_at": now_iso,
@@ -977,8 +1054,8 @@ def upload_audio_draft(
     audio: UploadFile,
     if_match: str | None = None,
 ) -> dict[str, Any]:
-    if purpose not in ("chat", "transfer"):
-        raise_topic_error(400, "INVALID_PURPOSE", "purpose 仅支持 chat 或 transfer。", unit_id=unit_id)
+    if purpose not in ("chat", "transfer", "retell"):
+        raise_topic_error(400, "INVALID_PURPOSE", "purpose 仅支持 chat、transfer 或 retell。", unit_id=unit_id)
     unit = topics_db.get_unit(unit_id)
     if not unit:
         raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
@@ -1061,6 +1138,10 @@ def upload_audio_draft(
             "created_at": topics_db.utc_now_iso(),
         }
         snap = json.loads(json.dumps(fresh["snapshot"]))
+        # P1-3 fix: store per-purpose drafts in drafts_by_purpose so chat/retell/transfer never overwrite each other!
+        drafts_map = dict(snap.get("drafts_by_purpose") or {})
+        drafts_map[purpose] = draft_obj
+        snap["drafts_by_purpose"] = drafts_map
         snap["draft"] = draft_obj
         updated, err = topics_db.update_unit_in_conn(conn, unit_id, exp_rev, snapshot=snap)
         if err == "VERSION_CONFLICT":
@@ -1078,6 +1159,7 @@ def upload_audio_draft(
         return {
             "unit_id": unit_id,
             "revision": updated["revision"],  # type: ignore[index]
+            "unit": sanitize_unit_for_client(updated),  # type: ignore[arg-type]
             **draft_obj,
         }
     except Exception:
@@ -1089,13 +1171,42 @@ def upload_audio_draft(
         conn.close()
 
 
+def _find_draft_in_snapshot(snap: dict[str, Any], draft_id: str, expected_purpose: str | None = None) -> dict[str, Any] | None:
+    dmap = snap.get("drafts_by_purpose") or {}
+    if expected_purpose and isinstance(dmap.get(expected_purpose), dict):
+        d = dmap[expected_purpose]
+        if d.get("draft_id") == draft_id:
+            return d
+    for d in dmap.values():
+        if isinstance(d, dict) and d.get("draft_id") == draft_id:
+            if expected_purpose and d.get("purpose") != expected_purpose:
+                return None
+            return d
+    top = snap.get("draft")
+    if isinstance(top, dict) and top.get("draft_id") == draft_id:
+        if expected_purpose and top.get("purpose") != expected_purpose:
+            return None
+        return top
+    return None
+
+
+def _clear_draft_in_snapshot(snap: dict[str, Any], draft_id: str) -> None:
+    if isinstance(snap.get("draft"), dict) and snap["draft"].get("draft_id") == draft_id:
+        snap["draft"] = None
+    dmap = dict(snap.get("drafts_by_purpose") or {})
+    for k, v in list(dmap.items()):
+        if isinstance(v, dict) and v.get("draft_id") == draft_id:
+            dmap.pop(k, None)
+    snap["drafts_by_purpose"] = dmap
+
+
 def transcribe_audio_draft(unit_id: str, draft_id: str, body: TranscribeDraftRequest) -> dict[str, Any]:
     unit = topics_db.get_unit(unit_id)
     if not unit:
         raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
     snap = unit["snapshot"]
-    draft = snap.get("draft")
-    if not draft or draft.get("draft_id") != draft_id:
+    draft = _find_draft_in_snapshot(snap, draft_id)
+    if not draft:
         raise_topic_error(404, "DRAFT_NOT_FOUND", "语音草稿不存在或已提交。", unit_id=unit_id, revision=unit["revision"])
 
     audio_row = topics_db.get_topic_audio(unit_id, draft["audio_id"])
@@ -1134,19 +1245,25 @@ def transcribe_audio_draft(unit_id: str, draft_id: str, body: TranscribeDraftReq
         if not fresh:
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         fsnap = json.loads(json.dumps(fresh["snapshot"]))
-        fdraft = fsnap.get("draft")
-        if fdraft and fdraft.get("draft_id") == draft_id:
+        fdraft = _find_draft_in_snapshot(fsnap, draft_id)
+        if fdraft:
             fdraft["raw"] = res["raw"]
             fdraft["uncertain_spans"] = res.get("uncertain_spans") or []
             fdraft["has_chinese"] = bool(res.get("has_chinese"))
             fdraft["transcribe_status"] = res.get("status", "ok")
             fdraft["model"] = res.get("model", groq_model)
-            fsnap["draft"] = fdraft
+            purpose_k = fdraft.get("purpose", "chat")
+            dmap = dict(fsnap.get("drafts_by_purpose") or {})
+            dmap[purpose_k] = fdraft
+            fsnap["drafts_by_purpose"] = dmap
+            if isinstance(fsnap.get("draft"), dict) and fsnap["draft"].get("draft_id") == draft_id:
+                fsnap["draft"] = fdraft
             updated, _ = topics_db.update_unit_in_conn(conn, unit_id, None, snapshot=fsnap)
             conn.commit()
             return {
                 "unit_id": unit_id,
                 "revision": updated["revision"],  # type: ignore[index]
+                "unit": sanitize_unit_for_client(updated),  # type: ignore[arg-type]
                 "draft_id": draft_id,
                 "audio_id": fdraft["audio_id"],
                 "raw": res["raw"],
@@ -1166,12 +1283,12 @@ def delete_audio_draft(unit_id: str, draft_id: str) -> dict[str, Any]:
         if not unit:
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         snap = json.loads(json.dumps(unit["snapshot"]))
-        draft = snap.get("draft")
-        if not draft or draft.get("draft_id") != draft_id:
+        draft = _find_draft_in_snapshot(snap, draft_id)
+        if not draft:
             return {"ok": True, "revision": unit["revision"]}
 
         aid = draft.get("audio_id")
-        snap["draft"] = None
+        _clear_draft_in_snapshot(snap, draft_id)
         updated, _ = topics_db.update_unit_in_conn(conn, unit_id, None, snapshot=snap)
         file_to_unlink: Path | None = None
         if aid:
@@ -1229,7 +1346,6 @@ def create_learner_turn(
         if coach_turns[-1].get("id") != body.question_id:
             raise_topic_error(409, "STALE_QUESTION", "请先等待或重试最新一轮追问，不能重复回答历史问题。", unit_id=unit_id, revision=unit["revision"])
 
-        draft = snap.get("draft")
         mode = "text"
         audio_id: str | None = None
         raw_text = ""
@@ -1237,8 +1353,9 @@ def create_learner_turn(
         asr_disputed = False
 
         if body.draft_id:
-            if not draft or draft.get("draft_id") != body.draft_id:
-                raise_topic_error(404, "DRAFT_NOT_FOUND", "待发送的语音草稿不存在。", unit_id=unit_id, revision=unit["revision"])
+            draft = _find_draft_in_snapshot(snap, body.draft_id, expected_purpose="chat")
+            if not draft:
+                raise_topic_error(409, "DRAFT_MISMATCH", "待发送的语音草稿不存在或用途不匹配。", unit_id=unit_id, revision=unit["revision"])
             mode = "voice"
             audio_id = draft.get("audio_id")
             raw_text = (draft.get("raw") or "").strip()
@@ -1277,7 +1394,7 @@ def create_learner_turn(
             )
 
         if body.draft_id:
-            snap["draft"] = None
+            _clear_draft_in_snapshot(snap, body.draft_id)
 
         # A07 fix: detect Chinese help on BOTH raw_text and effective text so editing doesn't erase original help flag
         raw_has_zh_help = bool(re.search(r"[\u4e00-\u9fff]", raw_text) and any(k in raw_text for k in ("怎么说", "英文", "翻译", "用英语")))
@@ -1287,10 +1404,12 @@ def create_learner_turn(
         turn_id = f"t_{uuid.uuid4().hex[:8]}"
         now_iso = topics_db.utc_now_iso()
         l_day = scheduler.local_day_for_tz(body.timezone)
+        parent_mode = coach_turns[-1].get("turn_mode", "answer") if coach_turns else "answer"
         learner_turn = {
             "id": turn_id,
             "role": "learner",
             "revision": 1,
+            "turn_mode": parent_mode,
             "mode": mode,
             "audio_id": audio_id,
             "audio_url": f"/api/topics/{unit_id}/audio/{audio_id}" if audio_id else None,
@@ -1381,6 +1500,8 @@ def patch_learner_turn(
         )
         for r in affected:
             scheduler.recompute_expression_state_in_conn(conn, r["expression_id"])
+        # §4.4 fix: also invalidate weakness_events tied to this edited/excluded turn!
+        scheduler.invalidate_weakness_events_for_source_in_conn(conn, unit_id, turn_id)
 
         updated, err = topics_db.update_unit_in_conn(conn, unit_id, expected_rev, snapshot=snap)
         if err == "VERSION_CONFLICT":
@@ -1577,6 +1698,7 @@ def generate_review(
         focus_ids = set(snap.get("focus_ids") or [])
         focus_chunks = [c for c in (snap.get("chunks") or []) if c.get("id") in focus_ids]
         chat_version = int(chat.get("version", 1))
+        due_weaknesses = scheduler.select_due_weaknesses_in_conn(conn, limit=4)
     finally:
         conn.close()
 
@@ -1597,6 +1719,8 @@ def generate_review(
         turns=turns,
         focus_chunks=focus_chunks,
         settings=settings,
+        strict_audit=body.strict_audit,
+        due_weaknesses=due_weaknesses,
     )
     if not res.get("ok"):
         raise_topic_error(
@@ -1642,24 +1766,92 @@ def generate_review(
         for idx, c in enumerate(rdata.get("cards") or [], start=1):
             cards.append({"id": f"k{idx}_{uuid.uuid4().hex[:6]}", **c})
 
-        # Ensure every valid learner turn is available for selection even when zero errors
+        # §4.3 fix: do NOT auto-fabricate praise when model returned empty cards AND empty praise_turns!
         praise_turns = rdata.get("praise_turns") or []
-        if not cards and not praise_turns:
-            for t in valid_learner_turns[:3]:
-                praise_turns.append(
+
+        # V2.4 P2 & §4.4 fix: persist recurring weaknesses (attributed to turn_id) & ONLY evidence-verified voice clean passes!
+        l_day = scheduler.local_day_for_tz(body.timezone)
+        recorded_weaknesses: list[dict[str, Any]] = []
+        for idx_w, dw in enumerate(rdata.get("detected_weaknesses") or []):
+            src_tid = str(dw.get("turn_id") or "")
+            if not src_tid and dw.get("quote"):
+                q_norm = " ".join(str(dw.get("quote") or "").lower().split())
+                for c in cards:
+                    c_norm = " ".join(str(c.get("quote") or "").lower().split())
+                    if q_norm and (q_norm in c_norm or c_norm in q_norm):
+                        src_tid = str(c.get("turn_id") or "")
+                        break
+                if not src_tid:
+                    for lt in valid_learner_turns:
+                        t_norm = " ".join(str(lt.get("edited") or lt.get("raw") or "").lower().split())
+                        if q_norm and q_norm in t_norm:
+                            src_tid = str(lt.get("id") or "")
+                            break
+            wk_row = scheduler.record_weakness_error_in_conn(
+                conn,
+                unit_id=unit_id,
+                category=dw["category"],
+                pattern_key=dw["pattern_key"],
+                label_zh=dw["label_zh"],
+                quote=dw.get("quote", ""),
+                fix=dw.get("fix", ""),
+                local_day=l_day,
+                source_ref=src_tid,
+                evidence_suffix=f"rev_v{chat_version}_{src_tid or idx_w}",
+            )
+            recorded_weaknesses.append(
+                {
+                    "id": wk_row["id"],
+                    "category": wk_row["category"],
+                    "label_zh": wk_row["label_zh"],
+                    "occurrences": int(wk_row["occurrences"]),
+                    "state": wk_row["state"],
+                }
+            )
+        passed_weaknesses: list[dict[str, Any]] = []
+        for cev in rdata.get("clean_pass_evidence") or []:
+            wid = cev["weakness_id"]
+            ev_tid = cev.get("turn_id", "")
+            ev_span = cev.get("span", "")
+            before_row = conn.execute("SELECT clean_streak_days FROM weakness_patterns WHERE id=?", (wid,)).fetchone()
+            before_days = int(before_row["clean_streak_days"]) if before_row else 0
+            wk_row = scheduler.record_weakness_clean_pass_in_conn(
+                conn,
+                weakness_id=wid,
+                unit_id=unit_id,
+                local_day=l_day,
+                quote=ev_span,
+                source_ref=ev_tid,
+                evidence_suffix=f"rev_v{chat_version}_{ev_tid}",
+            )
+            if wk_row and int(wk_row["clean_streak_days"]) > before_days:
+                passed_weaknesses.append(
                     {
-                        "turn_id": t["id"],
-                        "quote": (t.get("edited") or t.get("raw") or "").strip(),
-                        "reason_zh": "这句意思说清楚了，可以直接拿去练美音流畅度。",
+                        "id": wk_row["id"],
+                        "label_zh": wk_row["label_zh"],
+                        "span": ev_span,
+                        "clean_streak_days": int(wk_row["clean_streak_days"]),
+                        "target_clean_days": int(wk_row["target_clean_days"]),
+                        "state": wk_row["state"],
                     }
                 )
 
         fsnap["review"] = {
             "chat_version": chat_version,
+            "strict_audit": bool(rdata.get("strict_audit", body.strict_audit)),
             "stale": False,
             "cards": cards,
             "praise_turns": praise_turns,
             "focus_feedback": rdata.get("focus_feedback") or [],
+            "audit_coverage": rdata.get("audit_coverage") or {
+                "total_sentences": len(valid_learner_turns),
+                "audited_sentences": len(cards) + len(praise_turns),
+                "unevaluated_sentences": max(0, len(valid_learner_turns) - len(cards) - len(praise_turns)),
+            },
+            "weakness_updates": {
+                "recorded": recorded_weaknesses,
+                "passed": passed_weaknesses,
+            },
             "created_at": topics_db.utc_now_iso(),
         }
         fsnap["resume"] = {
@@ -1704,9 +1896,10 @@ def _resolve_speakable_text(
             elif variant == "original":
                 text = (c.get("quote") or "").strip()
             elif variant == "natural":
-                text = (c.get("natural") or "").strip()
+                text = (c.get("natural") or c.get("concise_spoken") or "").strip()
             else:
-                text = (c.get("minimal") or c.get("quote") or "").strip()
+                # §4.3 fix: in strict_audit mode, display & TTS & drill MUST resolve the exact same concise_spoken sentence!
+                text = (c.get("concise_spoken") or c.get("minimal") or c.get("quote") or "").strip()
             if not text:
                 raise_topic_error(422, "EMPTY_VARIANT_TEXT", "该选项没有可合成的英文句子。")
             if UNFILLED_SLOT_RE.search(text):
@@ -1723,6 +1916,26 @@ def _resolve_speakable_text(
                 if not text:
                     raise_topic_error(422, "EMPTY_VARIANT_TEXT", "该发言为空，无法合成。")
                 return text, f"原话 #{idx}"
+
+    # 3b. Rehearsal write_audit & retell_audit concise_spoken sentences (V2.4 P1)
+    rehearsal = snap.get("rehearsal") or {}
+    if source_id.startswith("rw_"):
+        pid = source_id[3:]
+        for idx, it in enumerate((rehearsal.get("write_audit") or {}).get("items") or [], start=1):
+            if it.get("prompt_id") == pid:
+                text = (it.get("concise_spoken") or it.get("original") or "").strip()
+                if text and not UNFILLED_SLOT_RE.search(text):
+                    return text, f"短写改写 #{idx}"
+    if source_id.startswith("rr_"):
+        try:
+            r_idx = int(source_id[3:])
+            sa_list = (rehearsal.get("retell_audit") or {}).get("sentence_audits") or []
+            if 0 <= r_idx < len(sa_list):
+                text = (sa_list[r_idx].get("concise_spoken") or sa_list[r_idx].get("quote") or "").strip()
+                if text and not UNFILLED_SLOT_RE.search(text):
+                    return text, f"脱稿复述 #{r_idx + 1}"
+        except ValueError:
+            pass
 
     # 3. Reading chunk complete example
     for idx, ch in enumerate(snap.get("chunks") or [], start=1):
@@ -2212,6 +2425,37 @@ def create_transfer(
         conn.close()
 
 
+def reveal_transfer_hint(
+    unit_id: str,
+    transfer_id: str,
+    body: TransferRevealHintRequest,
+) -> dict[str, Any]:
+    """P1-5 fix: persist hint_revealed server-side immediately when learner opens transfer hint."""
+    conn = storage.get_conn()
+    try:
+        unit = topics_db.get_unit_in_conn(conn, unit_id)
+        if not unit:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        snap = json.loads(json.dumps(unit["snapshot"]))
+        tr = next((t for t in (snap.get("transfers") or []) if t.get("id") == transfer_id), None)
+        if not tr:
+            raise_topic_error(404, "TRANSFER_NOT_FOUND", "换题任务不存在。", unit_id=unit_id)
+        tr["hint_revealed"] = True
+        tr["used_hint"] = True
+        updated, _ = topics_db.update_unit_in_conn(conn, unit_id, None, snapshot=snap)
+        conn.commit()
+        return {
+            "ok": True,
+            "unit_id": unit_id,
+            "revision": updated["revision"],  # type: ignore[index]
+            "hint_starter": tr.get("hint_starter", ""),
+            "transfer": tr,
+            "unit": sanitize_unit_for_client(updated),  # type: ignore[arg-type]
+        }
+    finally:
+        conn.close()
+
+
 def submit_transfer_answer(
     unit_id: str,
     transfer_id: str,
@@ -2224,16 +2468,34 @@ def submit_transfer_answer(
         unit = topics_db.get_unit_in_conn(conn, unit_id)
         if not unit:
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        if expected_rev is not None and expected_rev != unit["revision"]:
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "版本冲突，请先同步最新状态。",
+                unit_id=unit_id,
+                revision=unit["revision"],
+                extra={"current": sanitize_unit_for_client(unit)},
+            )
         snap = unit["snapshot"]
         tr = next((t for t in (snap.get("transfers") or []) if t.get("id") == transfer_id), None)
         if not tr:
             raise_topic_error(404, "TRANSFER_NOT_FOUND", "换题任务不存在。", unit_id=unit_id)
 
-        draft = snap.get("draft")
         audio_id: str | None = None
         mode = "text"
         raw_text = ""
-        if body.draft_id and draft and draft.get("draft_id") == body.draft_id:
+        if body.draft_id:
+            draft = _find_draft_in_snapshot(snap, body.draft_id, expected_purpose="transfer")
+            if not draft:
+                raise_topic_error(
+                    409,
+                    "DRAFT_MISMATCH",
+                    "提交的语音草稿不存在或用途不匹配（非换题录音）。",
+                    unit_id=unit_id,
+                    revision=unit["revision"],
+                    extra={"current": sanitize_unit_for_client(unit)},
+                )
             mode = "voice"
             audio_id = draft.get("audio_id")
             raw_text = (body.edited or draft.get("raw") or "").strip()
@@ -2242,20 +2504,23 @@ def submit_transfer_answer(
 
         if not raw_text:
             raise_topic_error(422, "EMPTY_ANSWER", "请先录音或输入你的回答。", unit_id=unit_id)
+        # P1-5 fix: server remembers hint_revealed monotonically across refreshes!
+        effective_used_hint = bool(body.used_hint or tr.get("hint_revealed") or tr.get("used_hint"))
         question_text = tr.get("question", "")
         target_point = tr.get("target_point", "")
+        due_weaknesses = scheduler.select_due_weaknesses_in_conn(conn, limit=4)
     finally:
         conn.close()
 
     settings = storage.get_all_settings()
-    # F08 fix: NEVER fake clear=True when LLM is unconfigured, unconsented, or fails! Use clear=None + status='unevaluated'.
     if (settings.get("gemini_api_key") or settings.get("openai_api_key")) and has_external_consent(settings, "llm"):
         ev = coach.evaluate_transfer_answer(
             question=question_text,
             answer_text=raw_text,
             target_point=target_point,
-            used_hint=body.used_hint,
+            used_hint=effective_used_hint,
             settings=settings,
+            due_weaknesses=due_weaknesses,
         )
         feedback = ev["data"] if ev.get("ok") else {
             "clear": None,
@@ -2282,6 +2547,7 @@ def submit_transfer_answer(
         ftr = next((t for t in (fsnap.get("transfers") or []) if t.get("id") == transfer_id), None)
         if not ftr:
             raise_topic_error(404, "TRANSFER_NOT_FOUND", "换题任务不存在。", unit_id=unit_id)
+        effective_used_hint = bool(effective_used_hint or ftr.get("hint_revealed"))
 
         attempt = {
             "id": f"ta_{uuid.uuid4().hex[:6]}",
@@ -2289,7 +2555,7 @@ def submit_transfer_answer(
             "audio_id": audio_id,
             "audio_url": f"/api/topics/{unit_id}/audio/{audio_id}" if audio_id else None,
             "text": raw_text,
-            "used_hint": bool(body.used_hint),
+            "used_hint": effective_used_hint,
             "feedback": feedback,
             "created_at": topics_db.utc_now_iso(),
         }
@@ -2297,13 +2563,38 @@ def submit_transfer_answer(
         ftr["answer_text"] = raw_text
         ftr["audio_id"] = audio_id
         ftr["audio_url"] = attempt["audio_url"]
-        ftr["used_hint"] = bool(body.used_hint)
+        ftr["used_hint"] = effective_used_hint
         ftr["feedback"] = feedback
-        if body.draft_id and (fsnap.get("draft") or {}).get("draft_id") == body.draft_id:
-            fsnap["draft"] = None
+        if body.draft_id:
+            _clear_draft_in_snapshot(fsnap, body.draft_id)
 
-        # Record transfer event (NEVER counts toward cross-day mastery!)
         l_day = scheduler.local_day_for_tz(body.timezone)
+        ans_fp = topics_db.make_fingerprint({"tr": transfer_id, "text": raw_text.lower()})[:10]
+        for idx_w, dw in enumerate(feedback.get("detected_weaknesses") or []):
+            scheduler.record_weakness_error_in_conn(
+                conn,
+                unit_id=unit_id,
+                category=dw["category"],
+                pattern_key=dw["pattern_key"],
+                label_zh=dw["label_zh"],
+                quote=dw.get("quote", raw_text),
+                fix=dw.get("fix", feedback.get("concise_spoken", "")),
+                local_day=l_day,
+                source_ref=transfer_id,
+                evidence_suffix=f"tr_{transfer_id}_{ans_fp}_{idx_w}",
+            )
+        # §4.4 fix: ONLY award clean_pass when voice mode, unhinted, AND backed by verified clean_pass_evidence!
+        if mode == "voice" and not effective_used_hint:
+            for cev in feedback.get("clean_pass_evidence") or []:
+                scheduler.record_weakness_clean_pass_in_conn(
+                    conn,
+                    weakness_id=cev["weakness_id"],
+                    unit_id=unit_id,
+                    local_day=l_day,
+                    quote=cev.get("span", raw_text),
+                    source_ref=transfer_id,
+                    evidence_suffix=f"tr_{transfer_id}_{ans_fp}",
+                )
         for ch in fsnap.get("chunks") or []:
             if ch.get("id") in (fsnap.get("focus_ids") or []) and ch.get("expression_id"):
                 eid = ch["expression_id"]
@@ -2778,6 +3069,9 @@ def delete_topic_unit(unit_id: str, preview: bool = True, confirm_revision: int 
             if d.get("material_id") and storage.get_material(int(d["material_id"]))
         ]
         learner_turns_count = sum(1 for t in ((snap.get("chat") or {}).get("turns") or []) if t.get("role") == "learner")
+        wk_ev_cnt = int(
+            conn.execute("SELECT COUNT(*) AS cnt FROM weakness_events WHERE unit_id=?", (unit_id,)).fetchone()["cnt"]
+        )
 
         impact = {
             "unit_id": unit_id,
@@ -2786,6 +3080,7 @@ def delete_topic_unit(unit_id: str, preview: bool = True, confirm_revision: int 
             "audio_files_count": sum(1 for a in audio_rows if not a.get("cleared_at")),
             "turns_count": learner_turns_count,
             "events_count": len(ev_rows),
+            "weakness_events_count": wk_ev_cnt,
             "orphan_expressions_count": len(orphan_eids),
             "preserved_materials": preserved_materials,
             "preserved_materials_count": len(preserved_materials),
@@ -2803,8 +3098,9 @@ def delete_topic_unit(unit_id: str, preview: bool = True, confirm_revision: int 
             if a.get("filename") and a["filename"].startswith("topic_")
         ]
 
-        # R03 fix: purge all cached idempotency responses & compare attempts in the SAME transaction!
+        # R03 & P0-4 fix: purge cached idempotency, compare attempts, AND weakness_events/orphan patterns in the SAME transaction!
         topics_db.purge_idempotency_for_unit(conn, unit_id)
+        topics_db.purge_weaknesses_for_unit_in_conn(conn, unit_id)
         cur = conn.execute(
             "DELETE FROM topic_units WHERE id=? AND revision=?",
             (unit_id, unit["revision"]),
@@ -2864,7 +3160,18 @@ def clear_topic_audio(unit_id: str, preview: bool = True, confirm_revision: int 
                 if att.get("audio_id"):
                     att["audio_cleared"] = True
                     att["audio_url"] = None
-        # F21 fix: also clear stale audio references in settlement hits and expression_events payloads!
+        # F21 & P0-4 fix: also clear stale audio references in settlement hits, retell_audit, and expression_events payloads!
+        if snap.get("rehearsal"):
+            ra = snap["rehearsal"].get("retell_audit")
+            if isinstance(ra, dict) and (ra.get("audio_id") or ra.get("audio_url")):
+                ra["audio_id"] = None
+                ra["audio_url"] = None
+                ra["audio_cleared"] = True
+            for r_att in snap["rehearsal"].get("retell_attempts") or []:
+                if isinstance(r_att, dict) and (r_att.get("audio_id") or r_att.get("audio_url")):
+                    r_att["audio_id"] = None
+                    r_att["audio_url"] = None
+                    r_att["audio_cleared"] = True
         if snap.get("settlement"):
             for h in snap["settlement"].get("hits") or []:
                 if h.get("audio_id"):
@@ -2948,3 +3255,587 @@ def preview_article_link(url: str) -> dict[str, Any]:
             extra={"url": url, "final_url": res.get("final_url", url), "snippet": res.get("snippet", "")},
         )
     return res
+
+
+# ---- V2.4 P1: Step 2 Controlled Short Writing & Blind Retell Rehearsal (Hardened per V2.4-REVIEW) ----
+
+def prepare_rehearsal_prompts(
+    unit_id: str,
+    body: RehearsalPromptsRequest,
+    if_match: str | None = None,
+) -> dict[str, Any]:
+    expected_rev = parse_if_match(if_match)
+    conn = storage.get_conn()
+    try:
+        unit = topics_db.get_unit_in_conn(conn, unit_id)
+        if not unit:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        if unit["stage"] == "done":
+            raise_topic_error(
+                409,
+                "UNIT_ALREADY_DONE",
+                "该主题已完结归档，不能修改热身题目。",
+                unit_id=unit_id,
+                revision=unit["revision"],
+                extra={"current": sanitize_unit_for_client(unit)},
+            )
+        if expected_rev is not None and expected_rev != unit["revision"]:
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "版本冲突，请先同步最新状态。",
+                unit_id=unit_id,
+                revision=unit["revision"],
+                extra={"current": sanitize_unit_for_client(unit)},
+            )
+        snap = unit["snapshot"]
+        reading_ver = int((snap.get("reading") or {}).get("version", 1))
+        existing = snap.get("rehearsal") or {}
+        if existing.get("prompts") and existing.get("reading_version") == reading_ver and not body.refresh:
+            return sanitize_unit_for_client(unit)
+        reading_text = (snap.get("reading") or {}).get("text") or (snap.get("source") or {}).get("raw_text") or ""
+        chunks = snap.get("chunks") or []
+        due_weaknesses = scheduler.select_due_weaknesses_in_conn(conn, limit=2)
+    finally:
+        conn.close()
+
+    settings = storage.get_all_settings()
+    if not (settings.get("gemini_api_key") or settings.get("openai_api_key")):
+        raise_topic_error(503, "LLM_UNCONFIGURED", "尚未配置文本模型，无法生成情景短写题。", unit_id=unit_id, revision=unit["revision"])
+    require_external_consent(settings, "llm", unit_id=unit_id, revision=unit["revision"])
+
+    gen = coach.generate_rehearsal_prompts(
+        topic_title=unit["title"],
+        reading_summary=reading_text or unit["title"],
+        chunks=chunks,
+        due_weaknesses=due_weaknesses,
+        settings=settings,
+    )
+    if not gen.get("ok"):
+        raise_topic_error(
+            502,
+            gen.get("code", "LLM_UNAVAILABLE"),
+            gen.get("message", "生成情景短写题失败，请重试。"),
+            retryable=True,
+            unit_id=unit_id,
+            revision=unit["revision"],
+        )
+    prompts = gen["data"]["prompts"]
+
+    conn = storage.get_conn()
+    try:
+        fresh = topics_db.get_unit_in_conn(conn, unit_id)
+        if not fresh:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        if fresh["stage"] == "done":
+            raise_topic_error(409, "UNIT_ALREADY_DONE", "该主题已完结。", unit_id=unit_id, revision=fresh["revision"])
+        fsnap = json.loads(json.dumps(fresh["snapshot"]))
+        rehearsal = fsnap.get("rehearsal") or {}
+        prompt_set_id = f"ps_{uuid.uuid4().hex[:8]}"
+        rehearsal["prompt_set_id"] = prompt_set_id
+        rehearsal["reading_version"] = int((fsnap.get("reading") or {}).get("version", 1))
+        rehearsal["prompts"] = prompts
+        # P1-1 fix: refreshing prompts clears stale write_audit so old red-pen feedback never lingers under new questions!
+        if body.refresh and rehearsal.get("write_audit"):
+            rehearsal.setdefault("write_audit_history", []).append(rehearsal["write_audit"])
+            rehearsal["write_audit"] = None
+        rehearsal["due_weaknesses"] = [
+            {
+                "id": w["id"],
+                "category": w["category"],
+                "label_zh": w["label_zh"],
+                "clean_streak_days": int(w.get("clean_streak_days", 0)),
+                "target_clean_days": int(w.get("target_clean_days", 3)),
+            }
+            for w in due_weaknesses
+        ]
+        rehearsal["created_at"] = topics_db.utc_now_iso()
+        fsnap["rehearsal"] = rehearsal
+        fsnap["resume"] = {"view": "rehearsal", "item_id": None, "sentence_id": (fsnap.get("resume") or {}).get("sentence_id")}
+        updated, err = topics_db.update_unit_in_conn(conn, unit_id, expected_rev, snapshot=fsnap)
+        if err == "VERSION_CONFLICT":
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "版本冲突。",
+                unit_id=unit_id,
+                revision=updated["revision"] if updated else None,
+                extra={"current": sanitize_unit_for_client(updated) if updated else None},
+            )
+        conn.commit()
+        return sanitize_unit_for_client(updated)  # type: ignore[arg-type]
+    finally:
+        conn.close()
+
+
+def submit_rehearsal_writing(
+    unit_id: str,
+    body: RehearsalWriteSubmitRequest,
+    if_match: str | None = None,
+) -> dict[str, Any]:
+    expected_rev = parse_if_match(if_match)
+    conn = storage.get_conn()
+    try:
+        unit = topics_db.get_unit_in_conn(conn, unit_id)
+        if not unit:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        # P1-2 fix: reject writes on done units AND validate If-Match & prompt_set_id BEFORE calling LLM!
+        if unit["stage"] == "done":
+            raise_topic_error(
+                409,
+                "UNIT_ALREADY_DONE",
+                "该主题已完结归档，不能再修改短写批改。",
+                unit_id=unit_id,
+                revision=unit["revision"],
+                extra={"current": sanitize_unit_for_client(unit)},
+            )
+        if expected_rev is not None and expected_rev != unit["revision"]:
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "版本冲突，请先同步最新题目后再提交。",
+                unit_id=unit_id,
+                revision=unit["revision"],
+                extra={"current": sanitize_unit_for_client(unit)},
+            )
+        snap = unit["snapshot"]
+        rehearsal = snap.get("rehearsal") or {}
+        cur_psid = rehearsal.get("prompt_set_id") or ""
+        if body.prompt_set_id and cur_psid and body.prompt_set_id != cur_psid:
+            raise_topic_error(
+                409,
+                "PROMPT_SET_CHANGED",
+                "短写题目已在另一处刷新，你的输入已保留，请核对新题后再提交。",
+                unit_id=unit_id,
+                revision=unit["revision"],
+                extra={"current": sanitize_unit_for_client(unit)},
+            )
+        prompts = rehearsal.get("prompts") or []
+        prompt_map = {p["id"]: p for p in prompts}
+        paired = []
+        for a in body.answers:
+            ans = (a.answer or "").strip()
+            if not ans:
+                continue
+            if prompt_map and a.prompt_id not in prompt_map:
+                raise_topic_error(422, "UNKNOWN_PROMPT_ID", f"题目编号 {a.prompt_id} 不属于当前题组。", unit_id=unit_id)
+            p = prompt_map.get(a.prompt_id) or {"id": a.prompt_id, "task_type": "telling", "situation_en": "", "intent_zh": ""}
+            paired.append(
+                {
+                    "prompt_id": a.prompt_id,
+                    "task_type": p.get("task_type", "telling"),
+                    "situation_en": p.get("situation_en", ""),
+                    "intent_zh": p.get("intent_zh", ""),
+                    "answer": ans,
+                }
+            )
+        if not paired:
+            raise_topic_error(422, "EMPTY_ANSWER", "请至少完成一道短写题再提交批改。", unit_id=unit_id)
+        due_weaknesses = scheduler.select_due_weaknesses_in_conn(conn, limit=4)
+    finally:
+        conn.close()
+
+    settings = storage.get_all_settings()
+    if not (settings.get("gemini_api_key") or settings.get("openai_api_key")):
+        raise_topic_error(503, "LLM_UNCONFIGURED", "尚未配置文本模型，无法进行严格批改。", unit_id=unit_id, revision=unit["revision"])
+    require_external_consent(settings, "llm", unit_id=unit_id, revision=unit["revision"])
+
+    aud = coach.audit_rehearsal_writing(
+        topic_title=unit["title"],
+        prompts_and_answers=paired,
+        due_weaknesses=due_weaknesses,
+        settings=settings,
+    )
+    if not aud.get("ok"):
+        raise_topic_error(
+            502,
+            aud.get("code", "LLM_INVALID_OUTPUT"),
+            aud.get("message", "短写批改失败，请重试。"),
+            retryable=True,
+            unit_id=unit_id,
+            revision=unit["revision"],
+        )
+    adata = aud["data"]
+
+    conn = storage.get_conn()
+    try:
+        fresh = topics_db.get_unit_in_conn(conn, unit_id)
+        if not fresh:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        if fresh["stage"] == "done":
+            raise_topic_error(409, "UNIT_ALREADY_DONE", "该主题已完结。", unit_id=unit_id, revision=fresh["revision"])
+        if expected_rev is not None and expected_rev != fresh["revision"]:
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "提交期间主题状态已更新。",
+                unit_id=unit_id,
+                revision=fresh["revision"],
+                extra={"current": sanitize_unit_for_client(fresh)},
+            )
+        fsnap = json.loads(json.dumps(fresh["snapshot"]))
+        rehearsal = fsnap.get("rehearsal") or {}
+        if body.prompt_set_id and rehearsal.get("prompt_set_id") and body.prompt_set_id != rehearsal.get("prompt_set_id"):
+            raise_topic_error(
+                409,
+                "PROMPT_SET_CHANGED",
+                "提交期间题目已切换。",
+                unit_id=unit_id,
+                revision=fresh["revision"],
+                extra={"current": sanitize_unit_for_client(fresh)},
+            )
+
+        l_day = scheduler.local_day_for_tz(body.timezone)
+        # §4.4 fix: deterministic answer fingerprint so double-submit of identical answer NEVER double-counts errors!
+        ans_fp = topics_db.make_fingerprint(paired)[:12]
+        recorded_wk: list[dict[str, Any]] = []
+        for idx_w, dw in enumerate(adata.get("detected_weaknesses") or []):
+            wk_row = scheduler.record_weakness_error_in_conn(
+                conn,
+                unit_id=unit_id,
+                category=dw["category"],
+                pattern_key=dw["pattern_key"],
+                label_zh=dw["label_zh"],
+                quote=dw.get("quote", ""),
+                fix=dw.get("fix", ""),
+                local_day=l_day,
+                source_ref=f"rw:{cur_psid or 'default'}",
+                evidence_suffix=f"rw_{cur_psid or 's'}_{ans_fp}_{idx_w}",
+            )
+            recorded_wk.append(
+                {
+                    "id": wk_row["id"],
+                    "category": wk_row["category"],
+                    "label_zh": wk_row["label_zh"],
+                    "occurrences": int(wk_row["occurrences"]),
+                }
+            )
+        rehearsal["write_audit"] = {
+            "prompt_set_id": rehearsal.get("prompt_set_id", ""),
+            "summary_zh": adata.get("summary_zh", ""),
+            "items": adata.get("items") or [],
+            "recorded_weaknesses": recorded_wk,
+            "submitted_at": topics_db.utc_now_iso(),
+        }
+        fsnap["rehearsal"] = rehearsal
+        fsnap["resume"] = {"view": "rehearsal", "item_id": "write", "sentence_id": (fsnap.get("resume") or {}).get("sentence_id")}
+        updated, err = topics_db.update_unit_in_conn(conn, unit_id, expected_rev, snapshot=fsnap)
+        if err == "VERSION_CONFLICT":
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "版本冲突。",
+                unit_id=unit_id,
+                revision=updated["revision"] if updated else None,
+                extra={"current": sanitize_unit_for_client(updated) if updated else None},
+            )
+        conn.commit()
+        return sanitize_unit_for_client(updated)  # type: ignore[arg-type]
+    finally:
+        conn.close()
+
+
+def submit_rehearsal_retell(
+    unit_id: str,
+    body: RehearsalRetellSubmitRequest,
+    if_match: str | None = None,
+) -> dict[str, Any]:
+    expected_rev = parse_if_match(if_match)
+    conn = storage.get_conn()
+    try:
+        unit = topics_db.get_unit_in_conn(conn, unit_id)
+        if not unit:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        # P0-1 & P1-2 fix: reject done units & stale revisions BEFORE calling LLM, with `current` snapshot!
+        if unit["stage"] == "done":
+            raise_topic_error(
+                409,
+                "UNIT_ALREADY_DONE",
+                "该主题已完结归档，不能再修改复述记录。",
+                unit_id=unit_id,
+                revision=unit["revision"],
+                extra={"current": sanitize_unit_for_client(unit)},
+            )
+        if expected_rev is not None and expected_rev != unit["revision"]:
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "版本冲突，请先同步最新状态后再提交复述。",
+                unit_id=unit_id,
+                revision=unit["revision"],
+                extra={"current": sanitize_unit_for_client(unit)},
+            )
+        snap = unit["snapshot"]
+        audio_id: str | None = None
+        mode = "text"
+        raw_voice_text = ""
+        edited_before_submit = False
+        if body.draft_id:
+            # P1-3 fix: strictly validate draft exists AND purpose == 'retell' (never accept chat draft or fall back to text!)
+            draft = _find_draft_in_snapshot(snap, body.draft_id, expected_purpose="retell")
+            if not draft:
+                raise_topic_error(
+                    409,
+                    "DRAFT_MISMATCH",
+                    "提交的语音草稿不存在或用途不匹配（请使用脱稿复述录音）。",
+                    unit_id=unit_id,
+                    revision=unit["revision"],
+                    extra={"current": sanitize_unit_for_client(unit)},
+                )
+            mode = "voice"
+            audio_id = draft.get("audio_id")
+            raw_voice_text = (draft.get("raw") or "").strip()
+            retell_text = (body.edited or raw_voice_text).strip()
+            edited_before_submit = bool(raw_voice_text and body.edited and body.edited.strip() != raw_voice_text)
+        else:
+            retell_text = (body.edited or body.text or "").strip()
+        if not retell_text:
+            raise_topic_error(422, "EMPTY_ANSWER", "请先录音或输入你的脱稿复述内容。", unit_id=unit_id)
+        retell_cues = snap.get("retell_cues") or (snap.get("reading") or {}).get("retell_cues") or []
+        source_facts = [s["text"] for s in ((snap.get("reading") or {}).get("sentences") or [])[:8]]
+        due_weaknesses = scheduler.select_due_weaknesses_in_conn(conn, limit=4)
+    finally:
+        conn.close()
+
+    settings = storage.get_all_settings()
+    if not (settings.get("gemini_api_key") or settings.get("openai_api_key")):
+        raise_topic_error(503, "LLM_UNCONFIGURED", "尚未配置文本模型，无法批改脱稿复述。", unit_id=unit_id, revision=unit["revision"])
+    require_external_consent(settings, "llm", unit_id=unit_id, revision=unit["revision"])
+
+    aud = coach.audit_blind_retell(
+        topic_title=unit["title"],
+        retell_cues=retell_cues,
+        retell_text=retell_text,
+        due_weaknesses=due_weaknesses,
+        settings=settings,
+        source_facts=source_facts,
+    )
+    if not aud.get("ok"):
+        raise_topic_error(
+            502,
+            aud.get("code", "LLM_INVALID_OUTPUT"),
+            aud.get("message", "脱稿复述批改失败，请重试。"),
+            retryable=True,
+            unit_id=unit_id,
+            revision=unit["revision"],
+        )
+    adata = aud["data"]
+
+    conn = storage.get_conn()
+    try:
+        fresh = topics_db.get_unit_in_conn(conn, unit_id)
+        if not fresh:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        if fresh["stage"] == "done":
+            raise_topic_error(409, "UNIT_ALREADY_DONE", "该主题已完结。", unit_id=unit_id, revision=fresh["revision"])
+        if expected_rev is not None and expected_rev != fresh["revision"]:
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "复述批改期间单元已变化。",
+                unit_id=unit_id,
+                revision=fresh["revision"],
+                extra={"current": sanitize_unit_for_client(fresh)},
+            )
+        fsnap = json.loads(json.dumps(fresh["snapshot"]))
+        rehearsal = fsnap.get("rehearsal") or {}
+        if body.draft_id:
+            _clear_draft_in_snapshot(fsnap, body.draft_id)
+        l_day = scheduler.local_day_for_tz(body.timezone)
+        retell_fp = topics_db.make_fingerprint({"a": body.attempt_no, "t": retell_text.lower()})[:12]
+        recorded_wk: list[dict[str, Any]] = []
+        for idx_w, dw in enumerate(adata.get("detected_weaknesses") or []):
+            wk_row = scheduler.record_weakness_error_in_conn(
+                conn,
+                unit_id=unit_id,
+                category=dw["category"],
+                pattern_key=dw["pattern_key"],
+                label_zh=dw["label_zh"],
+                quote=dw.get("quote", ""),
+                fix=dw.get("fix", ""),
+                local_day=l_day,
+                source_ref=f"rr:{body.attempt_no}",
+                evidence_suffix=f"rr{body.attempt_no}_{retell_fp}_{idx_w}",
+            )
+            recorded_wk.append({"id": wk_row["id"], "category": wk_row["category"], "label_zh": wk_row["label_zh"]})
+
+        passed_wk: list[dict[str, Any]] = []
+        # §4.4 fix: ONLY award clean_pass when voice mode, unedited (or no big edit), AND backed by verified clean_pass_evidence!
+        if mode == "voice" and not edited_before_submit:
+            for cev in adata.get("clean_pass_evidence") or []:
+                wid = cev["weakness_id"]
+                before_row = conn.execute("SELECT clean_streak_days FROM weakness_patterns WHERE id=?", (wid,)).fetchone()
+                before_days = int(before_row["clean_streak_days"]) if before_row else 0
+                wk_row = scheduler.record_weakness_clean_pass_in_conn(
+                    conn,
+                    weakness_id=wid,
+                    unit_id=unit_id,
+                    local_day=l_day,
+                    quote=cev.get("span", retell_text[:220]),
+                    source_ref=f"rr:{body.attempt_no}",
+                    evidence_suffix=f"rr{body.attempt_no}_{retell_fp}",
+                )
+                if wk_row and int(wk_row["clean_streak_days"]) > before_days:
+                    passed_wk.append(
+                        {
+                            "id": wk_row["id"],
+                            "label_zh": wk_row["label_zh"],
+                            "span": cev.get("span", ""),
+                            "clean_streak_days": int(wk_row["clean_streak_days"]),
+                            "target_clean_days": int(wk_row["target_clean_days"]),
+                            "state": wk_row["state"],
+                        }
+                    )
+
+        audit_obj = {
+            "attempt_no": int(body.attempt_no),
+            "used_cues": bool(body.used_cues),
+            "mode": mode,
+            "audio_id": audio_id,
+            "audio_url": f"/api/topics/{unit_id}/audio/{audio_id}" if audio_id else None,
+            "transcript": retell_text,
+            "verdict_zh": adata.get("verdict_zh", ""),
+            "covered_cues": adata.get("covered_cues") or [],
+            "missed_cues": adata.get("missed_cues") or [],
+            "contradicted_facts": adata.get("contradicted_facts") or [],
+            "sentence_audits": adata.get("sentence_audits") or [],
+            "recorded_weaknesses": recorded_wk,
+            "passed_weaknesses": passed_wk,
+            "submitted_at": topics_db.utc_now_iso(),
+        }
+        # Upgrade #3: preserve BOTH Attempt 1 (60s) and Attempt 2 (40s compressed retell)!
+        attempts_list = [a for a in (rehearsal.get("retell_attempts") or []) if int(a.get("attempt_no", 1)) != int(body.attempt_no)]
+        attempts_list.append(audit_obj)
+        attempts_list.sort(key=lambda x: int(x.get("attempt_no", 1)))
+        rehearsal["retell_attempts"] = attempts_list
+        rehearsal["retell_audit"] = audit_obj
+        fsnap["rehearsal"] = rehearsal
+        fsnap["resume"] = {"view": "rehearsal", "item_id": "retell", "sentence_id": (fsnap.get("resume") or {}).get("sentence_id")}
+        updated, err = topics_db.update_unit_in_conn(conn, unit_id, expected_rev, snapshot=fsnap)
+        if err == "VERSION_CONFLICT":
+            raise_topic_error(
+                409,
+                "VERSION_CONFLICT",
+                "版本冲突。",
+                unit_id=unit_id,
+                revision=updated["revision"] if updated else None,
+                extra={"current": sanitize_unit_for_client(updated) if updated else None},
+            )
+        conn.commit()
+        return sanitize_unit_for_client(updated)  # type: ignore[arg-type]
+    finally:
+        conn.close()
+
+
+# ---- V2.4 P2: Weakness Queue Management & Blind Test ----
+
+def patch_weakness(weakness_id: str, body: PatchWeaknessRequest) -> dict[str, Any]:
+    conn = storage.get_conn()
+    try:
+        row = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone()
+        if not row:
+            raise_topic_error(404, "WEAKNESS_NOT_FOUND", "卡壳点记录不存在。")
+        now_iso = topics_db.utc_now_iso()
+        if body.reset_streak:
+            conn.execute("UPDATE weakness_events SET invalidated_at=? WHERE weakness_id=? AND kind='clean_pass' AND invalidated_at IS NULL", (now_iso, weakness_id))
+            conn.execute(
+                "UPDATE weakness_patterns SET state='active', clean_streak_days=0, next_due_at=?, updated_at=? WHERE id=?",
+                (now_iso, now_iso, weakness_id),
+            )
+        if body.state is not None:
+            next_due = now_iso if body.state == "active" else (None if body.state == "stabilized" else row["next_due_at"])
+            conn.execute(
+                "UPDATE weakness_patterns SET state=?, next_due_at=?, updated_at=? WHERE id=?",
+                (body.state, next_due, now_iso, weakness_id),
+            )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone()
+        return dict(updated)  # type: ignore[arg-type]
+    finally:
+        conn.close()
+
+
+def blind_test_weakness(weakness_id: str, body: WeaknessBlindTestRequest) -> dict[str, Any]:
+    """Upgrade #5: standalone blind test for a due weakness pattern before revealing old error example."""
+    ans = (body.answer or "").strip()
+    if not ans:
+        raise_topic_error(422, "EMPTY_ANSWER", "请先输入或说出你的英文句子再评测。")
+    conn = storage.get_conn()
+    try:
+        row = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone()
+        if not row:
+            raise_topic_error(404, "WEAKNESS_NOT_FOUND", "卡壳点记录不存在。")
+        wk = dict(row)
+    finally:
+        conn.close()
+
+    settings = storage.get_all_settings()
+    if not (settings.get("gemini_api_key") or settings.get("openai_api_key")):
+        raise_topic_error(503, "LLM_UNCONFIGURED", "尚未配置文本模型，无法评测盲测答案。")
+    require_external_consent(settings, "llm")
+
+    ev = coach.evaluate_transfer_answer(
+        question=f"Produce one natural spoken English sentence or question that cleanly handles: {wk['label_zh']}",
+        answer_text=ans,
+        target_point=wk["label_zh"],
+        used_hint=False,
+        settings=settings,
+        due_weaknesses=[wk],
+    )
+    if not ev.get("ok"):
+        raise_topic_error(502, "LLM_UNAVAILABLE", "盲测评测失败，请重试。", retryable=True)
+    fb = ev["data"]
+    passed_clean = bool(fb.get("clean_pass_evidence")) and not bool(fb.get("detected_weaknesses"))
+
+    conn = storage.get_conn()
+    try:
+        l_day = scheduler.local_day_for_tz(body.timezone)
+        fp = topics_db.make_fingerprint({"wk": weakness_id, "ans": ans.lower()})[:10]
+        if passed_clean and body.used_voice:
+            updated_wk = scheduler.record_weakness_clean_pass_in_conn(
+                conn,
+                weakness_id=weakness_id,
+                unit_id="blind_test",
+                local_day=l_day,
+                quote=ans[:220],
+                source_ref=f"bt:{fp}",
+                evidence_suffix=f"bt_{fp}",
+            )
+        elif fb.get("detected_weaknesses"):
+            updated_wk = scheduler.record_weakness_error_in_conn(
+                conn,
+                unit_id="blind_test",
+                category=wk["category"],
+                pattern_key=wk["pattern_key"],
+                label_zh=wk["label_zh"],
+                quote=ans[:220],
+                fix=fb.get("concise_spoken") or wk.get("example_fix", ""),
+                local_day=l_day,
+                source_ref=f"bt:{fp}",
+                evidence_suffix=f"bt_{fp}",
+            )
+        else:
+            updated_wk = dict(conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone())
+        conn.commit()
+        return {
+            "ok": True,
+            "passed": passed_clean,
+            "credited_voice_day": bool(passed_clean and body.used_voice),
+            "feedback": fb,
+            "weakness": updated_wk,
+        }
+    finally:
+        conn.close()
+
+
+def delete_weakness(weakness_id: str) -> dict[str, Any]:
+    conn = storage.get_conn()
+    try:
+        row = conn.execute("SELECT id FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone()
+        if not row:
+            raise_topic_error(404, "WEAKNESS_NOT_FOUND", "卡壳点记录不存在。")
+        conn.execute("DELETE FROM weakness_patterns WHERE id=?", (weakness_id,))
+        conn.commit()
+        return {"deleted": True, "id": weakness_id}
+    finally:
+        conn.close()

@@ -207,6 +207,10 @@ def get_all_settings() -> dict[str, str]:
 
     result: dict[str, str] = {}
     for key, env_name in SETTING_ENV_MAP.items():
+        if key in ("external_consent_ack", "external_consent_scopes") and key in stored:
+            # P0-3 fix: explicit stored consent/revocation ("0" / "") MUST take precedence over env!
+            result[key] = stored[key]
+            continue
         val = stored.get(key)
         if val is None or val == "":
             val = os.getenv(env_name, SETTING_DEFAULTS.get(key, ""))
@@ -251,7 +255,12 @@ def get_public_settings() -> dict[str, Any]:
 def save_settings(updates: dict[str, str]) -> dict[str, Any]:
     conn = get_conn()
     try:
-        for k, v in updates.items():
+        normalized = dict(updates)
+        # P0-3 fix: explicitly revoking external_consent_ack='0' MUST also clear external_consent_scopes!
+        if str(normalized.get("external_consent_ack", "")).strip() == "0":
+            normalized["external_consent_ack"] = "0"
+            normalized["external_consent_scopes"] = ""
+        for k, v in normalized.items():
             if k not in SETTING_ENV_MAP:
                 continue
             # Do not overwrite real secret with masked placeholder

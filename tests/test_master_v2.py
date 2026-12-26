@@ -1322,7 +1322,7 @@ class MasterV2TestSuite(unittest.TestCase):
         for idx in range(8):
             q_resp = {"ok": True, "provider": "gemini", "model": "gemini-3.8-flash", "text": json.dumps({"reply": f"Question {idx + 1}?", "purpose": "followup", "opportunity_candidates": []})}
             with mock.patch("backend.plugins.llm_client.generate_text", return_value=q_resp):
-                u = self.client.post(f"/api/topics/{u['id']}/questions", json={"after_turn_id": last_turn_id}).json()
+                u = self.client.post(f"/api/topics/{u['id']}/questions", json={"after_turn_id": last_turn_id, "chat_mode": "answer"}).json()
             q_id = u["snapshot"]["chat"]["turns"][-1]["id"]
             if first_q_id is None:
                 first_q_id = q_id
@@ -1491,6 +1491,919 @@ class MasterV2TestSuite(unittest.TestCase):
         self.assertIn("verb_pattern", g_tags)
         self.assertNotIn("word_choice", g_tags)
         self.assertNotIn("tense_stale", g_tags)
+
+    # ---- V2.4 P0 + P1: Dual-track skeletons, Rehearsal Write+Blind Retell, Role-Reversal Ask, Strict Audit (>3 cards) ----
+    def test_V24_P0_P1_rehearsal_role_reversal_and_strict_audit(self) -> None:
+        self._enable_mock_keys()
+        _write_wav_file(storage.AUDIO_DIR / "ref_costco.wav", 2.0)
+        mat = storage.create_material(
+            "Costco Moat Clip",
+            "Costco keeps its markup capped at fourteen percent and relies on membership renewals for most of its operating profit. Many competitors try to copy low prices, but few can match its warehouse discipline.",
+            "ref_costco.wav",
+            2.0,
+        )
+        u = self.client.post("/api/topics", json={"kind": "material", "material_id": mat["id"], "skill": "ask"}).json()
+        uid = u["id"]
+
+        # Prepare reading -> dual-track telling + asking skeletons + retell_cues
+        dual_chunks_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "skill": "ask",
+                "discussion": "Why do you think Costco's membership model is hard to copy?",
+                "retell_cues": ["14% markup cap", "membership renewals", "operating profit", "warehouse discipline"],
+                "chunks": [
+                    {
+                        "track": "telling",
+                        "pattern": "rely on ... for ...",
+                        "anchor_text": "relies on membership renewals",
+                        "meaning_zh": "依靠……获得……",
+                        "intent_zh": "解释商业核心来源",
+                        "why_zh": "高频工作与投资讲述骨架",
+                        "when_zh": "解释核心驱动因素时",
+                        "register_zh": "日常/职场口语",
+                        "avoid_zh": "后面接名词或动名词",
+                        "mode": "verbatim",
+                        "source_ids": ["s1"],
+                        "example": "Costco relies on membership renewals for most of its profit.",
+                        "transfer_domain_zh": "职场",
+                        "transfer_example": "Our team relies on automated tests for fast releases.",
+                        "alternative": "depends on",
+                    },
+                    {
+                        "track": "asking",
+                        "pattern": "What makes it hard to ...?",
+                        "anchor_text": "",
+                        "meaning_zh": "是什么让……很难做到？",
+                        "intent_zh": "追问竞争壁垒或困难原因",
+                        "why_zh": "避免中式直译 Why is it hard",
+                        "when_zh": "向别人追问核心难点时",
+                        "register_zh": "访谈/工作发问",
+                        "avoid_zh": "不要说 How makes it hard",
+                        "mode": "generated",
+                        "source_ids": ["s2"],
+                        "example": "What makes it hard for competitors to match Costco's model?",
+                        "transfer_domain_zh": "投资",
+                        "transfer_example": "What makes it hard to scale this hardware product?",
+                        "alternative": "Why can't competitors easily copy it?",
+                    },
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=dual_chunks_llm):
+            prep = self.client.post(f"/api/topics/{uid}/prepare", json={"level": "B1+"}).json()
+        self.assertEqual([c["track"] for c in prep["snapshot"]["chunks"]], ["telling", "asking"])
+        self.assertEqual(len(prep["snapshot"]["retell_cues"]), 4)
+
+        # Step 2A: Rehearsal controlled short-writing prompts + strict red-pen audit
+        prompts_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "prompts": [
+                    {"id": "p1", "task_type": "telling", "situation_en": "Explain in one sentence where Costco gets most of its profit.", "intent_zh": "说清利润核心来源", "suggested_skeleton": "rely on ... for ...", "target_weakness_id": ""},
+                    {"id": "p2", "task_type": "telling", "situation_en": "Contrast Costco with regular supermarkets.", "intent_zh": "对比普通超市", "suggested_skeleton": "", "target_weakness_id": ""},
+                    {"id": "p3", "task_type": "asking", "situation_en": "Ask an analyst what makes this model hard to copy.", "intent_zh": "向分析师追问壁垒原因", "suggested_skeleton": "What makes it hard to ...?", "target_weakness_id": ""},
+                ]
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=prompts_llm):
+            u_pr = self.client.post(
+                f"/api/topics/{uid}/rehearsal/prompts",
+                json={},
+                headers={"If-Match": f'"{prep["revision"]}"'},
+            ).json()
+        self.assertEqual(len(u_pr["snapshot"]["rehearsal"]["prompts"]), 3)
+        pset_id = u_pr["snapshot"]["rehearsal"]["prompt_set_id"]
+
+        write_audit_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "summary_zh": "主要问题：问看法误用 How，且漏用不定冠词。",
+                "items": [
+                    {
+                        "prompt_id": "p3",
+                        "passed": False,
+                        "error_tags": ["question_form", "article"],
+                        "issues_zh": ["问看法不应说 How do you think", "big moat 前缺少冠词 a"],
+                        "concise_spoken": "What do you think gives Costco a big moat?",
+                    }
+                ],
+                "detected_weaknesses": [
+                    {
+                        "category": "question_form",
+                        "pattern_key": "how_vs_what_think",
+                        "label_zh": "问看法误用 How（应用 What do you think）",
+                        "quote": "How do you think Costco has big moat?",
+                        "fix": "What do you think gives Costco a big moat?",
+                    }
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=write_audit_llm):
+            u_wr = self.client.post(
+                f"/api/topics/{uid}/rehearsal/write",
+                json={
+                    "prompt_set_id": pset_id,
+                    "answers": [{"prompt_id": "p3", "answer": "How do you think Costco has big moat?"}],
+                },
+                headers={"If-Match": f'"{u_pr["revision"]}"'},
+            ).json()
+        self.assertEqual(len(u_wr["snapshot"]["rehearsal"]["write_audit"]["items"]), 1)
+
+        # Verify weakness persisted with canonical normalized key in /api/weaknesses
+        wk_list = self.client.get("/api/weaknesses").json()
+        self.assertEqual(wk_list["counts"]["active"], 1)
+        wk_id = wk_list["items"][0]["id"]
+        self.assertEqual(wk_list["items"][0]["pattern_key"], "question_form:opinion_wh")
+
+        # Step 2B (NEGATIVE TEST per V2.4-REVIEW §6.4):
+        # Real If-Match upload -> transcribe -> retell submit with a NON-QUESTION statement on the SAME DAY
+        # MUST yield 0 clean_streak_days (never falsely credit question_form on a statement or same day!)
+        retell_wav = _make_wav_bytes(1.5)
+        drf = self.client.post(
+            f"/api/topics/{uid}/drafts",
+            data={"purpose": "retell"},
+            files={"audio": ("retell.wav", retell_wav, "audio/wav")},
+            headers={"If-Match": f'"{u_wr["revision"]}"'},
+        ).json()
+        self.assertIn("unit", drf)
+        self.assertEqual(drf["revision"], u_wr["revision"] + 1)
+
+        with mock.patch(
+            "backend.plugins.groq_asr.transcribe_conversation_audio",
+            return_value={
+                "ok": True,
+                "raw": "Costco caps its markup at 14 percent and relies on membership renewals.",
+                "uncertain_spans": [],
+                "has_chinese": False,
+                "status": "ok",
+            },
+        ):
+            asr = self.client.post(f"/api/topics/{uid}/drafts/{drf['draft_id']}/transcribe", json={}).json()
+        self.assertIn("unit", asr)
+        self.assertEqual(asr["revision"], drf["revision"] + 1)
+
+        retell_audit_neg_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "verdict_zh": "核心点覆盖完整，句式清晰。",
+                "covered_cues": ["14% markup cap", "membership renewals"],
+                "missed_cues": ["warehouse discipline"],
+                "contradicted_facts": [],
+                "sentence_audits": [],
+                "detected_weaknesses": [],
+                "clean_pass_evidence": [
+                    {
+                        "weakness_id": wk_id,
+                        "span": "Costco caps its markup at 14 percent",
+                        "reason_zh": "Statement should NOT pass question_form!",
+                    }
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=retell_audit_neg_llm):
+            r_rt = self.client.post(
+                f"/api/topics/{uid}/rehearsal/retell",
+                json={
+                    "draft_id": drf["draft_id"],
+                    "edited": "Costco caps its markup at 14 percent and relies on membership renewals.",
+                    "attempt_no": 1,
+                    "used_cues": True,
+                },
+                headers={"If-Match": f'"{asr["revision"]}"'},
+            )
+        self.assertEqual(r_rt.status_code, 200, r_rt.text)
+        u_rt = r_rt.json()
+        self.assertEqual(u_rt["snapshot"]["rehearsal"]["retell_audit"]["passed_weaknesses"], [])
+        self.assertEqual(self.client.get("/api/weaknesses").json()["items"][0]["clean_streak_days"], 0)
+
+        # POSITIVE TEST: On a subsequent due day (backdate error to yesterday), an unedited voice QUESTION
+        # with verbatim clean_pass_evidence DOES earn clean_streak_days == 1!
+        conn = storage.get_conn()
+        try:
+            conn.execute("UPDATE weakness_events SET local_day='2026-12-01', occurred_at='2026-12-01T08:00:00Z' WHERE weakness_id=?", (wk_id,))
+            scheduler.recompute_weakness_state_in_conn(conn, wk_id, now_utc=datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc))
+            conn.commit()
+        finally:
+            conn.close()
+
+        drf2 = self.client.post(
+            f"/api/topics/{uid}/drafts",
+            data={"purpose": "retell"},
+            files={"audio": ("retell2.wav", _make_wav_bytes(1.4), "audio/wav")},
+            headers={"If-Match": f'"{u_rt["revision"]}"'},
+        ).json()
+        q_retell_text = "Costco relies on renewals, and what do you think makes its warehouse discipline hard to copy?"
+        with mock.patch(
+            "backend.plugins.groq_asr.transcribe_conversation_audio",
+            return_value={"ok": True, "raw": q_retell_text, "uncertain_spans": [], "has_chinese": False, "status": "ok"},
+        ):
+            asr2 = self.client.post(f"/api/topics/{uid}/drafts/{drf2['draft_id']}/transcribe", json={}).json()
+        retell_audit_pos_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "verdict_zh": "第 2 遍 40s 压缩盲讲流畅且准确发问。",
+                "covered_cues": ["membership renewals", "warehouse discipline"],
+                "missed_cues": [],
+                "contradicted_facts": [],
+                "sentence_audits": [],
+                "detected_weaknesses": [],
+                "clean_pass_evidence": [
+                    {
+                        "weakness_id": wk_id,
+                        "span": "what do you think makes its warehouse discipline hard to copy?",
+                        "reason_zh": "正确使用 What do you think 发问",
+                    }
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=retell_audit_pos_llm):
+            u_rt2 = self.client.post(
+                f"/api/topics/{uid}/rehearsal/retell",
+                json={"draft_id": drf2["draft_id"], "attempt_no": 2, "used_cues": False},
+                headers={"If-Match": f'"{asr2["revision"]}"'},
+            ).json()
+        self.assertEqual(len(u_rt2["snapshot"]["rehearsal"]["retell_attempts"]), 2)
+        self.assertEqual(len(u_rt2["snapshot"]["rehearsal"]["retell_audit"]["passed_weaknesses"]), 1)
+        self.assertEqual(u_rt2["snapshot"]["rehearsal"]["retell_audit"]["passed_weaknesses"][0]["clean_streak_days"], 1)
+
+        # Step 3: Role-Reversal Q&A (chat_mode='ask') + 4 learner turns (with 2 sentences in turn #1!)
+        # + closing_reply=True so final ask turn gets answered!
+        last_tid = None
+        learner_tids = []
+        sentences_4 = [
+            "How do you think Costco keeps price low? Does membership cover all cost?",
+            "Why people pay fee every year?",
+            "What is name of this business strategy?",
+            "Can other store copy it in short time?",
+        ]
+        for idx, s_txt in enumerate(sentences_4):
+            q_llm = {
+                "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+                "text": json.dumps({
+                    "reply": f"Short interviewee response #{idx + 1}.",
+                    "ask_mission_zh": f"追问第 {idx + 1} 个商业细节。",
+                    "ask_mission_type": "probe_detail",
+                    "purpose": "role_reversal_reply",
+                    "opportunity_candidates": [],
+                }),
+            }
+            with mock.patch("backend.plugins.llm_client.generate_text", return_value=q_llm):
+                u_q = self.client.post(
+                    f"/api/topics/{uid}/questions",
+                    json={"after_turn_id": last_tid, "chat_mode": "ask"},
+                ).json()
+            c_turn = u_q["snapshot"]["chat"]["turns"][-1]
+            self.assertEqual(c_turn["turn_mode"], "ask")
+            self.assertTrue(c_turn["ask_mission_zh"])
+
+            t_res = self.client.post(
+                f"/api/topics/{uid}/turns",
+                json={"question_id": c_turn["id"], "text": s_txt},
+            ).json()
+            self.assertEqual(t_res["turn"]["turn_mode"], "ask")
+            last_tid = t_res["turn"]["id"]
+            learner_tids.append(last_tid)
+
+        # Closing reply on the final ask turn (must succeed with no '?' and mark is_closing_reply=True)
+        closing_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "reply": "Most rivals cannot copy it quickly because building warehouse scale and member trust takes years.",
+                "purpose": "closing_reply",
+                "opportunity_candidates": [],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=closing_llm):
+            u_close = self.client.post(
+                f"/api/topics/{uid}/questions",
+                json={"after_turn_id": last_tid, "chat_mode": "ask", "closing_reply": True},
+            ).json()
+        self.assertTrue(u_close["snapshot"]["chat"]["turns"][-1]["is_closing_reply"])
+
+        # Strict Audit: turn #1 has TWO sentences -> MUST produce TWO separate cards (total 5 cards across 4 turns!)
+        strict_review_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "cards": [
+                    {
+                        "sentence_id": f"{learner_tids[0]}_s1",
+                        "turn_id": learner_tids[0],
+                        "quote": "How do you think Costco keeps price low?",
+                        "category": "grammar",
+                        "error_tags": ["question_form", "article"],
+                        "error_details_zh": ["问看法误用 How"],
+                        "intent_zh": "问低价原因",
+                        "concise_spoken": "How does Costco keep prices so low?",
+                        "minimal": "Different minimal should be unified to concise_spoken",
+                        "natural": "Different natural",
+                        "point": "直接问方式用 How does。",
+                        "tag": "question_form",
+                    },
+                    {
+                        "sentence_id": f"{learner_tids[0]}_s2",
+                        "turn_id": learner_tids[0],
+                        "quote": "Does membership cover all cost?",
+                        "category": "grammar",
+                        "error_tags": ["tense_number"],
+                        "error_details_zh": ["all 后可数名词用复数 costs"],
+                        "intent_zh": "问会员费覆盖成本",
+                        "concise_spoken": "Does the membership fee cover all the costs?",
+                        "minimal": "Does the membership fee cover all the costs?",
+                        "natural": "Does the membership fee cover all the costs?",
+                        "point": "all + 复数名词。",
+                        "tag": "tense_number",
+                    },
+                    {
+                        "sentence_id": f"{learner_tids[1]}_s1",
+                        "turn_id": learner_tids[1],
+                        "quote": sentences_4[1],
+                        "category": "grammar",
+                        "error_tags": ["question_form"],
+                        "error_details_zh": ["缺助动词 do"],
+                        "intent_zh": "问年费动机",
+                        "concise_spoken": "Why do people pay the fee every year?",
+                        "minimal": "Why do people pay the fee every year?",
+                        "natural": "Why do people pay the fee every year?",
+                        "point": "一般现在时疑问句加 do。",
+                        "tag": "question_form",
+                    },
+                    {
+                        "sentence_id": f"{learner_tids[2]}_s1",
+                        "turn_id": learner_tids[2],
+                        "quote": sentences_4[2],
+                        "category": "grammar",
+                        "error_tags": ["article"],
+                        "error_details_zh": ["特指名称前加 the"],
+                        "intent_zh": "确认策略名称",
+                        "concise_spoken": "What's the name of this business strategy?",
+                        "minimal": "What's the name of this business strategy?",
+                        "natural": "What's the name of this business strategy?",
+                        "point": "the name of。",
+                        "tag": "article",
+                    },
+                    {
+                        "sentence_id": f"{learner_tids[3]}_s1",
+                        "turn_id": learner_tids[3],
+                        "quote": sentences_4[3],
+                        "category": "grammar",
+                        "error_tags": ["tense_number"],
+                        "error_details_zh": ["other 后用复数 stores"],
+                        "intent_zh": "问竞争者模仿",
+                        "concise_spoken": "Can other stores copy it quickly?",
+                        "minimal": "Can other stores copy it quickly?",
+                        "natural": "Can other stores copy it quickly?",
+                        "point": "other + 复数名词。",
+                        "tag": "tense_number",
+                    },
+                ],
+                "praise_turns": [],
+                "focus_feedback": [],
+                "detected_weaknesses": [],
+                "clean_pass_evidence": [],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=strict_review_llm):
+            rev = self.client.post(f"/api/topics/{uid}/review", json={"strict_audit": True}).json()
+        # Strict audit MUST return all 5 sentence cards (2 from turn #1!) and unify minimal == concise_spoken!
+        cards = rev["snapshot"]["review"]["cards"]
+        self.assertEqual(len(cards), 5)
+        self.assertEqual(cards[0]["minimal"], "How does Costco keep prices so low?")
+        self.assertEqual(cards[0]["concise_spoken"], "How does Costco keep prices so low?")
+        self.assertEqual(rev["snapshot"]["review"]["audit_coverage"]["total_sentences"], 5)
+        self.assertEqual(rev["snapshot"]["review"]["audit_coverage"]["missed_sentences"], 0)
+        self.assertTrue(rev["snapshot"]["review"]["strict_audit"])
+        self.assertEqual(cards[0]["turn_mode"], "ask")
+        self.assertIn("question_form", cards[0]["error_tags"])
+
+    # ---- V2.4 P2: Weakness queue relative D+1/D+3/D+7 cadence, same-day guard, canonical aliases & CRUD ----
+    def test_V24_P2_weakness_scheduler_stabilization_and_crud(self) -> None:
+        conn = storage.get_conn()
+        try:
+            # Canonical alias normalization: all variants collapse into ONE pattern key!
+            for raw_k in ("missing_a", "missing_indefinite_article", "omit_a_an", "article:missing_a", "missing-a"):
+                self.assertEqual(
+                    topics_db.normalize_weakness_key("article", raw_k),
+                    "article:missing_indefinite_singular",
+                )
+
+            d1 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+            wk = scheduler.record_weakness_error_in_conn(
+                conn,
+                unit_id="u_w1",
+                category="article",
+                pattern_key="missing_indefinite_article",
+                label_zh="单数可数名词漏用 a/an",
+                quote="I bought new laptop.",
+                fix="I bought a new laptop.",
+                local_day="2026-12-01",
+                evidence_suffix="e1",
+                now_utc=d1,
+            )
+            wid = wk["id"]
+            self.assertEqual(wk["state"], "active")
+            self.assertEqual(wk["clean_streak_days"], 0)
+            self.assertEqual(wk["occurrences"], 1)
+            self.assertTrue(str(wk["next_due_at"]).startswith("2026-12-02"))  # D+1 relative to error!
+
+            # Duplicate evidence_suffix MUST NOT double-count occurrences!
+            wk_dup = scheduler.record_weakness_error_in_conn(
+                conn,
+                unit_id="u_w1",
+                category="article",
+                pattern_key="omit_a_an",
+                label_zh="单数可数名词漏用 a/an",
+                quote="I bought new laptop.",
+                fix="I bought a new laptop.",
+                local_day="2026-12-01",
+                evidence_suffix="e1",
+                now_utc=d1,
+            )
+            self.assertEqual(wk_dup["id"], wid)
+            self.assertEqual(wk_dup["occurrences"], 1)
+
+            # Same-day clean pass MUST NOT advance clean_streak_days!
+            wk_same = scheduler.record_weakness_clean_pass_in_conn(
+                conn, weakness_id=wid, unit_id="u_w1", local_day="2026-12-01",
+                evidence_suffix="p_same", now_utc=datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(wk_same["clean_streak_days"], 0)
+
+            # Day 2 (D+1) clean pass -> 1/3, next_due_at = D+3 (2026-12-04)!
+            wk = scheduler.record_weakness_clean_pass_in_conn(
+                conn, weakness_id=wid, unit_id="u_w2", local_day="2026-12-02",
+                evidence_suffix="p1", now_utc=datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(wk["clean_streak_days"], 1)
+            self.assertEqual(wk["state"], "active")
+            self.assertTrue(str(wk["next_due_at"]).startswith("2026-12-04"))
+
+            # Day 4 (D+3) clean pass -> 2/3, next_due_at = D+7 (2026-12-08)!
+            wk = scheduler.record_weakness_clean_pass_in_conn(
+                conn, weakness_id=wid, unit_id="u_w3", local_day="2026-12-04",
+                evidence_suffix="p2", now_utc=datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(wk["clean_streak_days"], 2)
+            self.assertTrue(str(wk["next_due_at"]).startswith("2026-12-08"))
+
+            # Day 5 regression error -> resets streak to 0, next_due_at = D+1 (2026-12-06)!
+            wk = scheduler.record_weakness_error_in_conn(
+                conn, unit_id="u_w4", category="article", pattern_key="missing_indefinite_article",
+                label_zh="单数可数名词漏用 a/an", quote="He is good manager.", fix="He is a good manager.",
+                local_day="2026-12-05", evidence_suffix="e2", now_utc=datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(wk["clean_streak_days"], 0)
+            self.assertEqual(wk["occurrences"], 2)
+            self.assertTrue(str(wk["next_due_at"]).startswith("2026-12-06"))
+
+            # 3 subsequent clean days -> stabilizes at 3/3!
+            for idx, day_num in enumerate([6, 8, 12], start=1):
+                wk = scheduler.record_weakness_clean_pass_in_conn(
+                    conn, weakness_id=wid, unit_id=f"u_w_{day_num}", local_day=f"2026-12-{day_num:02d}",
+                    evidence_suffix=f"p_after_{idx}", now_utc=datetime(2026, 12, day_num, 10, 0, tzinfo=timezone.utc),
+                )
+            self.assertEqual(wk["clean_streak_days"], 3)
+            self.assertEqual(wk["state"], "stabilized")
+            self.assertIsNone(wk["next_due_at"])
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Verify CRUD API & Weekly Report summary
+        rep = self.client.get("/api/topics/report/weekly?end_day=2026-12-12&timezone=Asia/Shanghai").json()
+        self.assertEqual(rep["weakness_summary"]["stabilized_count"], 1)
+
+        r_pause = self.client.patch(f"/api/weaknesses/{wid}", json={"state": "paused"})
+        self.assertEqual(r_pause.status_code, 200)
+        self.assertEqual(r_pause.json()["state"], "paused")
+
+        r_resume = self.client.patch(f"/api/weaknesses/{wid}", json={"state": "active"})
+        self.assertEqual(r_resume.status_code, 200)
+        self.assertEqual(r_resume.json()["state"], "active")
+
+        r_reset = self.client.patch(f"/api/weaknesses/{wid}", json={"state": "active", "reset_streak": True})
+        self.assertEqual(r_reset.status_code, 200)
+        self.assertEqual(r_reset.json()["clean_streak_days"], 0)
+
+        r_del = self.client.delete(f"/api/weaknesses/{wid}")
+        self.assertEqual(r_del.status_code, 200)
+        self.assertEqual(self.client.get("/api/weaknesses").json()["items"], [])
+
+    # ---- V2.4-REVIEW §6: P0-1 stale 409, P0-3 consent revocation & view_original, P0-4 delete purge & audio clear ----
+    def test_V24R_P0_consent_revocation_view_original_and_delete_purge(self) -> None:
+        self._enable_mock_keys()
+        # 1. P0-3: Revoking consent via PUT /api/settings immediately clears scopes & blocks LLM/search/ASR/TTS!
+        r_save = self.client.put("/api/settings", json={"values": {"external_consent_ack": "0"}})
+        self.assertEqual(r_save.status_code, 200)
+        c_state = self.client.get("/api/topics/consent").json()
+        self.assertFalse(c_state["acknowledged"])
+        self.assertEqual(c_state["scopes"], [])
+
+        # Incremental consent grant: granting ONLY 'llm' MUST NOT auto-grant 'search' or 'asr'!
+        self.client.patch("/api/topics/consent", json={"scopes": ["llm"]})
+        c_inc = self.client.get("/api/topics/consent").json()
+        self.assertEqual(c_inc["scopes"], ["llm"])
+
+        # Revoke again -> test view_original=True does ZERO LLM calls!
+        self.client.patch("/api/topics/consent", json={"revoke": True})
+        u_orig = self.client.post("/api/topics", json={"kind": "paste", "input": "Original English paragraph for offline read.", "title": "Orig"}).json()
+        with mock.patch("backend.plugins.llm_client.generate_text") as m_llm:
+            r_vo = self.client.post(f"/api/topics/{u_orig['id']}/prepare", json={"view_original": True})
+            self.assertEqual(r_vo.status_code, 200)
+            self.assertEqual(m_llm.call_count, 0)
+
+        # 2. P0-4: Deleting a unit purges its weakness_events & orphan patterns, keeps shared pattern intact!
+        self.client.patch("/api/topics/consent", json={"scopes": ["llm", "asr", "tts", "search"]})
+        u1 = self.client.post("/api/topics", json={"kind": "paste", "input": "Work standup discussion.", "title": "U1"}).json()
+        u2 = self.client.post("/api/topics", json={"kind": "paste", "input": "Travel budget planning.", "title": "U2"}).json()
+        conn = storage.get_conn()
+        try:
+            # Pattern A belongs ONLY to u1 (should be deleted when u1 is deleted)
+            wk_orphan = scheduler.record_weakness_error_in_conn(
+                conn, unit_id=u1["id"], category="prep", pattern_key="depend_on",
+                label_zh="depend 漏用介词 on", quote="It depends the weather.", fix="It depends on the weather.",
+                local_day="2026-12-10", evidence_suffix="orph1",
+            )
+            # Pattern B belongs to BOTH u1 and u2 (should survive with u2's example after u1 is deleted!)
+            wk_shared = scheduler.record_weakness_error_in_conn(
+                conn, unit_id=u1["id"], category="article", pattern_key="missing_a",
+                label_zh="单数可数名词漏用 a/an", quote="I wrote secret quote in U1.", fix="I wrote a secret quote in U1.",
+                local_day="2026-12-10", evidence_suffix="sh1",
+            )
+            scheduler.record_weakness_error_in_conn(
+                conn, unit_id=u2["id"], category="article", pattern_key="missing_a",
+                label_zh="单数可数名词漏用 a/an", quote="I booked cheap hotel in U2.", fix="I booked a cheap hotel in U2.",
+                local_day="2026-12-11", evidence_suffix="sh2",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Also test clearTopicAudio clears rehearsal.retell_audit.audio_url!
+        drf = self.client.post(
+            f"/api/topics/{u2['id']}/drafts",
+            data={"purpose": "retell"},
+            files={"audio": ("r.wav", _make_wav_bytes(1.1), "audio/wav")},
+        ).json()
+        with mock.patch(
+            "backend.plugins.llm_client.generate_text",
+            return_value={
+                "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+                "text": json.dumps({
+                    "verdict_zh": "好", "covered_cues": [], "missed_cues": [],
+                    "contradicted_facts": [], "sentence_audits": [], "detected_weaknesses": [], "clean_pass_evidence": [],
+                }),
+            },
+        ):
+            u2_rt = self.client.post(
+                f"/api/topics/{u2['id']}/rehearsal/retell",
+                json={"draft_id": drf["draft_id"], "edited": "I planned my trip budget carefully."},
+            ).json()
+        self.assertTrue(u2_rt["snapshot"]["rehearsal"]["retell_audit"]["audio_url"])
+        pre_clr = self.client.delete(f"/api/topics/{u2['id']}/audio?preview=true").json()
+        self.client.delete(f"/api/topics/{u2['id']}/audio?preview=false&confirm_revision={pre_clr['impact']['revision']}")
+        u2_after_clr = self.client.get(f"/api/topics/{u2['id']}").json()
+        self.assertIsNone(u2_after_clr["snapshot"]["rehearsal"]["retell_audit"]["audio_url"])
+
+        # Delete u1 -> preview reports weakness_events_count=2; confirm deletes orphan & scrubs u1 quote from shared!
+        pre_del = self.client.delete(f"/api/topics/{u1['id']}?preview=true").json()
+        self.assertEqual(pre_del["impact"]["weakness_events_count"], 2)
+        self.client.delete(f"/api/topics/{u1['id']}?preview=false&confirm_revision={pre_del['impact']['revision']}")
+
+        wks_after = self.client.get("/api/weaknesses").json()["items"]
+        self.assertEqual(len(wks_after), 1)
+        self.assertEqual(wks_after[0]["id"], wk_shared["id"])
+        self.assertEqual(wks_after[0]["occurrences"], 1)
+        self.assertNotIn("secret quote in U1", wks_after[0]["example_wrong"])
+        self.assertIn("cheap hotel in U2", wks_after[0]["example_wrong"])
+        self.assertNotEqual(wks_after[0]["id"], wk_orphan["id"])
+
+    # ---- V2.4-REVIEW §6: Draft isolation, prompt_set_id, transfer reveal-hint, blind-test, counts > 50 ----
+    def test_V24R_P1_draft_isolation_prompt_set_transfer_hint_and_counts(self) -> None:
+        self._enable_mock_keys()
+        u = self.client.post("/api/topics", json={"kind": "paste", "input": "Investment risk and return tradeoffs.", "title": "Inv"}).json()
+        uid = u["id"]
+
+        # 1. Cross-purpose draft isolation: chat draft MUST be rejected by retell with 409 DRAFT_MISMATCH!
+        chat_drf = self.client.post(
+            f"/api/topics/{uid}/drafts",
+            data={"purpose": "chat"},
+            files={"audio": ("c.wav", _make_wav_bytes(1.0), "audio/wav")},
+        ).json()
+        r_cross = self.client.post(
+            f"/api/topics/{uid}/rehearsal/retell",
+            json={"draft_id": chat_drf["draft_id"], "edited": "Trying to reuse chat draft."},
+        )
+        self.assertEqual(r_cross.status_code, 409)
+        self.assertEqual(r_cross.json()["detail"]["code"], "DRAFT_MISMATCH")
+
+        # 2. Stale If-Match on retell returns 409 WITH `current` snapshot and ZERO LLM calls!
+        with mock.patch("backend.plugins.llm_client.generate_text") as m_llm:
+            r_stale = self.client.post(
+                f"/api/topics/{uid}/rehearsal/retell",
+                json={"text": "Risk and return always go together."},
+                headers={"If-Match": '"1"'},
+            )
+            self.assertEqual(r_stale.status_code, 409)
+            self.assertIn("current", r_stale.json()["detail"])
+            self.assertEqual(m_llm.call_count, 0)
+
+        # 3. prompt_set_id mismatch returns 409 before LLM call; refresh prompts clears old write_audit!
+        prompts_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "prompts": [
+                    {"id": "p1", "task_type": "telling", "situation_en": "Explain risk versus return clearly.", "intent_zh": "讲清风险收益", "suggested_skeleton": "", "target_weakness_id": ""},
+                    {"id": "p2", "task_type": "telling", "situation_en": "Describe how diversification lowers risk.", "intent_zh": "讲清分散投资", "suggested_skeleton": "", "target_weakness_id": ""},
+                    {"id": "p3", "task_type": "asking", "situation_en": "Ask an investor how they hedge risk.", "intent_zh": "追问对冲方式", "suggested_skeleton": "", "target_weakness_id": ""},
+                ]
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=prompts_llm):
+            u_p = self.client.post(f"/api/topics/{uid}/rehearsal/prompts", json={}).json()
+        with mock.patch("backend.plugins.llm_client.generate_text") as m_llm:
+            r_bad_pset = self.client.post(
+                f"/api/topics/{uid}/rehearsal/write",
+                json={"prompt_set_id": "stale_set_id", "answers": [{"prompt_id": "p1", "answer": "Risk is high."}]},
+            )
+            self.assertEqual(r_bad_pset.status_code, 409)
+            self.assertEqual(m_llm.call_count, 0)
+
+        # 4. Transfer reveal-hint persists server-side: client passing used_hint=False STILL records used_hint=True!
+        tr_llm = {"ok": True, "provider": "gemini", "model": "gemini-3.8-flash", "text": json.dumps({"question": "How do you manage risk?", "scenario_zh": "风险管理", "hint_starter": "I usually diversify..."})}
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=tr_llm):
+            tr = self.client.post(f"/api/topics/{uid}/transfers", json={}).json()
+        r_rev = self.client.post(f"/api/topics/{uid}/transfers/{tr['transfer_id']}/reveal-hint", json={})
+        self.assertEqual(r_rev.status_code, 200)
+        self.assertTrue(r_rev.json()["transfer"]["hint_revealed"])
+
+        eval_llm = {"ok": True, "provider": "gemini", "model": "gemini-3.8-flash", "text": json.dumps({"clear": True, "verdict_zh": "清楚", "evidence_span": "diversify my funds", "suggestion_zh": ""})}
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=eval_llm):
+            ans = self.client.post(
+                f"/api/topics/{uid}/transfers/{tr['transfer_id']}/answer",
+                json={"text": "I usually diversify my funds across index ETFs.", "used_hint": False},
+            ).json()
+        self.assertTrue(ans["attempt"]["used_hint"])
+        self.assertTrue(ans["transfer"]["used_hint"])
+
+        # 5. Finishing unit blocks subsequent rehearsal writes (409 UNIT_DONE)
+        u_done = self.client.post(f"/api/topics/{uid}/finish", json={"outcome": "practice"}).json()
+        self.assertEqual(u_done["stage"], "done")
+        r_done_wr = self.client.post(
+            f"/api/topics/{uid}/rehearsal/write",
+            json={"answers": [{"prompt_id": "p1", "answer": "Late write"}]},
+        )
+        self.assertEqual(r_done_wr.status_code, 409)
+
+        # 6. Global counts in /api/weaknesses aggregate ALL rows even when > 50 patterns!
+        conn = storage.get_conn()
+        try:
+            for i in range(55):
+                topics_db.upsert_weakness_in_conn(
+                    conn, category="collocation", pattern_key=f"custom_pattern_{i}",
+                    label_zh=f"搭配 {i}", example_wrong="x", example_fix="y",
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        wk_all = self.client.get("/api/weaknesses").json()
+        self.assertEqual(wk_all["counts"]["active"], 55)
+
+    # ---- V2.4-REVIEW §6.3: Bad LLM outputs rejected + turn edit invalidates weakness_events + 301-char TTS ----
+    def test_V24R_S4_bad_llm_outputs_invalidation_and_tts_limit(self) -> None:
+        self._enable_mock_keys()
+        settings = {"gemini_api_key": "k"}
+
+        # 1. Duplicate prompt_id rejected; missing asking prompt rejected
+        dup_prompts = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "prompts": [
+                    {"id": "p1", "task_type": "telling", "situation_en": "Explain this concept to a colleague.", "intent_zh": "a"},
+                    {"id": "p1", "task_type": "telling", "situation_en": "Describe another practical use case.", "intent_zh": "b"},
+                    {"id": "p3", "task_type": "asking", "situation_en": "Ask a colleague about the tradeoff.", "intent_zh": "c"},
+                ]
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=dup_prompts):
+            self.assertFalse(
+                coach.generate_rehearsal_prompts(
+                    topic_title="T", reading_summary="text", chunks=[], due_weaknesses=[], settings=settings
+                )["ok"]
+            )
+
+        no_ask_prompts = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "prompts": [
+                    {"id": "p1", "task_type": "telling", "situation_en": "Explain this concept to a colleague.", "intent_zh": "a"},
+                    {"id": "p2", "task_type": "telling", "situation_en": "Describe another practical use case.", "intent_zh": "b"},
+                    {"id": "p3", "task_type": "telling", "situation_en": "Summarize the main tradeoff briefly.", "intent_zh": "c"},
+                ]
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=no_ask_prompts):
+            self.assertFalse(
+                coach.generate_rehearsal_prompts(
+                    topic_title="T", reading_summary="text", chunks=[], due_weaknesses=[], settings=settings
+                )["ok"]
+            )
+
+        # 2. Write audit: string "false" / contradictory passed=True with error_tags / missing submitted prompt_id rejected!
+        bad_write_str_bool = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "summary_zh": "s",
+                "items": [{"prompt_id": "p1", "passed": "false", "error_tags": [], "issues_zh": [], "concise_spoken": "Good."}],
+                "detected_weaknesses": [],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=bad_write_str_bool):
+            self.assertFalse(
+                coach.audit_rehearsal_writing(
+                    topic_title="T",
+                    prompts_and_answers=[{"prompt_id": "p1", "answer": "Bad."}],
+                    due_weaknesses=[],
+                    settings=settings,
+                )["ok"]
+            )
+
+        bad_write_missing = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "summary_zh": "s",
+                "items": [{"prompt_id": "p1", "passed": True, "error_tags": [], "issues_zh": [], "concise_spoken": "Good."}],
+                "detected_weaknesses": [],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=bad_write_missing):
+            self.assertFalse(
+                coach.audit_rehearsal_writing(
+                    topic_title="T",
+                    prompts_and_answers=[
+                        {"prompt_id": "p1", "answer": "Good."},
+                        {"prompt_id": "p2", "answer": "Also submitted."},
+                    ],
+                    due_weaknesses=[],
+                    settings=settings,
+                )["ok"]
+            )
+
+        # 3. Retell audit: fabricated-only sentence_audits rejected (never silently 0 errors!)
+        fake_retell = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "verdict_zh": "v",
+                "covered_cues": ["cue1"],
+                "missed_cues": ["cue1"],
+                "sentence_audits": [
+                    {"quote": "Fabricated sentence never spoken.", "error_tags": ["article"], "issues_zh": ["x"], "concise_spoken": "Fix."}
+                ],
+                "detected_weaknesses": [],
+                "clean_pass_evidence": [],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=fake_retell):
+            self.assertFalse(
+                coach.audit_blind_retell(
+                    topic_title="T",
+                    retell_cues=["cue1"],
+                    retell_text="I actually said something else.",
+                    due_weaknesses=[],
+                    settings=settings,
+                )["ok"]
+            )
+
+        # 4. Ask-mode coach question: English question leak in ask_mission_zh OR non-clarify '?' hijack rejected!
+        leak_ask_q = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "reply": "We cut delivery times last quarter.",
+                "ask_mission_zh": "你可以问 What makes it hard to cut delivery times?",
+                "ask_mission_type": "probe_reason",
+                "purpose": "role_reversal_reply",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=leak_ask_q):
+            self.assertFalse(
+                coach.generate_coach_question(
+                    topic_title="T", reading_summary="text", skill="ask", goal=4, turns=[],
+                    focus_chunks=[], due_expressions=[], settings=settings, turn_mode="ask",
+                )["ok"]
+            )
+
+        hijack_ask_q = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "reply": "We cut delivery times. What do you think about our team?",
+                "ask_mission_zh": "追问对方是如何缩短交付时间的。",
+                "ask_mission_type": "probe_reason",
+                "purpose": "role_reversal_reply",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=hijack_ask_q):
+            self.assertFalse(
+                coach.generate_coach_question(
+                    topic_title="T", reading_summary="text", skill="ask", goal=4, turns=[],
+                    focus_chunks=[], due_expressions=[], settings=settings, turn_mode="ask",
+                )["ok"]
+            )
+
+        # 5. Same-audit error+pass conflict rejected + turn edit invalidates weakness_events + 301-char TTS 422!
+        u = self.client.post("/api/topics", json={"kind": "paste", "input": "Daily commute habits.", "title": "Commute"}).json()
+        q_llm = {"ok": True, "provider": "gemini", "model": "gemini-3.8-flash", "text": json.dumps({"reply": "How do you commute?", "purpose": "opening", "opportunity_candidates": []})}
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=q_llm):
+            u = self.client.post(f"/api/topics/{u['id']}/questions", json={"after_turn_id": None, "chat_mode": "answer"}).json()
+        q1_id = u["snapshot"]["chat"]["turns"][0]["id"]
+        drf = self.client.post(
+            f"/api/topics/{u['id']}/drafts",
+            data={"purpose": "chat"},
+            files={"audio": ("c1.wav", _make_wav_bytes(1.1), "audio/wav")},
+        ).json()
+        with mock.patch(
+            "backend.plugins.groq_asr.transcribe_conversation_audio",
+            return_value={"ok": True, "raw": "I take bus to office every day.", "uncertain_spans": [], "has_chinese": False, "status": "ok"},
+        ):
+            self.client.post(f"/api/topics/{u['id']}/drafts/{drf['draft_id']}/transcribe", json={})
+        t1 = self.client.post(
+            f"/api/topics/{u['id']}/turns",
+            json={"question_id": q1_id, "draft_id": drf["draft_id"]},
+        ).json()["turn"]
+
+        # Create pre-existing weakness from yesterday
+        conn = storage.get_conn()
+        try:
+            wk_art = scheduler.record_weakness_error_in_conn(
+                conn, unit_id="other_u", category="article", pattern_key="missing_a",
+                label_zh="单数可数名词漏用 a/an", quote="I saw dog.", fix="I saw a dog.",
+                local_day="2026-12-01", evidence_suffix="pre1",
+                now_utc=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Review simultaneously detects article:missing_a error AND claims clean_pass for wk_art -> pass MUST be rejected!
+        long_301 = "I usually take the bus to the office every single weekday morning " + ("very carefully " * 18)
+        self.assertGreater(len(long_301), 300)
+        conflict_review_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "cards": [{
+                    "sentence_id": f"{t1['id']}_s1",
+                    "turn_id": t1["id"],
+                    "quote": "I take bus to office every day.",
+                    "category": "grammar",
+                    "error_tags": ["article"],
+                    "error_details_zh": ["bus 前缺少冠词"],
+                    "intent_zh": "坐公交上班",
+                    "concise_spoken": long_301,
+                    "minimal": long_301,
+                    "natural": long_301,
+                    "point": "加冠词",
+                    "tag": "article",
+                }],
+                "praise_turns": [],
+                "focus_feedback": [],
+                "detected_weaknesses": [{
+                    "category": "article",
+                    "pattern_key": "missing_a",
+                    "label_zh": "单数可数名词漏用 a/an",
+                    "quote": "I take bus to office every day.",
+                    "fix": "I take the bus to the office every day.",
+                }],
+                "clean_pass_evidence": [{
+                    "weakness_id": wk_art["id"],
+                    "turn_id": t1["id"],
+                    "span": "I take bus to office",
+                    "reason_zh": "Conflicting pass",
+                }],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=conflict_review_llm):
+            rev = self.client.post(f"/api/topics/{u['id']}/review", json={"strict_audit": True}).json()
+        # Conflict blocked clean pass, 301-char flagged tts_too_long, /speech returns 422 TEXT_TOO_LONG!
+        self.assertEqual(rev["snapshot"]["review"]["weakness_updates"]["passed"], [])
+        c0 = rev["snapshot"]["review"]["cards"][0]
+        self.assertTrue(c0["tts_too_long"])
+        r_tts_long = self.client.post(
+            f"/api/topics/{u['id']}/speech",
+            json={"source_id": c0["id"], "variant": "minimal"},
+        )
+        self.assertEqual(r_tts_long.status_code, 422)
+        self.assertEqual(r_tts_long.json()["detail"]["code"], "TEXT_TOO_LONG")
+
+        # Editing learner turn t1 MUST invalidate weakness_events recorded from t1 and recompute occurrences back to 1!
+        wk_before_edit = next(w for w in self.client.get("/api/weaknesses").json()["items"] if w["id"] == wk_art["id"])
+        self.assertEqual(wk_before_edit["occurrences"], 2)
+        self.client.patch(
+            f"/api/topics/{u['id']}/turns/{t1['id']}",
+            json={"edited": "I take the bus to the office every day.", "reason": "asr_fix"},
+        )
+        wk_after_edit = next(w for w in self.client.get("/api/weaknesses").json()["items"] if w["id"] == wk_art["id"])
+        self.assertEqual(wk_after_edit["occurrences"], 1)
 
 
 if __name__ == "__main__":

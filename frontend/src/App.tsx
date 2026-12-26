@@ -28,7 +28,9 @@ export default function App() {
     focusId?: string | null;
   } | null>(null);
   const [topicInitialSkill, setTopicInitialSkill] = useState<TopicSkill | null>(null);
+  const [topicInitialMaterialId, setTopicInitialMaterialId] = useState<number | null>(null);
   const [libraryInitialSection, setLibraryInitialSection] = useState<LibrarySection | undefined>(undefined);
+  const [libraryExpressionSubTab, setLibraryExpressionSubTab] = useState<"expressions" | "weaknesses">("expressions");
   const [navNotice, setNavNotice] = useState<string | null>(null);
   const topicDrillCtxRef = useRef<TopicDrillContext | null>(null);
   useEffect(() => {
@@ -264,13 +266,19 @@ export default function App() {
             initialView={topicNavTarget?.view}
             initialFocusId={topicNavTarget?.focusId}
             initialSkill={topicInitialSkill}
+            initialMaterialId={topicInitialMaterialId}
             onConsumeInitialTarget={() => setTopicNavTarget(null)}
+            onConsumeInitialMaterial={() => setTopicInitialMaterialId(null)}
             onEnterStudioDrill={handleEnterStudioDrill}
             onMaterialCreated={handleMaterialCreated}
             onGoStudioLinkImport={() => navigate("studio")}
             onGoSettings={() => navigate("settings")}
-            onGoLibrary={(tab) => {
+            onConsentUpdated={() => {
+              api.getSettings().then(setSettings).catch(() => {});
+            }}
+            onGoLibrary={(tab, subTab) => {
               setLibraryInitialSection(tab || "topics");
+              setLibraryExpressionSubTab(subTab || "expressions");
               navigate("library");
             }}
           />
@@ -287,6 +295,12 @@ export default function App() {
             onExitTopicDrill={() => setTopicDrillContext(null)}
             onNextTopicDrill={() => void handleNextTopicDrill()}
             onGoTopicTransfer={() => void handleGoTopicTransfer()}
+            onStartDailyPackFromMaterial={(mat) => {
+              setTopicDrillContext(null);
+              setTopicNavTarget(null);
+              setTopicInitialMaterialId(mat.id);
+              navigate("topics");
+            }}
             onActivateSession={handleActivateSession}
             onUpdateSessionCache={handleUpdateSessionCache}
             onClearActiveSession={() => setActiveSession(null)}
@@ -300,6 +314,7 @@ export default function App() {
             materials={materials}
             sessions={sessions}
             initialSection={libraryInitialSection}
+            initialExpressionSubTab={libraryExpressionSubTab}
             onRefresh={loadAll}
             onOpenSession={(s) => {
               setTopicDrillContext(null);

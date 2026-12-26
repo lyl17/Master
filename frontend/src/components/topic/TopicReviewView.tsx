@@ -4,21 +4,35 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
   Loader2,
+  Mic,
   Pencil,
   Play,
   RefreshCw,
   Settings,
+  Square,
   Volume2,
 } from "lucide-react";
 import { topicsApi } from "../../api/topics";
 import type { AudioFocusController } from "../../hooks/useAudioFocus";
-import type { DrillVariant, ReviewCard, TopicUnit, WordDiffOp } from "../../types/topics";
+import { useVoiceCapture } from "../../hooks/useVoiceCapture";
+import {
+  WEAKNESS_CATEGORY_LABELS,
+  type DrillVariant,
+  type ReviewCard,
+  type TopicUnit,
+  type WordDiffOp,
+} from "../../types/topics";
 
 interface TopicReviewViewProps {
   unit: TopicUnit;
   audioFocus: AudioFocusController;
   initialFocusId?: string | null;
+  onFocusCardChange?: (cardId: string | null) => void;
   onUnitUpdated: (u: TopicUnit) => void;
   onLaunchDrill: (
     queue: { source_id: string; variant: DrillVariant; confirmed?: boolean }[]
@@ -73,6 +87,7 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
   unit,
   audioFocus,
   initialFocusId,
+  onFocusCardChange,
   onUnitUpdated,
   onLaunchDrill,
   onSkipToTransfer,
@@ -114,9 +129,43 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
   const [editTurnText, setEditTurnText] = useState("");
   const [regenerating, setRegenerating] = useState(false);
   const [drilling, setDrilling] = useState(false);
+  const [showAllCards, setShowAllCards] = useState(false);
+  // Upgrade #4: inline blind re-say (hide rewrite + local playback without extra API cost)
+  const [hideRewriteForResay, setHideRewriteForResay] = useState(false);
+  const [localResayUrl, setLocalResayUrl] = useState<string | null>(null);
 
   const activeCard: ReviewCard | null = cards[activeCardIdx] || cards[0] || null;
   const effectiveIds = multiQueueIds.length > 0 ? multiQueueIds : activeCard ? [activeCard.id] : [];
+  const queuedFirstIdx = multiQueueIds.length > 0 ? cards.findIndex((c) => c.id === multiQueueIds[0]) : -1;
+
+  // Persist currently viewed card immediately for refresh recovery (P1-4!)
+  const selectCardIdx = (idx: number) => {
+    setActiveCardIdx(idx);
+    setHideRewriteForResay(false);
+    if (localResayUrl) {
+      URL.revokeObjectURL(localResayUrl);
+      setLocalResayUrl(null);
+    }
+    const target = cards[idx];
+    onFocusCardChange?.(target?.id || null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (localResayUrl) URL.revokeObjectURL(localResayUrl);
+    };
+  }, [localResayUrl]);
+
+  const resayVoice = useVoiceCapture({
+    audioFocus,
+    maxSeconds: 25,
+    minMs: 300,
+    filePrefix: "resay",
+    onCaptured: (file) => {
+      if (localResayUrl) URL.revokeObjectURL(localResayUrl);
+      setLocalResayUrl(URL.createObjectURL(file));
+    },
+  });
 
   const getTurnById = (tid: string) => turns.find((t) => t.id === tid);
   const getQuestionForTurn = (tid: string) => {
@@ -237,10 +286,24 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
 
   return (
     <div className="mx-auto max-w-[1152px] pb-24 lg:pb-10">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-        <div className="flex items-center gap-2">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium text-slate-700">{unit.title}</span>
-          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px]">第 3 步 · 对话复盘</span>
+          {review.audit_coverage && (
+            <span
+              className={`rounded px-2 py-0.5 text-[11px] ${
+                review.audit_coverage.missed_sentences > 0
+                  ? "bg-amber-50 text-amber-800"
+                  : "bg-slate-100 text-slate-600"
+              }`}
+            >
+              已审 {review.audit_coverage.audited_sentences}/{review.audit_coverage.total_sentences} 句 · 需修{" "}
+              {review.audit_coverage.issue_cards} 句
+              {review.audit_coverage.missed_sentences > 0
+                ? `（漏审 ${review.audit_coverage.missed_sentences} 句）`
+                : ""}
+            </span>
+          )}
           {review.stale && (
             <button
               type="button"
@@ -262,6 +325,24 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
         {/* Left: Primary Review Card or Zero-Error Praise Selection */}
         <article className="studio-card p-5 sm:p-8">
           {cards.length === 0 ? (
+            praiseTurns.length === 0 ? (
+              <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-5 text-xs text-amber-900">
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <AlertCircle className="h-4 w-4" />
+                  本次复盘暂未产出有效逐句评测
+                </div>
+                <p>可能是模型返回格式异常或超时。请点击下方按钮重新生成严格逐句复盘。</p>
+                <button
+                  type="button"
+                  disabled={regenerating}
+                  onClick={handleRegenerateReview}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${regenerating ? "animate-spin" : ""}`} />
+                  重新生成逐句复盘
+                </button>
+              </div>
+            ) : (
             <div className="space-y-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-emerald-700">
                 <CheckCircle2 className="h-5 w-5" />
@@ -307,6 +388,7 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
                 })}
               </div>
             </div>
+            )
           ) : (
             activeCard && (() => {
               const turn = getTurnById(activeCard.turn_id);
@@ -323,11 +405,58 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
               return (
                 <div className="space-y-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-sky-700">
-                      对话复盘 · {cards.length} 处值得练（当前第 {activeCardIdx + 1} / {cards.length} 句）
-                    </span>
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">{tagLabel}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-sky-700">
+                        {review.strict_audit ? "严格逐句审计" : "对话复盘"} · 共 {cards.length} 句（当前第 {activeCardIdx + 1} / {cards.length} 句）
+                      </span>
+                      {activeCard.turn_mode === "ask" && (
+                        <span className="rounded bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+                          主动发问句
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(activeCard.error_tags || []).map((et) => (
+                        <span key={et} className="rounded bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                          {WEAKNESS_CATEGORY_LABELS[et] || et}
+                        </span>
+                      ))}
+                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">{tagLabel}</span>
+                    </div>
                   </div>
+
+                  {review.weakness_updates &&
+                    (review.weakness_updates.recorded.length > 0 || review.weakness_updates.passed.length > 0) && (
+                      <div className="space-y-1.5 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs">
+                        {review.weakness_updates.recorded.length > 0 && (
+                          <div className="text-amber-950">
+                            <strong>已记入回炉库：</strong>
+                            {review.weakness_updates.recorded
+                              .map((w) => `${WEAKNESS_CATEGORY_LABELS[w.category] || w.category}·${w.label_zh}（第${w.occurrences}次）`)
+                              .join("；")}
+                          </div>
+                        )}
+                        {review.weakness_updates.passed.length > 0 && (
+                          <div className="text-emerald-900">
+                            <strong>历史卡壳点脱稿过关：</strong>
+                            {review.weakness_updates.passed
+                              .map((w) => `${w.label_zh}（${w.clean_streak_days}/${w.target_clean_days}天${w.state === "stabilized" ? " · 已稳固" : ""}）`)
+                              .join("；")}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                  {activeCard.error_details_zh && activeCard.error_details_zh.length > 0 && (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50/60 px-3.5 py-2.5 text-xs text-rose-950">
+                      <div className="font-semibold text-rose-800">逐条硬错诊断：</div>
+                      <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                        {activeCard.error_details_zh.map((d, i) => (
+                          <li key={i}>{d}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
                   {activeCard.intent_zh && (
                     <h1 tabIndex={-1} className="text-xl font-bold text-slate-900 sm:text-2xl">
@@ -403,9 +532,21 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
                     )}
                   </div>
 
-                  {/* Selectable variants */}
+                  {/* Selectable variants (Upgrade #4: single concise spoken version in strict_audit + inline blind re-say!) */}
                   <div>
-                    <h3 className="mb-2 text-sm font-semibold text-slate-900">选一句合成美音并进工作台精修</h3>
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-slate-900">
+                        {review.strict_audit ? "最简洁自然口语版（直接脱口重说这 1 句）" : "选一句合成美音并进工作台精修"}
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setHideRewriteForResay((v) => !v)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-sky-700 hover:underline"
+                      >
+                        {hideRewriteForResay ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                        {hideRewriteForResay ? "显示改写核对" : "遮住改写再说一遍"}
+                      </button>
+                    </div>
                     <div className="space-y-2.5">
                       <div
                         className={`rounded-xl border p-3.5 transition ${
@@ -418,27 +559,73 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
                             onClick={() => setSelectedVariantByCard((p) => ({ ...p, [activeCard.id]: "minimal" }))}
                             className="flex-1 text-left"
                           >
-                            <div lang="en" className="text-base font-semibold text-slate-900">
-                              {variant === "minimal" ? "✓ " : ""}
-                              {activeCard.minimal}
+                            {hideRewriteForResay ? (
+                              <div className="rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-600">
+                                已遮住改写文本 — 看着上方错误点，脱口把正确句子说出来，再点「显示改写核对」。
+                              </div>
+                            ) : (
+                              <div lang="en" className="text-base font-semibold text-slate-900">
+                                {variant === "minimal" ? "✓ " : ""}
+                                {activeCard.concise_spoken || activeCard.minimal}
+                              </div>
+                            )}
+                            <div className="mt-0.5 text-xs text-slate-500">
+                              最简洁自然口语版 · 推荐先脱口重说 1 遍，需要细抠发音再进工作台
                             </div>
-                            <div className="mt-0.5 text-xs text-slate-500">最小修正 · 保留你的原意和语气（推荐）</div>
                           </button>
                           {ttsReady && (
                             <button
                               type="button"
-                              aria-label="试听最小修正句"
+                              disabled={Boolean(activeCard.tts_too_long)}
+                              aria-label="试听最简洁口语版"
                               onClick={() => handlePreviewTTS(activeCard.id, "minimal")}
-                              className="grid min-h-[38px] min-w-[38px] place-items-center rounded-lg text-sky-700 hover:bg-sky-100"
-                              title="试听美音示范"
+                              className="grid min-h-[38px] min-w-[38px] place-items-center rounded-lg text-sky-700 hover:bg-sky-100 disabled:opacity-40"
+                              title={activeCard.tts_too_long ? "超过 300 字符，暂不合成长音频" : "试听美音示范"}
                             >
                               <Volume2 className="h-4 w-4" />
                             </button>
                           )}
                         </div>
+
+                        {/* Inline 1-tap blind re-say recorder (local playback, zero extra API cost) */}
+                        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-200/70 pt-2.5 text-xs">
+                          {!resayVoice.recordingOrRequesting ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setHideRewriteForResay(true);
+                                void resayVoice.start();
+                              }}
+                              className="studio-action min-h-[34px] text-xs text-rose-700"
+                            >
+                              <Mic className="h-3.5 w-3.5" />
+                              遮字录音重说这句
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => resayVoice.stop(false)}
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white"
+                            >
+                              <Square className="h-3 w-3 fill-current" />
+                              说完停止 ({resayVoice.seconds}s)
+                            </button>
+                          )}
+                          {localResayUrl && !resayVoice.recordingOrRequesting && (
+                            <button
+                              type="button"
+                              onClick={() => audioFocus.playUrl(`resay-play:${activeCard.id}`, localResayUrl)}
+                              className="studio-action min-h-[34px] text-xs text-sky-700"
+                            >
+                              <Play className="h-3 w-3" />
+                              回听刚才重说
+                            </button>
+                          )}
+                          {resayVoice.error && <span className="text-rose-600">{resayVoice.error}</span>}
+                        </div>
                       </div>
 
-                      {activeCard.natural && activeCard.natural !== activeCard.minimal && (
+                      {!review.strict_audit && activeCard.natural && activeCard.natural !== activeCard.minimal && (
                         <div
                           className={`rounded-xl border p-3.5 transition ${
                             variant === "natural" ? "border-sky-500 bg-sky-50" : "border-slate-200 bg-white"
@@ -551,50 +738,62 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
           {cards.length > 1 && (
             <div className="mb-4 space-y-1.5 border-t border-slate-100 pt-3">
               <div className="text-xs font-semibold text-slate-600">
-                其他待练句（默认练当前查看句；点「+ 串联」可连续练至多 3 句）
+                今日优先重说（默认先看前 2 句，共 {cards.length} 句；点「+ 串联」可连续精修）
               </div>
-              {cards.map((c, idx) => {
-                const qPos = multiQueueIds.indexOf(c.id);
-                const inQueue = qPos >= 0;
-                return (
-                  <div
-                    key={c.id}
-                    className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs ${
-                      idx === activeCardIdx ? "border-sky-400 bg-sky-50/70" : "border-slate-200 bg-white"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setActiveCardIdx(idx)}
-                      className="min-h-[32px] min-w-0 flex-1 truncate text-left font-medium text-slate-800"
-                    >
-                      #{idx + 1} {c.minimal}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`第 ${idx + 1} 句${inQueue ? "已加入串联队列，点击移除" : "加入串联队列"}`}
-                      aria-pressed={inQueue}
-                      onClick={() => toggleQueue(c.id)}
-                      className={`min-h-[32px] shrink-0 rounded px-2 py-0.5 text-[11px] font-medium ${
-                        inQueue ? "bg-sky-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              <div className="max-h-[300px] space-y-1.5 overflow-y-auto pr-0.5">
+                {(showAllCards ? cards : cards.slice(0, 2)).map((c, idx) => {
+                  const qPos = multiQueueIds.indexOf(c.id);
+                  const inQueue = qPos >= 0;
+                  return (
+                    <div
+                      key={c.id}
+                      className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs ${
+                        idx === activeCardIdx ? "border-sky-400 bg-sky-50/70" : "border-slate-200 bg-white"
                       }`}
                     >
-                      {inQueue ? (
-                        <>
-                          <Check className="mr-0.5 inline h-3 w-3" />
-                          顺位 {qPos + 1}
-                        </>
-                      ) : (
-                        "+ 串联"
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
+                      <button
+                        type="button"
+                        onClick={() => selectCardIdx(idx)}
+                        className="min-h-[32px] min-w-0 flex-1 truncate text-left font-medium text-slate-800"
+                      >
+                        #{idx + 1} {c.concise_spoken || c.minimal}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`第 ${idx + 1} 句${inQueue ? "已加入串联队列，点击移除" : "加入串联队列"}`}
+                        aria-pressed={inQueue}
+                        onClick={() => toggleQueue(c.id)}
+                        className={`min-h-[32px] shrink-0 rounded px-2 py-0.5 text-[11px] font-medium ${
+                          inQueue ? "bg-sky-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                        }`}
+                      >
+                        {inQueue ? (
+                          <>
+                            <Check className="mr-0.5 inline h-3 w-3" />
+                            顺位 {qPos + 1}
+                          </>
+                        ) : (
+                          "+ 串联"
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              {cards.length > 2 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllCards((v) => !v)}
+                  className="inline-flex items-center gap-1 pt-1 text-xs font-medium text-sky-700 hover:underline"
+                >
+                  {showAllCards ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                  {showAllCards ? "收起到重点 2 句" : `展开其余 ${cards.length - 2} 句完整审计`}
+                </button>
+              )}
             </div>
           )}
 
-          {/* F31 & R10 fix: Primary CTA matches TTS availability and drills the exact active/queued sentence */}
+          {/* P1-4 (R10) fix: CTA text ALWAYS matches the exact source_id sent to /drills! */}
           <div className="space-y-2.5">
             {unconfirmedCardIndex >= 0 && (
               <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
@@ -607,7 +806,12 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
                 {(cards.length > 0 || selectedPraiseTurnId) && (
                   <button
                     type="button"
-                    disabled={drilling || Boolean(review.stale) || unconfirmedCardIndex >= 0}
+                    disabled={
+                      drilling ||
+                      Boolean(review.stale) ||
+                      unconfirmedCardIndex >= 0 ||
+                      (multiQueueIds.length === 0 && Boolean(activeCard?.tts_too_long))
+                    }
                     onClick={handleStartDrills}
                     className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                   >
@@ -615,11 +819,23 @@ export const TopicReviewView: React.FC<TopicReviewViewProps> = ({
                     {drilling
                       ? "正在合成美音参考…"
                       : multiQueueIds.length > 1
-                      ? `依次精修已选 ${multiQueueIds.length} 句`
+                      ? `依次精修串联队列 ${multiQueueIds.length} 句`
+                      : multiQueueIds.length === 1
+                      ? `精修串联队列第 1 句（#${queuedFirstIdx + 1}）`
                       : cards.length > 0
-                      ? `精修第 ${activeCardIdx + 1} 句（合成美音）`
+                      ? `精修当前第 ${activeCardIdx + 1} 句（合成美音）`
                       : "精修所选原句（合成美音）"}
                     {!drilling && <ArrowRight className="h-4 w-4" />}
+                  </button>
+                )}
+                {multiQueueIds.length > 0 && activeCard && (multiQueueIds.length > 1 || multiQueueIds[0] !== activeCard.id) && (
+                  <button
+                    type="button"
+                    disabled={drilling || Boolean(review.stale)}
+                    onClick={() => setMultiQueueIds([])}
+                    className="w-full text-center text-xs font-medium text-sky-700 hover:underline"
+                  >
+                    清空串联队列，改精修当前第 {activeCardIdx + 1} 句
                   </button>
                 )}
                 <button

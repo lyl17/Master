@@ -104,3 +104,31 @@
 ### 仍需真机浏览器复核的边界
 
 - 本会话环境未开启 Chrome Remote Debugging 且未安装 Playwright，因此 **R01/R02 真实麦克风录音与取消手势**、**R10 浏览器刷新恢复** 及 **A17 多视口布局（1440/1280/768/390/200%）** 需在本地启动 `./start.sh` 后于浏览器或 Playwright 复测确认。
+
+## 五、`V2.4-REVIEW.md` 全面整改与每日 25 分钟体验升级
+
+复查与验证时间：2026-12-26
+- 后端自动化测试与第 6 节回归集：`.venv/bin/python -m unittest tests/test_master_v2.py -v` — **24/24 通过**（2.78s）
+- 前端 TypeScript 编译与生产构建：`cd frontend && npm run build` — **0 报错**（1.94s）
+- 格式与数据完整性：`git diff --check` 通过；`data/studio.db` SHA-256 全程未变（`bf1959cc5fca3562abda129e58d48adf60cfdf99bca18015db897da95aab5b2f`）；`data/audio/` 仍为 24 个原文件
+
+### 1. P0 阻断项（全部关闭）
+
+- **P0-1（脱稿复述 409 版本冲突）**：`upload_audio_draft` 与 `transcribe_audio_draft` 按 `drafts_by_purpose` 隔离保存草稿并直接返回最新 `unit`；`submit_rehearsal_retell` / `submit_rehearsal_writing` / `prepare_rehearsal_prompts` 在调用 LLM 前校验 `stage != "done"` 与 `expected_rev`，409 一律附带 `current` 快照；`TopicRehearsalView.tsx` 实时同步 `unit` 版本并在刷新后水合待提交复述草稿。
+- **P0-2（麦克风状态机泄漏）**：`useVoiceCapture.ts` 引入显式四态机 `idle -> requesting -> recording -> stopping`，释放/取消 `requesting` 阶段会在 `getUserMedia` 返回时立即 `stop()` 全部轨道；包装 `MediaRecorder` 构造/`start`/`onerror` 异常清理；超时检测移出 React state updater；`TopicRehearsalView` 切离 2B 与 `TopicChatView` 切文字/失焦/释放指针立即 `voice.stop(true)`。
+- **P0-3（外发授权漏洞与撤销失效）**：`storage.py` 显式持久化 `"0"` 与空作用域不回落环境变量，保存 `external_consent_ack="0"` 自动清空 `external_consent_scopes`；`TopicPage.tsx` 与 `TopicHome.tsx` 改为按需单作用域增量授权；`prepare_reading(view_original=True)` 零外部调用；`/guide/refresh` 补齐 `tts` 授权校验；`SettingsPage.tsx` 取消勾选同步清空作用域。
+- **P0-4（删除主题残留卡壳点原话 & 清原声遗漏复述音频）**：`delete_topic_unit` 同事务级联清理 `weakness_events`、删除孤儿 `weakness_patterns`、重建共享错因的例句与计数并清理其他单元缓存快照；预览返回 `weakness_events_count`；`clear_topic_audio` 同步清空 `retell_audit` 与 `retell_attempts` 音频引用。
+
+### 2. P1 与 §4 审计/回炉证据链加固
+
+- **草稿隔离与状态恢复（P1-1 ~ P1-5）**：跨用途草稿提交返回 `409 DRAFT_MISMATCH`；`prompt_set_id` 校验防换题错位提交，刷新题目自动归档并清除旧 `write_audit`；未提交短写按 `unit.id + prompt_set_id` 存入 `sessionStorage`；复盘切卡即时回写 `reviewFocusId`；R10 单项队列按钮文案严格对齐实际合成 `source_id` 并提供一键清空队列改练当前句；换题点「看起手式」即时落库 `POST /api/topics/{id}/transfers/{tid}/reveal-hint`。
+- **§4.1–§4.3 模型输出防御**：短写题强制 3 题唯一 ID 且同含 `telling` + `asking`；批改要求严格布尔 `passed`、禁止与 `error_tags` 矛盾、覆盖全部已提交题号；复述区分 `source_facts` 事实反转、`covered/missed_cues` 互斥且全部引文失效即拒收；角色反转 `ask` 模式轮换 5 类发问意图、禁止英文问句泄露与非澄清反问劫持；严格复盘按单句切分（`{turn_id}_s{idx}`）不漏第 2 句，统一 `concise_spoken == minimal`，超 300 字标 `tts_too_long` 且不自动伪造表扬。
+- **§4.4 回炉库标准键与跨日证据链**：`normalize_weakness_key` 引入标准错因表与同义别名折叠（避免 `article:article_*` 与重复建档）；同 `evidence_key` 不重复计错；严格要求 `clean_pass_evidence` 原声逐字片段、冲突报错与非问句拦截；强制 `local_day > latest_err_day`（当日零通过），按相对最后错误日 `D+1 / D+3 / D+7` 调度；编辑/排除轮次自动失效关联 `weakness_events` 并重算统计；`/api/weaknesses` 全局聚合计数不受 50 条分页截断。
+
+### 3. 每日 25 分钟五项核心体验升级
+
+1. **每日 1 讲 + 1 问 + 口头快换 + 1 题聚焦短写**：阅读页内置 V1 原声片段播放器、桌面与移动抽屉共享 `retell_cues`；2A 新增 2–3 分钟口头骨架快换（4 题零延迟提取），默认展开 1 题核心短写（另 2 题折叠选做）。
+2. **默认 4 轮（2 答 2 问）+ 末问收尾回答**：支持 `closing_reply=True`，到达目标或 8 轮上限时若最后一轮为主动发问，受访者必完整回答；移动端在消息流末尾直接展示「查看复盘」。
+3. **60s → 改 1 处 → 40s 无提示压缩盲讲**：2B 支持双遍复述，第 2 遍强制隐藏关键词与第 1 遍原稿/批改，支持双遍对比回看。
+4. **全量逐句严改 + 优先重说前 2 句 + 卡内遮字录音重说**：严格模式收敛为单一最简洁口语版，默认优先展示前 2 句（其余折叠可展开），并支持零成本本地遮字重说回听。
+5. **次日回炉盲测入口**：首页「查看回炉库」直达弱点子页，新增 `POST /api/weaknesses/{wid}/blind-test` 与「先盲测」盲答面板（作答前隐藏旧改写），并区分「解除暂停」与「从零重测」。

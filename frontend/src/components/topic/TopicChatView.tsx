@@ -21,6 +21,7 @@ import { SKILL_LABELS, type TopicUnit } from "../../types/topics";
 interface TopicChatViewProps {
   unit: TopicUnit;
   audioFocus: AudioFocusController;
+  initialChatMode?: "mixed" | "answer" | "ask";
   onUnitUpdated: (u: TopicUnit) => void;
   onBackReading: () => void;
   onGoReview: () => void;
@@ -33,6 +34,7 @@ const MAX_CHAT_TURNS = 8;
 export const TopicChatView: React.FC<TopicChatViewProps> = ({
   unit,
   audioFocus,
+  initialChatMode,
   onUnitUpdated,
   onBackReading,
   onGoReview,
@@ -42,24 +44,40 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
   const chat = unit.snapshot.chat;
   const turns = chat.turns || [];
   const learnerTurns = turns.filter((t) => t.role === "learner" && !t.excluded);
+  const askTurnCount = learnerTurns.filter((t) => t.turn_mode === "ask").length;
+  const answerTurnCount = learnerTurns.length - askTurnCount;
   const coachTurns = turns.filter((t) => t.role === "coach");
   const latestCoach = coachTurns[coachTurns.length - 1] || null;
   const lastTurn = turns[turns.length - 1] || null;
   const reachedMax = learnerTurns.length >= MAX_CHAT_TURNS;
   const reachedGoal = learnerTurns.length >= chat.goal;
-  // F01 fix: waitingForCoach is only true when < MAX_CHAT_TURNS and the last turn is a learner turn
+  // Upgrade #2: if the final learner turn was an active question ("ask"), the interviewee MUST give a closing reply!
+  const needsClosingReply = Boolean(
+    lastTurn && lastTurn.role === "learner" && lastTurn.turn_mode === "ask" && !chat.locked && (reachedGoal || reachedMax)
+  );
   const waitingForCoach = Boolean(
     lastTurn && lastTurn.role === "learner" && !chat.locked && !reachedMax && !reachedGoal
   );
   const canAskExtraRound = Boolean(
-    lastTurn && lastTurn.role === "learner" && !chat.locked && reachedGoal && !reachedMax
+    !needsClosingReply &&
+      !chat.locked &&
+      reachedGoal &&
+      !reachedMax &&
+      (lastTurn?.role === "learner" || lastTurn?.is_closing_reply)
   );
   const canAnswerCurrentQuestion = Boolean(
-    latestCoach && (!lastTurn || lastTurn.role === "coach") && !chat.locked && !reachedMax
+    latestCoach &&
+      !latestCoach.is_closing_reply &&
+      (!lastTurn || lastTurn.role === "coach") &&
+      !chat.locked &&
+      !reachedMax
   );
 
   const [inputMode, setInputMode] = useState<"voice" | "text">("voice");
   const [tapMode, setTapMode] = useState(false); // false = hold-to-talk, true = click start/stop
+  const [chatMode, setChatMode] = useState<"mixed" | "answer" | "ask">(
+    initialChatMode || chat.preferred_mode || (unit.skill === "ask" ? "ask" : "mixed")
+  );
   const [uploadingDraft, setUploadingDraft] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [draftEditText, setDraftEditText] = useState(unit.snapshot.draft?.raw || "");
@@ -79,11 +97,20 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
     unitRef.current = unit;
   }, [unit]);
 
-  const draft = unit.snapshot.draft?.purpose === "chat" ? unit.snapshot.draft : null;
+  const draft =
+    unit.snapshot.drafts_by_purpose?.chat ||
+    (unit.snapshot.draft?.purpose === "chat" ? unit.snapshot.draft : null);
 
   useEffect(() => {
     setDraftEditText(draft?.raw || "");
   }, [draft?.draft_id, draft?.raw]);
+
+  // Preserve server preferred_mode across refresh (P1-5)
+  useEffect(() => {
+    if (chat.preferred_mode) {
+      setChatMode(chat.preferred_mode);
+    }
+  }, [unit.id, chat.preferred_mode]);
 
   const uploadAndTranscribe = useCallback(
     async (file: File) => {
@@ -91,16 +118,24 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
       setUploadingDraft(true);
       try {
         const uploaded = await topicsApi.uploadDraft(curUnit.id, file, "chat", curUnit.revision);
-        const fresh1 = await topicsApi.getTopic(curUnit.id);
-        onUnitUpdated(fresh1);
+        if (uploaded.unit) {
+          onUnitUpdated(uploaded.unit);
+        } else {
+          const fresh1 = await topicsApi.getTopic(curUnit.id);
+          onUnitUpdated(fresh1);
+        }
         setUploadingDraft(false);
 
         setTranscribing(true);
         try {
           const asr = await topicsApi.transcribeDraft(curUnit.id, uploaded.draft_id, "auto");
           setDraftEditText(asr.raw);
-          const fresh2 = await topicsApi.getTopic(curUnit.id);
-          onUnitUpdated(fresh2);
+          if (asr.unit) {
+            onUnitUpdated(asr.unit);
+          } else {
+            const fresh2 = await topicsApi.getTopic(curUnit.id);
+            onUnitUpdated(fresh2);
+          }
         } catch (asrErr) {
           onError(asrErr);
         } finally {
@@ -114,7 +149,7 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
     [onError, onUnitUpdated]
   );
 
-  // R01 fix: shared robust microphone controller (never kills recorder on state change!)
+  // R01 & P0-2 fix: shared robust microphone controller
   const voice = useVoiceCapture({
     audioFocus,
     maxSeconds: 60,
@@ -122,6 +157,13 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
     filePrefix: "chat",
     onCaptured: (file) => void uploadAndTranscribe(file),
   });
+
+  // P0-2 fix: cancel/stop mic if user switches from voice to text
+  useEffect(() => {
+    if (inputMode !== "voice" && voice.recordingOrRequesting) {
+      voice.stop(true);
+    }
+  }, [inputMode, voice.recordingOrRequesting, voice.stop]);
 
   // Auto-request opening question when entering unlocked chat with 0 turns
   useEffect(() => {
@@ -152,11 +194,23 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
     }
   };
 
-  const fetchNextCoachQuestion = async (afterTurnId: string | null) => {
+  const fetchNextCoachQuestion = async (
+    afterTurnId: string | null,
+    overrideMode?: "mixed" | "answer" | "ask",
+    closingReply = false
+  ) => {
     const cur = unitRef.current;
+    const useMode = overrideMode || chatMode;
     setFetchingCoach(true);
     try {
-      const updated = await topicsApi.createQuestion(cur.id, afterTurnId, cur.revision);
+      const updated = await topicsApi.createQuestion(
+        cur.id,
+        afterTurnId,
+        cur.revision,
+        undefined,
+        useMode,
+        closingReply
+      );
       onUnitUpdated(updated);
       setActiveHint(null);
       const latest = updated.snapshot.chat.turns.filter((t) => t.role === "coach").slice(-1)[0];
@@ -221,13 +275,22 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
       setDraftEditText("");
       setActiveHint(null);
 
-      // F01 fix: auto-request coach follow-up ONLY while strictly below chat.goal!
-      // Once learner reaches chat.goal (e.g. 6), let learner explicitly choose "继续多聊一轮" or "查看复盘"!
+      // Upgrade #2: Below goal -> request next turn; at goal/max AND final turn was an active question ("ask") -> ALWAYS request closing reply!
       const committedTurn = res.unit.snapshot.chat.turns.slice(-1)[0];
-      if (res.learner_turn_count < res.unit.snapshot.chat.goal && res.learner_turn_count < MAX_CHAT_TURNS && committedTurn) {
+      const shouldAskNext =
+        res.learner_turn_count < res.unit.snapshot.chat.goal && res.learner_turn_count < MAX_CHAT_TURNS;
+      const shouldRequestClosing = !shouldAskNext && committedTurn?.turn_mode === "ask";
+      if (committedTurn && (shouldAskNext || shouldRequestClosing)) {
         setFetchingCoach(true);
         try {
-          const nextU = await topicsApi.createQuestion(unit.id, committedTurn.id, res.unit.revision);
+          const nextU = await topicsApi.createQuestion(
+            unit.id,
+            committedTurn.id,
+            res.unit.revision,
+            undefined,
+            chatMode,
+            shouldRequestClosing
+          );
           onUnitUpdated(nextU);
           const nextQ = nextU.snapshot.chat.turns.filter((t) => t.role === "coach").slice(-1)[0];
           if (nextQ && nextU.capabilities?.coach_auto_play) {
@@ -354,7 +417,8 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
         </div>
         <div className="flex items-center gap-2">
           <span>
-            已回答 <strong className="text-slate-800">{learnerTurns.length}</strong> / {chat.goal} 轮
+            已答 <strong className="text-slate-800">{answerTurnCount}</strong> · 已问{" "}
+            <strong className="text-indigo-700">{askTurnCount}</strong>（{learnerTurns.length} / {chat.goal} 轮）
           </span>
           {!chat.locked && (
             <select
@@ -363,9 +427,9 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
               aria-label="调整目标轮数"
               className="studio-input px-2 py-1 text-xs"
             >
-              {[5, 6, 7, 8].map((n) => (
+              {[4, 5, 6, 8].map((n) => (
                 <option key={n} value={n}>
-                  目标 {n} 轮
+                  {n === 4 ? "默认 4 轮 (2答2问)" : `目标 ${n} 轮`}
                 </option>
               ))}
             </select>
@@ -384,11 +448,33 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
       <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_330px]">
         {/* Left: Focused Conversation Stream */}
         <article className="studio-card p-5 sm:p-8">
-          <div className="text-xs font-semibold text-sky-700">
-            主题对话 · {SKILL_LABELS[unit.skill]} · 对话期间不打断纠错
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-sky-700">
+              Step 3 · 双轨对话 · {SKILL_LABELS[unit.skill]} · 对话期间不打断，结束后逐句严改
+            </div>
+            {!chat.locked && (
+              <div className="studio-segments text-[11px]">
+                {([
+                  ["mixed", "自动混合（先答后问）"],
+                  ["ask", "全程角色反转（你来发问）"],
+                  ["answer", "仅回答模式"],
+                ] as const).map(([m, label]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    aria-pressed={chatMode === m}
+                    onClick={() => setChatMode(m)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <h1 tabIndex={-1} className="mt-1.5 text-xl font-bold text-slate-900 sm:text-2xl">
-            先用自己的话把意思说出来
+            {latestCoach?.turn_mode === "ask"
+              ? "角色反转：现在轮到你向对方发问"
+              : "先用自己的话把意思说出来"}
           </h1>
 
           {/* Turn bubbles */}
@@ -404,10 +490,25 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
               if (t.excluded) return null;
               if (t.role === "coach") {
                 const isPlaying = audioFocus.playingKey === `coach:${t.id}`;
+                const isAskTurn = t.turn_mode === "ask";
                 return (
-                  <div key={t.id} className="rounded-2xl bg-[#f4f6f9] p-4 sm:p-5">
+                  <div
+                    key={t.id}
+                    className={`rounded-2xl p-4 sm:p-5 ${
+                      isAskTurn ? "border border-indigo-200 bg-indigo-50/50" : "bg-[#f4f6f9]"
+                    }`}
+                  >
                     <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                      <span>教练</span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-slate-700">
+                          {t.is_closing_reply ? "受访者 · 收尾回答" : isAskTurn ? "受访者 / 对方" : "教练"}
+                        </span>
+                        {isAskTurn && !t.is_closing_reply && (
+                          <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800">
+                            角色反转 · 轮到你发问
+                          </span>
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={() => playCoachTurn(t.id, t.text || "")}
@@ -420,6 +521,12 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                     <p lang="en" className="mt-1.5 text-lg leading-relaxed text-slate-900">
                       {t.text}
                     </p>
+                    {isAskTurn && t.ask_mission_zh && (
+                      <div className="mt-3 rounded-xl border border-indigo-200 bg-white px-3.5 py-2.5 text-xs text-indigo-950">
+                        <strong className="text-indigo-700">你的发问任务（脱稿用英文问出来）：</strong>
+                        {t.ask_mission_zh}
+                      </div>
+                    )}
                   </div>
                 );
               }
@@ -430,6 +537,11 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                     <div className="flex items-center gap-2">
                       <span className="font-medium text-sky-800">我</span>
                       <span>· {t.mode === "voice" ? "语音" : "打字"}</span>
+                      {t.turn_mode === "ask" && (
+                        <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
+                          主动发问
+                        </span>
+                      )}
                       {t.help_requested && (
                         <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800">求助</span>
                       )}
@@ -460,23 +572,62 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
               </div>
             )}
 
-            {/* F01 fix: Distinguish normal goal completion / 8-turn cap vs failed coach reply */}
-            {reachedMax && !chat.locked && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
-                已聊满本次上限（{MAX_CHAT_TURNS} 轮）。点击右侧「查看复盘」回顾你的原话与最小修改建议。
+            {needsClosingReply && !fetchingCoach && lastTurn && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50 p-3.5 text-xs text-indigo-950">
+                <span>你刚问完最后一题，正在等待对方完整回答你的问题。</span>
+                <button
+                  type="button"
+                  onClick={() => fetchNextCoachQuestion(lastTurn.id, undefined, true)}
+                  className="studio-action min-h-[36px] text-indigo-800"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  获取对方回答
+                </button>
+              </div>
+            )}
+
+            {/* F01 & Upgrade #2: Goal completion / 8-turn cap with inline Review CTA (discoverable on 390px mobile!) */}
+            {reachedMax && !needsClosingReply && !chat.locked && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
+                <span>已聊满本次上限（{MAX_CHAT_TURNS} 轮）。现在进入严格逐句复盘吧。</span>
+                <button
+                  type="button"
+                  disabled={reviewLoading}
+                  onClick={handleEndAndReview}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {reviewLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  查看严格逐句复盘
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
               </div>
             )}
 
             {canAskExtraRound && !fetchingCoach && lastTurn && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3.5 text-xs text-sky-900">
-                <span>已完成目标 {chat.goal} 轮！你可以现在复盘，或者继续多聊一轮（上限 {MAX_CHAT_TURNS} 轮）。</span>
-                <button
-                  type="button"
-                  onClick={() => fetchNextCoachQuestion(lastTurn.id)}
-                  className="studio-action min-h-[36px] text-sky-700"
-                >
-                  继续多聊一轮
-                </button>
+                <span>已完成目标 {chat.goal} 轮（答 {answerTurnCount} · 问 {askTurnCount}）！可直接复盘，或再多聊一轮。</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const anchorLearner = learnerTurns[learnerTurns.length - 1];
+                      if (anchorLearner) void fetchNextCoachQuestion(anchorLearner.id);
+                    }}
+                    className="studio-action min-h-[36px] text-sky-700"
+                  >
+                    继续多聊一轮
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reviewLoading}
+                    onClick={handleEndAndReview}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    {reviewLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                    查看复盘
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             )}
 
@@ -576,7 +727,7 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                         className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                       >
                         {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                        发送回答
+                        {latestCoach?.turn_mode === "ask" ? "发送问题" : "发送回答"}
                       </button>
                     </div>
                   </>
@@ -610,7 +761,10 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                   {inputMode === "voice" && (
                     <button
                       type="button"
-                      onClick={() => setTapMode((v) => !v)}
+                      onClick={() => {
+                        if (voice.recordingOrRequesting) voice.stop(true);
+                        setTapMode((v) => !v);
+                      }}
                       className="min-h-[38px] px-1 text-slate-600 underline hover:text-slate-900"
                     >
                       {tapMode ? "切回按住说话" : "改为点按开始/停止"}
@@ -649,12 +803,12 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                       </button>
                     )}
 
-                    {/* Single stable voice button — pointer capture keeps hold-to-talk smooth across slight finger movement */}
+                    {/* Single stable voice button — pointer capture & P0-2 requesting-phase release guard */}
                     <button
                       type="button"
                       disabled={!latestCoach || fetchingCoach || uploadingDraft}
                       onPointerDown={(e) => {
-                        if (tapMode || voice.recording) return;
+                        if (tapMode || voice.recordingOrRequesting) return;
                         try {
                           e.currentTarget.setPointerCapture(e.pointerId);
                         } catch {
@@ -663,7 +817,7 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                         void voice.start();
                       }}
                       onPointerUp={(e) => {
-                        if (tapMode || !voice.recording) return;
+                        if (tapMode || !voice.recordingOrRequesting) return;
                         try {
                           e.currentTarget.releasePointerCapture(e.pointerId);
                         } catch {
@@ -672,32 +826,35 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                         voice.stop(false);
                       }}
                       onPointerCancel={() => {
-                        if (!tapMode && voice.recording) voice.stop(true);
+                        if (!tapMode && voice.recordingOrRequesting) voice.stop(true);
+                      }}
+                      onLostPointerCapture={() => {
+                        if (!tapMode && voice.recordingOrRequesting) voice.stop(true);
                       }}
                       onKeyDown={(e) => {
                         if (!tapMode && e.code === "Space") {
                           e.preventDefault();
-                          if (!e.repeat && !voice.recording) void voice.start();
+                          if (!e.repeat && !voice.recordingOrRequesting) void voice.start();
                         }
                       }}
                       onKeyUp={(e) => {
-                        if (!tapMode && e.code === "Space" && voice.recording) {
+                        if (!tapMode && e.code === "Space" && voice.recordingOrRequesting) {
                           e.preventDefault();
                           voice.stop(false);
                         }
                       }}
                       onClick={() => {
                         if (!tapMode) return;
-                        if (voice.recording) voice.stop(false);
+                        if (voice.recordingOrRequesting) voice.stop(false);
                         else void voice.start();
                       }}
                       className={`inline-flex min-h-[48px] select-none items-center gap-2 rounded-xl px-7 py-2.5 text-sm font-semibold text-white shadow-sm disabled:opacity-50 ${
-                        voice.recording ? "bg-rose-600 hover:bg-rose-700" : "bg-sky-600 hover:bg-sky-700"
+                        voice.recordingOrRequesting ? "bg-rose-600 hover:bg-rose-700" : "bg-sky-600 hover:bg-sky-700"
                       }`}
                     >
                       {uploadingDraft ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : voice.recording ? (
+                      ) : voice.recordingOrRequesting ? (
                         <>
                           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />
                           <Square className="h-3.5 w-3.5 fill-current" />
@@ -707,6 +864,8 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                       )}
                       {uploadingDraft
                         ? "正在处理录音…"
+                        : voice.requesting
+                        ? "请求麦克风中…（松开取消）"
                         : voice.recording
                         ? `${tapMode ? "点击停止" : "松开结束"} (${voice.seconds}s / 60s)`
                         : tapMode
@@ -768,7 +927,7 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
                       className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                     >
                       {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                      发送回答
+                      {latestCoach?.turn_mode === "ask" ? "发送问题" : "发送回答"}
                     </button>
                   </div>
                 </div>

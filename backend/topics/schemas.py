@@ -6,7 +6,7 @@ from typing import Any, Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-SKILLS = ("describe", "narrate", "opinion", "compare", "hypothesize", "stance", "organize")
+SKILLS = ("describe", "narrate", "opinion", "compare", "hypothesize", "stance", "organize", "ask")
 SKILL_LABELS: dict[str, str] = {
     "describe": "描述事实",
     "narrate": "讲述经历",
@@ -15,11 +15,22 @@ SKILL_LABELS: dict[str, str] = {
     "hypothesize": "假设推理",
     "stance": "表达态度",
     "organize": "组织长表达",
+    "ask": "主动发问",
 }
 LEVELS = ("B1", "B1+", "B2")
 SOURCE_KINDS = ("topic", "search", "paste", "material", "link")
-STAGES = ("draft", "reading", "chat", "review", "drill", "transfer", "done")
+STAGES = ("draft", "reading", "rehearsal", "chat", "review", "drill", "transfer", "done")
 DRILL_VARIANTS = ("original", "minimal", "natural", "confirmed_alt", "example")
+WEAKNESS_CATEGORIES = ("article", "prep", "collocation", "tense_number", "question_form", "skeleton", "other")
+WEAKNESS_CATEGORY_LABELS: dict[str, str] = {
+    "article": "冠词",
+    "prep": "介词",
+    "collocation": "搭配",
+    "tense_number": "时态/单复数",
+    "question_form": "提问语序",
+    "skeleton": "句式骨架",
+    "other": "表达准确度",
+}
 
 
 def raise_topic_error(
@@ -74,8 +85,8 @@ class CreateTopicRequest(BaseModel):
     source_publisher: str | None = None
     source_published_on: str | None = None
     level: Literal["B1", "B1+", "B2"] = "B1+"
-    skill: Literal["describe", "narrate", "opinion", "compare", "hypothesize", "stance", "organize"] = "compare"
-    goal: int = Field(default=6, ge=5, le=8)
+    skill: Literal["describe", "narrate", "opinion", "compare", "hypothesize", "stance", "organize", "ask"] = "compare"
+    goal: int = Field(default=4, ge=4, le=8)
     origin_id: str | None = None
     timezone: str = "Asia/Shanghai"
     topic_key: str | None = None
@@ -85,8 +96,8 @@ class PatchTopicRequest(BaseModel):
     resume: dict[str, Any] | None = None
     archived: bool | None = None
     focus_ids: list[str] | None = None
-    skill: Literal["describe", "narrate", "opinion", "compare", "hypothesize", "stance", "organize"] | None = None
-    goal: int | None = Field(default=None, ge=5, le=8)
+    skill: Literal["describe", "narrate", "opinion", "compare", "hypothesize", "stance", "organize", "ask"] | None = None
+    goal: int | None = Field(default=None, ge=4, le=8)
     title: str | None = None
     topic_key: str | None = None
 
@@ -113,6 +124,44 @@ class LinkPreviewRequest(BaseModel):
 
 class QuestionRequest(BaseModel):
     after_turn_id: str | None = None
+    chat_mode: Literal["mixed", "answer", "ask"] | None = None
+    closing_reply: bool = False
+    timezone: str = "Asia/Shanghai"
+
+
+class RehearsalPromptsRequest(BaseModel):
+    refresh: bool = False
+    timezone: str = "Asia/Shanghai"
+
+
+class RehearsalWriteAnswerItem(BaseModel):
+    prompt_id: str
+    answer: str
+
+
+class RehearsalWriteSubmitRequest(BaseModel):
+    answers: list[RehearsalWriteAnswerItem]
+    prompt_set_id: str | None = None
+    timezone: str = "Asia/Shanghai"
+
+
+class RehearsalRetellSubmitRequest(BaseModel):
+    draft_id: str | None = None
+    text: str | None = None
+    edited: str | None = None
+    attempt_no: int = Field(default=1, ge=1, le=2)
+    used_cues: bool = True
+    duration_sec: float | None = None
+    timezone: str = "Asia/Shanghai"
+
+
+class TransferRevealHintRequest(BaseModel):
+    timezone: str = "Asia/Shanghai"
+
+
+class WeaknessBlindTestRequest(BaseModel):
+    answer: str
+    used_voice: bool = False
     timezone: str = "Asia/Shanghai"
 
 
@@ -154,6 +203,7 @@ class HintRequest(BaseModel):
 
 class ReviewRequest(BaseModel):
     chat_version: int | None = None
+    strict_audit: bool = True
     timezone: str = "Asia/Shanghai"
 
 
@@ -218,3 +268,8 @@ class PatchExpressionRequest(BaseModel):
 class DismissEventRequest(BaseModel):
     reason: str = ""
     undo: bool = False
+
+
+class PatchWeaknessRequest(BaseModel):
+    state: Literal["active", "stabilized", "paused"] | None = None
+    reset_streak: bool = False

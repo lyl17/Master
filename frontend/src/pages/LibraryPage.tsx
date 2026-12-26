@@ -14,6 +14,7 @@ interface LibraryPageProps {
   materials: Material[];
   sessions: PracticeSession[];
   initialSection?: LibrarySection;
+  initialExpressionSubTab?: "expressions" | "weaknesses";
   onRefresh: () => void;
   onOpenSession: (s: PracticeSession) => void;
   onOpenSessionById?: (sessionId: number) => void;
@@ -25,6 +26,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   materials,
   sessions,
   initialSection,
+  initialExpressionSubTab,
   onRefresh,
   onOpenSession,
   onOpenSessionById,
@@ -96,6 +98,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     const ok = window.confirm(
       `确认删除主题「${im.title}」？\n` +
         `• 将删除：${im.turns_count} 条对话、${im.audio_files_count} 个原声、${im.events_count} 条表达事件` +
+        (im.weakness_events_count ? `、${im.weakness_events_count} 条回炉错误记录` : "") +
         (im.orphan_expressions_count > 0 ? `（含 ${im.orphan_expressions_count} 条仅来源于此的表达）` : "") +
         `\n• 将保留：${im.preserved_materials_count} 份已建档的独立发音跟读材料。`
     );
@@ -352,9 +355,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         </div>
       )}
 
-      {/* Master V2 Expression Bank */}
+      {/* Master V2 Expression Bank & Weakness Queue */}
       {section === "expressions" && (
-        <ExpressionBankView onOpenUnit={(id) => onOpenTopic?.(id)} />
+        <ExpressionBankView
+          initialSubTab={initialExpressionSubTab}
+          onOpenUnit={(id) => onOpenTopic?.(id)}
+        />
       )}
 
       {/* Master V2.3 Weekly Evidence Report */}

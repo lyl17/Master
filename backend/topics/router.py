@@ -25,15 +25,21 @@ from backend.topics.schemas import (
     PatchReadingRequest,
     PatchTopicRequest,
     PatchTurnRequest,
+    PatchWeaknessRequest,
     PreferencesPatchRequest,
     PrepareReadingRequest,
     QuestionRequest,
+    RehearsalPromptsRequest,
+    RehearsalRetellSubmitRequest,
+    RehearsalWriteSubmitRequest,
     ReviewRequest,
     SaveExpressionRequest,
     SettleTopicRequest,
     SpeechRequest,
     TranscribeDraftRequest,
     TransferAnswerRequest,
+    TransferRevealHintRequest,
+    WeaknessBlindTestRequest,
     raise_topic_error,
 )
 
@@ -223,6 +229,33 @@ def api_request_hint(unit_id: str, body: HintRequest) -> dict[str, Any]:
     return service.request_hint(unit_id, body)
 
 
+@router.post("/api/topics/{unit_id}/rehearsal/prompts")
+def api_rehearsal_prompts(
+    unit_id: str,
+    body: RehearsalPromptsRequest,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict[str, Any]:
+    return service.prepare_rehearsal_prompts(unit_id, body, if_match=if_match)
+
+
+@router.post("/api/topics/{unit_id}/rehearsal/write")
+def api_rehearsal_write(
+    unit_id: str,
+    body: RehearsalWriteSubmitRequest,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict[str, Any]:
+    return service.submit_rehearsal_writing(unit_id, body, if_match=if_match)
+
+
+@router.post("/api/topics/{unit_id}/rehearsal/retell")
+def api_rehearsal_retell(
+    unit_id: str,
+    body: RehearsalRetellSubmitRequest,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict[str, Any]:
+    return service.submit_rehearsal_retell(unit_id, body, if_match=if_match)
+
+
 @router.post("/api/topics/{unit_id}/review")
 def api_generate_review(
     unit_id: str,
@@ -256,6 +289,15 @@ def api_create_transfer(
     idempotency_key: str = Header(default="", alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     return service.create_transfer(unit_id, body, if_match=if_match, idem_key=idempotency_key)
+
+
+@router.post("/api/topics/{unit_id}/transfers/{transfer_id}/reveal-hint")
+def api_transfer_reveal_hint(
+    unit_id: str,
+    transfer_id: str,
+    body: TransferRevealHintRequest,
+) -> dict[str, Any]:
+    return service.reveal_transfer_hint(unit_id, transfer_id, body)
 
 
 @router.post("/api/topics/{unit_id}/transfers/{transfer_id}/answer")
@@ -353,3 +395,29 @@ def api_dismiss_event(expression_id: str, event_id: str, body: DismissEventReque
 @router.delete("/api/expressions/{expression_id}")
 def api_delete_expression(expression_id: str, preview: bool = Query(default=True)) -> dict[str, Any]:
     return service.delete_expression(expression_id, preview=preview)
+
+
+# ---- V2.4 P2: Weakness / Recurring Error Pattern Queue ----
+
+@router.get("/api/weaknesses")
+def api_list_weaknesses(
+    state: str = Query(default=""),
+    category: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> dict[str, Any]:
+    return topics_db.list_weaknesses(state=state, category=category, limit=limit)
+
+
+@router.patch("/api/weaknesses/{weakness_id}")
+def api_patch_weakness(weakness_id: str, body: PatchWeaknessRequest) -> dict[str, Any]:
+    return service.patch_weakness(weakness_id, body)
+
+
+@router.post("/api/weaknesses/{weakness_id}/blind-test")
+def api_blind_test_weakness(weakness_id: str, body: WeaknessBlindTestRequest) -> dict[str, Any]:
+    return service.blind_test_weakness(weakness_id, body)
+
+
+@router.delete("/api/weaknesses/{weakness_id}")
+def api_delete_weakness(weakness_id: str) -> dict[str, Any]:
+    return service.delete_weakness(weakness_id)

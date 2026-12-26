@@ -8,9 +8,11 @@ export function useTopicUnit() {
   const [conflictUnit, setConflictUnit] = useState<TopicUnit | null>(null);
   const [error, setError] = useState<string | null>(null);
   const loadGenRef = useRef(0);
+  const activeUnitIdRef = useRef<string | null>(null);
 
   const loadUnit = useCallback(async (unitId: string) => {
     const gen = ++loadGenRef.current;
+    activeUnitIdRef.current = unitId;
     setLoading(true);
     setError(null);
     setConflictUnit(null);
@@ -30,9 +32,26 @@ export function useTopicUnit() {
     }
   }, []);
 
-  const applyServerUnit = useCallback((next: TopicUnit | null) => {
+  const applyServerUnit = useCallback((next: TopicUnit | null, force = false) => {
     setConflictUnit(null);
-    setUnit(next);
+    if (next === null) {
+      loadGenRef.current += 1;
+      activeUnitIdRef.current = null;
+      setUnit(null);
+      return;
+    }
+    setUnit((prev) => {
+      // Guard against stale/out-of-order responses for the same unit
+      if (!force && prev && prev.id === next.id && next.revision < prev.revision) {
+        return prev;
+      }
+      // If switching to a different unit explicitly, invalidate pending older loads
+      if (!prev || prev.id !== next.id) {
+        loadGenRef.current += 1;
+        activeUnitIdRef.current = next.id;
+      }
+      return next;
+    });
   }, []);
 
   const handleApiError = useCallback((err: unknown, fallback = "操作失败，请重试") => {
@@ -50,6 +69,8 @@ export function useTopicUnit() {
 
   const resolveConflictWithLatest = useCallback(() => {
     if (conflictUnit) {
+      loadGenRef.current += 1;
+      activeUnitIdRef.current = conflictUnit.id;
       setUnit(conflictUnit);
       setConflictUnit(null);
       setError(null);

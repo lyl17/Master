@@ -28,6 +28,7 @@ interface TopicReadingViewProps {
   unit: TopicUnit;
   audioFocus: AudioFocusController;
   onUnitUpdated: (u: TopicUnit) => void;
+  onStartRehearsal?: () => void;
   onStartChat: () => void;
   onContinueNewUnitSameTopic?: () => void;
   onDrillExample: (chunk: ReadingChunk, variant: DrillVariant) => void;
@@ -47,6 +48,7 @@ export const TopicReadingView: React.FC<TopicReadingViewProps> = ({
   unit,
   audioFocus,
   onUnitUpdated,
+  onStartRehearsal,
   onStartChat,
   onContinueNewUnitSameTopic,
   onDrillExample,
@@ -375,8 +377,46 @@ export const TopicReadingView: React.FC<TopicReadingViewProps> = ({
     );
   };
 
-  const renderAsideContent = () => (
+  const renderAsideContent = () => {
+    const cues = unit.snapshot.retell_cues || reading?.retell_cues || [];
+    const pinnedTelling = chunks.find((c) => focusIds.includes(c.id) && c.track !== "asking") || chunks.find((c) => c.track !== "asking");
+    const pinnedAsking = chunks.find((c) => focusIds.includes(c.id) && c.track === "asking") || chunks.find((c) => c.track === "asking");
+
+    return (
     <div className="space-y-4">
+      {(pinnedTelling || pinnedAsking) && (
+        <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 p-3 text-xs">
+          <div className="font-semibold text-indigo-900">今日主练：1 讲 + 1 问骨架</div>
+          <div className="mt-1.5 space-y-1">
+            {pinnedTelling && (
+              <div className="flex items-start gap-1.5">
+                <span className="shrink-0 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800">讲</span>
+                <span lang="en" className="font-medium text-slate-800">{pinnedTelling.pattern}</span>
+              </div>
+            )}
+            {pinnedAsking && (
+              <div className="flex items-start gap-1.5">
+                <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800">问</span>
+                <span lang="en" className="font-medium text-slate-800">{pinnedAsking.pattern}</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {cues.length > 0 && (
+        <div className="rounded-xl border border-sky-100 bg-sky-50/50 p-3">
+          <div className="text-[11px] font-semibold text-sky-800">脱稿复述关键词（Step 2 用）</div>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {cues.map((c, i) => (
+              <span key={i} lang="en" className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-sky-200">
+                {c}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div>
         <div className="text-xs font-semibold text-sky-700">
           值得学的 {chunks.length} 个表达 · {SKILL_LABELS[unit.skill]}
@@ -423,15 +463,26 @@ export const TopicReadingView: React.FC<TopicReadingViewProps> = ({
                       {isFocused ? "✓ " : ""}
                       {ch.pattern}
                     </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                        ch.mode === "verbatim"
-                          ? "bg-emerald-50 text-emerald-700"
-                          : "bg-violet-50 text-violet-700"
-                      }`}
-                    >
-                      {ch.mode === "verbatim" ? "原文" : "由这句改写"}
-                    </span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          ch.track === "asking"
+                            ? "bg-indigo-100 text-indigo-800"
+                            : "bg-sky-50 text-sky-700"
+                        }`}
+                      >
+                        {ch.track === "asking" ? "发问骨架" : "讲述骨架"}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          ch.mode === "verbatim"
+                            ? "bg-emerald-50 text-emerald-700"
+                            : "bg-violet-50 text-violet-700"
+                        }`}
+                      >
+                        {ch.mode === "verbatim" ? "原文" : ch.mode === "generated" ? "场景配句" : "改写"}
+                      </span>
+                    </div>
                   </div>
                   <div className="mt-1 text-xs text-slate-500">{ch.meaning_zh || ch.intent_zh}</div>
                 </button>
@@ -571,7 +622,8 @@ export const TopicReadingView: React.FC<TopicReadingViewProps> = ({
         </>
       )}
     </div>
-  );
+    );
+  };
 
   if (!reading) {
     return (
@@ -601,14 +653,13 @@ export const TopicReadingView: React.FC<TopicReadingViewProps> = ({
       )}
 
       {/* Top breadcrumb / trail */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
         <div className="flex items-center gap-2">
           <button type="button" onClick={onBackHome} className="font-medium text-sky-700 hover:underline">
             ← 主题主页
           </button>
           <span>/</span>
           <span className="font-medium text-slate-700">{unit.title}</span>
-          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px]">第 1 步 · 阅读</span>
         </div>
         <button type="button" onClick={onFinishReadOnly} className="text-slate-500 hover:text-slate-800 hover:underline">
           今天只读到这里
@@ -655,6 +706,24 @@ export const TopicReadingView: React.FC<TopicReadingViewProps> = ({
           <h1 tabIndex={-1} className="mt-3 text-2xl font-bold tracking-tight text-slate-900 sm:text-[29px] sm:leading-tight">
             {reading.title_en || unit.title}
           </h1>
+
+          {/* V1 Original Material Audio Clip Player (distinct from Azure sentence TTS) */}
+          {unit.snapshot.source.ref_audio_url && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/60 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-sky-900">
+                <Volume2 className="h-4 w-4 shrink-0 text-sky-700" />
+                <span><strong>原声素材片段</strong>（先盲听 1 遍再看正文拆骨架）</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => audioFocus.playUrl(`ref-clip:${unit.id}`, unit.snapshot.source.ref_audio_url!)}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-700"
+              >
+                <Volume2 className="h-3.5 w-3.5" />
+                {audioFocus.playingKey === `ref-clip:${unit.id}` ? "停止原声" : "听原声片段"}
+              </button>
+            </div>
+          )}
 
           {/* F17 fix: only render source URL as link if public http(s):// */}
           {unit.snapshot.source.url && (
@@ -746,21 +815,45 @@ export const TopicReadingView: React.FC<TopicReadingViewProps> = ({
           </div>
         </article>
 
-        {/* Right Aside (Desktop) — F25 fix: flex column pins primary CTA visible inside 1280×800 viewport! */}
-        <aside className="studio-card hidden lg:sticky lg:top-[72px] lg:flex lg:max-h-[calc(100vh-88px)] lg:flex-col">
-          <div className="flex-1 overflow-y-auto p-5">{renderAsideContent()}</div>
-          <div className="shrink-0 border-t border-slate-100 bg-white p-4">
-            <button
-              type="button"
-              onClick={isUnitDone && onContinueNewUnitSameTopic ? onContinueNewUnitSameTopic : onStartChat}
-              className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-sky-700"
-            >
-              {isUnitDone ? "基于这篇另开对话" : unit.snapshot.chat.turns.length > 0 ? "继续对话" : "开始聊聊"}
-              <ArrowRight className="h-4 w-4" />
-            </button>
-            <p className="mt-1.5 text-center text-[11px] text-slate-500">
-              {isUnitDone ? "旧记录只读保留，将新建关联对话" : "不选表达也能直接开聊 · 随时可停"}
-            </p>
+        {/* Right Aside (Desktop) — pinned primary CTA visible inside 1280×800 viewport */}
+        <aside className="studio-card hidden lg:sticky lg:top-[72px] lg:flex lg:max-h-[calc(100vh-112px)] lg:flex-col">
+          <div className="flex-1 overflow-y-auto p-5">
+            {renderAsideContent()}
+          </div>
+          <div className="shrink-0 space-y-2 border-t border-slate-100 bg-white p-4">
+            {!isUnitDone && onStartRehearsal && unit.snapshot.chat.turns.length === 0 ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onStartRehearsal}
+                  className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-sky-700"
+                >
+                  Step 2 · 骨架快换与脱稿复述
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onStartChat}
+                  className="w-full py-1 text-center text-xs font-medium text-slate-500 hover:text-sky-700"
+                >
+                  跳过热身，直接进入 2 答 2 问对话 →
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={isUnitDone && onContinueNewUnitSameTopic ? onContinueNewUnitSameTopic : onStartChat}
+                  className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-sky-700"
+                >
+                  {isUnitDone ? "基于这篇另开对话" : unit.snapshot.chat.turns.length > 0 ? "继续对话" : "开始聊聊"}
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+                <p className="text-center text-[11px] text-slate-500">
+                  {isUnitDone ? "旧记录只读保留，将新建关联对话" : "不选表达也能直接开聊 · 随时可停"}
+                </p>
+              </>
+            )}
           </div>
         </aside>
       </div>
@@ -777,10 +870,22 @@ export const TopicReadingView: React.FC<TopicReadingViewProps> = ({
         </button>
         <button
           type="button"
-          onClick={isUnitDone && onContinueNewUnitSameTopic ? onContinueNewUnitSameTopic : onStartChat}
+          onClick={
+            isUnitDone && onContinueNewUnitSameTopic
+              ? onContinueNewUnitSameTopic
+              : !isUnitDone && onStartRehearsal && unit.snapshot.chat.turns.length === 0
+              ? onStartRehearsal
+              : onStartChat
+          }
           className="flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 text-sm font-semibold text-white"
         >
-          {isUnitDone ? "基于这篇另开对话" : unit.snapshot.chat.turns.length > 0 ? "继续对话" : "开始聊聊"}
+          {isUnitDone
+            ? "基于这篇另开对话"
+            : unit.snapshot.chat.turns.length > 0
+            ? "继续对话"
+            : onStartRehearsal
+            ? "短写与脱稿复述"
+            : "开始聊聊"}
           <ArrowRight className="h-4 w-4" />
         </button>
       </div>

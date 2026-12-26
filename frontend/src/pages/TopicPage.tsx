@@ -14,7 +14,9 @@ import type {
   TopicUnit,
 } from "../types/topics";
 import { TopicHome } from "../components/topic/TopicHome";
+import { TopicJourneyStepper } from "../components/topic/TopicJourneyStepper";
 import { TopicReadingView } from "../components/topic/TopicReadingView";
+import { TopicRehearsalView } from "../components/topic/TopicRehearsalView";
 import { TopicChatView } from "../components/topic/TopicChatView";
 import { TopicReviewView } from "../components/topic/TopicReviewView";
 import { TopicSummaryView, TopicTransferView } from "../components/topic/TopicTransferAndSummary";
@@ -26,12 +28,15 @@ interface TopicPageProps {
   initialView?: TopicStage | null;
   initialFocusId?: string | null;
   initialSkill?: TopicSkill | null;
+  initialMaterialId?: number | null;
   onConsumeInitialTarget?: () => void;
+  onConsumeInitialMaterial?: () => void;
   onEnterStudioDrill: (ctx: TopicDrillContext) => void;
   onMaterialCreated: (m: Material) => void;
   onGoStudioLinkImport: () => void;
   onGoSettings: () => void;
-  onGoLibrary: (tab?: "topics" | "expressions" | "weekly") => void;
+  onGoLibrary: (tab?: "topics" | "expressions" | "weekly", subTab?: "expressions" | "weaknesses") => void;
+  onConsentUpdated?: () => void;
 }
 
 export const TopicPage: React.FC<TopicPageProps> = ({
@@ -41,12 +46,15 @@ export const TopicPage: React.FC<TopicPageProps> = ({
   initialView,
   initialFocusId,
   initialSkill,
+  initialMaterialId,
   onConsumeInitialTarget,
+  onConsumeInitialMaterial,
   onEnterStudioDrill,
   onMaterialCreated,
   onGoStudioLinkImport,
   onGoSettings,
   onGoLibrary,
+  onConsentUpdated,
 }) => {
   const {
     unit,
@@ -64,6 +72,9 @@ export const TopicPage: React.FC<TopicPageProps> = ({
   const [recentUnits, setRecentUnits] = useState<TopicSummaryItem[]>([]);
   const [view, setView] = useState<"home" | TopicStage>("home");
   const [reviewFocusId, setReviewFocusId] = useState<string | null>(initialFocusId || null);
+  const [chatPreferredMode, setChatPreferredMode] = useState<"mixed" | "answer" | "ask">("mixed");
+  const [creatingFromMat, setCreatingFromMat] = useState(false);
+  const [consentTick, setConsentTick] = useState(0);
   const [consentPrompt, setConsentPrompt] = useState<{
     scope: string;
     target: string;
@@ -102,6 +113,71 @@ export const TopicPage: React.FC<TopicPageProps> = ({
       onConsumeInitialTarget?.();
     })();
   }, [initialUnitId, initialView, initialFocusId]);
+
+  // Explicit V1 Material -> One-click 25-min Daily Integrated Pack (V2.4 P0)
+  // Reuses an existing unfinished unit for the same material_id and respects user default_level & 4-turn goal.
+  useEffect(() => {
+    if (!initialMaterialId) return;
+    hydratedRef.current = true;
+    onConsumeInitialMaterial?.();
+    void (async () => {
+      setCreatingFromMat(true);
+      setError(null);
+      try {
+        const [prefs, listed] = await Promise.all([
+          topicsApi.getPreferences().catch(() => null),
+          topicsApi.listTopics({ archived: false, limit: 20 }).catch(() => ({ items: [] as TopicSummaryItem[] })),
+        ]);
+        const targetMat = materials.find((m) => m.id === initialMaterialId);
+        const candidates = listed.items.filter(
+          (u) => u.source_kind === "material" && u.stage !== "done" && (!targetMat || u.title === targetMat.title)
+        );
+        for (const c of candidates.slice(0, 3)) {
+          try {
+            const full = await topicsApi.getTopic(c.id);
+            if (full.snapshot.source.material_id === initialMaterialId && full.stage !== "done") {
+              handleUnitReady(full);
+              return;
+            }
+          } catch {
+            // continue
+          }
+        }
+        const preferredLevel = prefs?.default_level || "B1+";
+        const created = await topicsApi.createTopic({
+          kind: "material",
+          material_id: initialMaterialId,
+          level: preferredLevel,
+          skill: "compare",
+          goal: 4,
+        });
+        try {
+          const prepared = await topicsApi.prepareReading(
+            created.id,
+            { level: preferredLevel, simplify: false },
+            created.revision
+          );
+          handleUnitReady(prepared);
+        } catch (prepErr) {
+          if (prepErr instanceof TopicApiError && prepErr.code === "CONSENT_REQUIRED") {
+            handleErrorOrConsent(prepErr, async () => {
+              const p = await topicsApi.prepareReading(
+                created.id,
+                { level: preferredLevel, simplify: false },
+                created.revision
+              );
+              handleUnitReady(p);
+            });
+          }
+          if (created.snapshot.reading) handleUnitReady(created);
+        }
+      } catch (err) {
+        handleErrorOrConsent(err);
+      } finally {
+        setCreatingFromMat(false);
+      }
+    })();
+  }, [initialMaterialId]);
 
   // Cold refresh recovery (runs BEFORE write effect is unlocked!)
   useEffect(() => {
@@ -172,10 +248,13 @@ export const TopicPage: React.FC<TopicPageProps> = ({
 
   const handleApproveConsent = async () => {
     const pendingRetry = consentPrompt?.retry;
+    const scopeToGrant = consentPrompt?.scope || "llm";
     try {
-      await topicsApi.patchConsent({ scopes: ["llm", "asr", "tts", "search"] });
+      await topicsApi.patchConsent({ scopes: [scopeToGrant] });
       setConsentPrompt(null);
       setError(null);
+      setConsentTick((t) => t + 1);
+      onConsentUpdated?.();
       if (pendingRetry) {
         await pendingRetry();
       } else if (unit) {
@@ -292,16 +371,6 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     }
   };
 
-  const stageSteps: { id: TopicStage; label: string; available: boolean }[] = unit
-    ? [
-        { id: "reading", label: "阅读", available: Boolean(unit.snapshot.reading) },
-        { id: "chat", label: "对话", available: unit.snapshot.chat.turns.length > 0 || unit.stage === "chat" },
-        { id: "review", label: "复盘", available: Boolean(unit.snapshot.review) },
-        { id: "transfer", label: "脱稿换题", available: unit.snapshot.transfers.length > 0 },
-        { id: "done", label: "小结", available: unit.stage === "done" || Boolean(unit.snapshot.summary) },
-      ]
-    : [];
-
   return (
     <div className="space-y-4">
       {/* R06: Explicit External Data Consent Dialog */}
@@ -357,42 +426,26 @@ export const TopicPage: React.FC<TopicPageProps> = ({
         </div>
       )}
 
-      {/* Stage progress indicator */}
+      {/* Visual 6-Step Journey Progress Stepper */}
       {unit && view !== "home" && (
-        <div className="mx-auto flex max-w-[1152px] flex-wrap items-center gap-1.5 text-xs">
-          {stageSteps
-            .filter((s) => s.available)
-            .map((s, idx) => (
-              <React.Fragment key={s.id}>
-                {idx > 0 && <span className="text-slate-300">›</span>}
-                <button
-                  type="button"
-                  aria-current={view === s.id ? "step" : undefined}
-                  onClick={() => {
-                    audioFocus.stopPlayback();
-                    setView(s.id);
-                  }}
-                  className={`min-h-[34px] rounded-lg px-2.5 py-1 font-medium transition ${
-                    view === s.id
-                      ? "bg-sky-100 text-sky-800"
-                      : "text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-                  }`}
-                >
-                  {s.label}
-                </button>
-              </React.Fragment>
-            ))}
-        </div>
+        <TopicJourneyStepper
+          unit={unit}
+          currentView={view}
+          onSelectStage={(nextStage) => {
+            audioFocus.stopPlayback();
+            setView(nextStage);
+          }}
+        />
       )}
 
-      {loading && (
+      {(loading || creatingFromMat) && (
         <div className="mx-auto flex max-w-md items-center justify-center gap-2 py-16 text-sm text-slate-500">
           <Loader2 className="h-5 w-5 animate-spin text-sky-600" />
-          正在载入主题单元…
+          {creatingFromMat ? "正在把这段 30–60 秒原声整理为今日综合练习（拆双轨骨架 + 脱稿关键词）…" : "正在载入主题单元…"}
         </div>
       )}
 
-      {!loading && view === "home" && (
+      {!loading && !creatingFromMat && view === "home" && (
         <TopicHome
           materials={materials}
           settings={settings}
@@ -407,13 +460,19 @@ export const TopicPage: React.FC<TopicPageProps> = ({
         />
       )}
 
-      {!loading && unit && view === "reading" && (
+      {!loading && !creatingFromMat && unit && view === "reading" && (
         <TopicReadingView
           unit={unit}
           audioFocus={audioFocus}
           onUnitUpdated={applyServerUnit}
+          onStartRehearsal={() => {
+            audioFocus.stopPlayback();
+            setView("rehearsal");
+            window.scrollTo(0, 0);
+          }}
           onStartChat={() => {
             audioFocus.stopPlayback();
+            setChatPreferredMode("mixed");
             setView("chat");
             window.scrollTo(0, 0);
           }}
@@ -430,10 +489,31 @@ export const TopicPage: React.FC<TopicPageProps> = ({
         />
       )}
 
-      {!loading && unit && view === "chat" && (
+      {!loading && !creatingFromMat && unit && view === "rehearsal" && (
+        <TopicRehearsalView
+          unit={unit}
+          audioFocus={audioFocus}
+          consentTick={consentTick}
+          onUnitUpdated={applyServerUnit}
+          onBackReading={() => {
+            audioFocus.stopPlayback();
+            setView("reading");
+          }}
+          onProceedChat={(prefMode) => {
+            audioFocus.stopPlayback();
+            setChatPreferredMode(prefMode || "mixed");
+            setView("chat");
+            window.scrollTo(0, 0);
+          }}
+          onError={handleErrorOrConsent}
+        />
+      )}
+
+      {!loading && !creatingFromMat && unit && view === "chat" && (
         <TopicChatView
           unit={unit}
           audioFocus={audioFocus}
+          initialChatMode={chatPreferredMode}
           onUnitUpdated={applyServerUnit}
           onBackReading={() => {
             audioFocus.stopPlayback();
@@ -454,6 +534,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
           unit={unit}
           audioFocus={audioFocus}
           initialFocusId={reviewFocusId}
+          onFocusCardChange={(cid) => setReviewFocusId(cid)}
           onUnitUpdated={applyServerUnit}
           onLaunchDrill={(queue) => launchDrillQueue(queue, "review")}
           onSkipToTransfer={(cid) => void handleSkipToTransfer(cid)}

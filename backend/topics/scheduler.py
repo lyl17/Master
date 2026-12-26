@@ -757,6 +757,7 @@ def build_weekly_report_in_conn(
         }
 
     backlog = get_review_backlog_in_conn(conn, now_utc=now_utc)
+    weakness_summary = summarize_weaknesses_in_conn(conn, now_utc=now_utc)
 
     return {
         "window": {
@@ -778,6 +779,7 @@ def build_weekly_report_in_conn(
             "transfer_after_drill_total_28d": drilled_units_28d,
         },
         "backlog": backlog,
+        "weakness_summary": weakness_summary,
         "can_say_independently": reused_this_week,
         "recurring_patterns": {
             "top_grammar": recurring_grammar[0] if recurring_grammar else None,
@@ -787,4 +789,304 @@ def build_weekly_report_in_conn(
         },
         "skill_observations": list(skill_stats_28d.values()),
         "next_recommendation": recommendation,
+    }
+
+
+# ---- Weakness / Recurring Error Pattern Scheduler (V2.4 P2 — hardened per V2.4-REVIEW §4.4) ----
+
+# Cadence strictly relative to latest_error_day: D+1, D+3, D+7 (NOT compounding 1 -> 4 -> 11!)
+WEAKNESS_CADENCE_DAYS = [1, 3, 7]
+
+
+def recompute_weakness_state_in_conn(
+    conn: sqlite3.Connection,
+    weakness_id: str,
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """
+    Deterministically recompute occurrences, examples, clean_streak_days & state for a weakness pattern:
+      - Ignores invalidated events (invalidated_at IS NOT NULL).
+      - Rebuilds example_wrong & example_fix from the latest live 'error' event (P0-4 safety).
+      - Counts distinct local_days with kind='clean_pass' strictly AFTER latest_error_day
+        (NO same-day clean credit on the day the error happened!).
+      - Stabilizes when distinct clean days >= target_clean_days (default 3).
+      - Schedules next_due_at strictly relative to latest_error_at: D+1, D+3, D+7.
+    """
+    row = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone()
+    if not row:
+        return None
+    utc_now = now_utc or datetime.now(timezone.utc)
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=timezone.utc)
+    now_iso = utc_now.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    events = conn.execute(
+        """
+        SELECT rowid, * FROM weakness_events
+        WHERE weakness_id=? AND invalidated_at IS NULL
+        ORDER BY occurred_at ASC, rowid ASC
+        """,
+        (weakness_id,),
+    ).fetchall()
+
+    latest_err_at = ""
+    latest_err_day = ""
+    latest_err_rowid = -1
+    latest_quote = ""
+    latest_fix = ""
+    error_count = 0
+    for ev in events:
+        if ev["kind"] == "error":
+            error_count += 1
+            if (ev["occurred_at"], ev["rowid"]) >= (latest_err_at, latest_err_rowid):
+                latest_err_at = ev["occurred_at"]
+                latest_err_day = ev["local_day"] or ""
+                latest_err_rowid = ev["rowid"]
+                if ev["quote"]:
+                    latest_quote = ev["quote"]
+                if ev["fix"]:
+                    latest_fix = ev["fix"]
+
+    clean_days: set[str] = set()
+    for ev in events:
+        if ev["kind"] == "clean_pass":
+            # Strictly later local_day than latest error (same-day recovery is practice, not cross-day recall!)
+            if latest_err_rowid < 0:
+                clean_days.add(ev["local_day"])
+            elif ev["local_day"] > latest_err_day and (ev["occurred_at"], ev["rowid"]) > (latest_err_at, latest_err_rowid):
+                clean_days.add(ev["local_day"])
+
+    streak = len(clean_days)
+    target = int(row["target_clean_days"] or 3)
+    curr_state = row["state"]
+
+    if curr_state == "paused":
+        next_state = "paused"
+        next_due = row["next_due_at"]
+    elif streak >= target:
+        next_state = "stabilized"
+        next_due = None
+    else:
+        next_state = "active"
+        days_ahead = WEAKNESS_CADENCE_DAYS[min(streak, len(WEAKNESS_CADENCE_DAYS) - 1)]
+        base_dt = _parse_iso(latest_err_at) if latest_err_at else utc_now
+        if base_dt is None:
+            base_dt = utc_now
+        next_due = (base_dt + timedelta(days=days_ahead)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    conn.execute(
+        """
+        UPDATE weakness_patterns
+        SET state=?,
+            clean_streak_days=?,
+            occurrences=?,
+            example_wrong=?,
+            example_fix=?,
+            next_due_at=?,
+            updated_at=?
+        WHERE id=?
+        """,
+        (
+            next_state,
+            streak,
+            error_count,
+            latest_quote[:260],
+            latest_fix[:260],
+            next_due,
+            now_iso,
+            weakness_id,
+        ),
+    )
+    updated = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone()
+    return dict(updated) if updated else None
+
+
+def record_weakness_error_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    unit_id: str,
+    category: str,
+    pattern_key: str,
+    label_zh: str,
+    quote: str,
+    fix: str,
+    local_day: str,
+    evidence_suffix: str,
+    source_ref: str = "",
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    §4.4 fix: insert unique weakness_event FIRST; only recompute exact occurrences from live events
+    so duplicate evidence_key calls NEVER double-count occurrences!
+    """
+    from backend.db import topics as topics_db
+
+    utc_now = now_utc or datetime.now(timezone.utc)
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=timezone.utc)
+    now_iso = utc_now.isoformat(timespec="seconds").replace("+00:00", "Z")
+    due_iso = (utc_now + timedelta(days=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    wk = topics_db.upsert_weakness_in_conn(
+        conn,
+        category=category,
+        pattern_key=pattern_key,
+        label_zh=label_zh,
+        example_wrong=quote,
+        example_fix=fix,
+        now_iso=now_iso,
+        next_due_at=due_iso,
+        increment_occurrences=False,
+    )
+    ev_key = f"werr/{unit_id}/{wk['id']}/{evidence_suffix}"
+    _, inserted = topics_db.record_weakness_event_in_conn(
+        conn,
+        weakness_id=wk["id"],
+        unit_id=unit_id,
+        kind="error",
+        evidence_key=ev_key,
+        local_day=local_day,
+        quote=quote,
+        fix=fix,
+        source_ref=source_ref,
+        occurred_at=now_iso,
+    )
+    if inserted:
+        return recompute_weakness_state_in_conn(conn, wk["id"], now_utc=utc_now) or wk
+    row = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (wk["id"],)).fetchone()
+    return dict(row) if row else wk
+
+
+def record_weakness_clean_pass_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    weakness_id: str,
+    unit_id: str,
+    local_day: str,
+    quote: str = "",
+    source_ref: str = "",
+    evidence_suffix: str = "clean",
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """
+    §4.4 fix: record a clean_pass event ONLY if evidence is verifiable and strictly on a later
+    local_day than the latest error (same-day credit is rejected inside recompute_weakness_state_in_conn).
+    """
+    from backend.db import topics as topics_db
+
+    exists = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone()
+    if not exists or exists["state"] == "paused":
+        return None
+    utc_now = now_utc or datetime.now(timezone.utc)
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=timezone.utc)
+    now_iso = utc_now.isoformat(timespec="seconds").replace("+00:00", "Z")
+    ev_key = f"wpass/{unit_id}/{weakness_id}/{local_day}/{evidence_suffix}"
+    _, inserted = topics_db.record_weakness_event_in_conn(
+        conn,
+        weakness_id=weakness_id,
+        unit_id=unit_id,
+        kind="clean_pass",
+        evidence_key=ev_key,
+        local_day=local_day,
+        quote=quote,
+        source_ref=source_ref,
+        occurred_at=now_iso,
+    )
+    if inserted:
+        return recompute_weakness_state_in_conn(conn, weakness_id, now_utc=utc_now)
+    row = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (weakness_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def invalidate_weakness_events_for_source_in_conn(
+    conn: sqlite3.Connection,
+    unit_id: str,
+    source_ref: str,
+) -> list[str]:
+    """§4.4 fix: when a learner turn is edited/excluded, invalidate linked weakness_events and recompute."""
+    if not source_ref:
+        return []
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    rows = conn.execute(
+        "SELECT DISTINCT weakness_id FROM weakness_events WHERE unit_id=? AND source_ref=? AND invalidated_at IS NULL",
+        (unit_id, source_ref),
+    ).fetchall()
+    wids = [r["weakness_id"] for r in rows]
+    if not wids:
+        return []
+    conn.execute(
+        "UPDATE weakness_events SET invalidated_at=? WHERE unit_id=? AND source_ref=? AND invalidated_at IS NULL",
+        (now_iso, unit_id, source_ref),
+    )
+    for wid in wids:
+        recompute_weakness_state_in_conn(conn, wid)
+    return wids
+
+
+def select_due_weaknesses_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 2,
+    include_active_fallback: bool = False,
+    now_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Pick up to `limit` due active weakness patterns (next_due_at <= now).
+    """
+    utc_now = now_utc or datetime.now(timezone.utc)
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=timezone.utc)
+    now_iso = utc_now.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    due_rows = conn.execute(
+        """
+        SELECT * FROM weakness_patterns
+        WHERE state = 'active' AND (next_due_at IS NULL OR next_due_at <= ?)
+        ORDER BY occurrences DESC, COALESCE(next_due_at, '0000') ASC
+        LIMIT ?
+        """,
+        (now_iso, limit),
+    ).fetchall()
+    picked = [dict(r) for r in due_rows]
+    if len(picked) < limit and include_active_fallback:
+        picked_ids = {p["id"] for p in picked}
+        more = conn.execute(
+            """
+            SELECT * FROM weakness_patterns
+            WHERE state = 'active'
+            ORDER BY occurrences DESC, updated_at DESC
+            LIMIT ?
+            """,
+            (limit + len(picked_ids),),
+        ).fetchall()
+        for r in more:
+            if r["id"] not in picked_ids and len(picked) < limit:
+                picked.append(dict(r))
+                picked_ids.add(r["id"])
+    return picked
+
+
+def summarize_weaknesses_in_conn(
+    conn: sqlite3.Connection,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    utc_now = now_utc or datetime.now(timezone.utc)
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=timezone.utc)
+    now_iso = utc_now.isoformat(timespec="seconds").replace("+00:00", "Z")
+    rows = conn.execute(
+        "SELECT * FROM weakness_patterns ORDER BY occurrences DESC, updated_at DESC"
+    ).fetchall()
+    active = [dict(r) for r in rows if r["state"] == "active"]
+    due = [r for r in active if not r["next_due_at"] or r["next_due_at"] <= now_iso]
+    stabilized = [dict(r) for r in rows if r["state"] == "stabilized"]
+    # UI #6 fix: prioritize actually due items in top_active so TopicHome banner matches due_count!
+    due_ids = {d["id"] for d in due}
+    ordered_active = due + [a for a in active if a["id"] not in due_ids]
+    return {
+        "active_count": len(active),
+        "due_count": len(due),
+        "stabilized_count": len(stabilized),
+        "top_active": ordered_active[:4],
     }

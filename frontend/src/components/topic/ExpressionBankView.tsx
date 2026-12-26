@@ -1,20 +1,30 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  EyeOff,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
   Search,
+  Send,
   Trash2,
   Undo2,
   XCircle,
 } from "lucide-react";
 import { topicsApi } from "../../api/topics";
-import type { ExpressionDetail, ExpressionItem } from "../../types/topics";
+import {
+  WEAKNESS_CATEGORY_LABELS,
+  type ExpressionDetail,
+  type ExpressionItem,
+  type WeaknessPatternItem,
+} from "../../types/topics";
 
 interface ExpressionBankViewProps {
+  initialSubTab?: "expressions" | "weaknesses";
   onOpenUnit: (unitId: string) => void;
 }
 
@@ -25,8 +35,11 @@ const STATE_BADGE: Record<string, { label: string; cls: string }> = {
   mastered: { label: "已掌握", cls: "bg-emerald-50 text-emerald-700" },
 };
 
-export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ onOpenUnit }) => {
+export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ initialSubTab, onOpenUnit }) => {
+  const [subTab, setSubTab] = useState<"expressions" | "weaknesses">(initialSubTab || "expressions");
   const [items, setItems] = useState<ExpressionItem[]>([]);
+  const [weaknesses, setWeaknesses] = useState<WeaknessPatternItem[]>([]);
+  const [wkCounts, setWkCounts] = useState({ active: 0, due: 0, stabilized: 0 });
   const [query, setQuery] = useState("");
   const [stateFilter, setStateFilter] = useState("");
   const [loading, setLoading] = useState(true);
@@ -34,14 +47,58 @@ export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ onOpenUn
   const [detail, setDetail] = useState<ExpressionDetail | null>(null);
   const [playingAudio, setPlayingAudio] = useState<HTMLAudioElement | null>(null);
 
+  // Upgrade #5: Blind test state on due/active weaknesses (hides old fix until submitted)
+  const [blindTestingId, setBlindTestingId] = useState<string | null>(null);
+  const [blindInput, setBlindInput] = useState("");
+  const [blindSubmitting, setBlindSubmitting] = useState(false);
+  const [blindResultById, setBlindResultById] = useState<
+    Record<string, { passed: boolean; verdict_zh: string; concise_spoken: string }>
+  >({});
+
+  useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
+
+  const handleSubmitBlindTest = async (wk: WeaknessPatternItem) => {
+    if (!blindInput.trim() || blindSubmitting) return;
+    setBlindSubmitting(true);
+    try {
+      const res = await topicsApi.blindTestWeakness(wk.id, { text: blindInput.trim(), mode: "text" });
+      setBlindResultById((prev) => ({
+        ...prev,
+        [wk.id]: { passed: res.passed, verdict_zh: res.verdict_zh, concise_spoken: res.concise_spoken },
+      }));
+      setBlindInput("");
+      await load();
+    } finally {
+      setBlindSubmitting(false);
+    }
+  };
+
   const load = async () => {
     setLoading(true);
     try {
-      const res = await topicsApi.listExpressions({ q: query, state: stateFilter });
-      setItems(res.items);
+      const [exprRes, wkRes] = await Promise.all([
+        topicsApi.listExpressions({ q: query, state: stateFilter }),
+        topicsApi.listWeaknesses(),
+      ]);
+      setItems(exprRes.items);
+      setWeaknesses(wkRes.items);
+      setWkCounts(wkRes.counts);
     } finally {
       setLoading(false);
     }
+  };
+
+  const handlePatchWeakness = async (wk: WeaknessPatternItem, body: { state?: "active" | "stabilized" | "paused"; reset_streak?: boolean }) => {
+    await topicsApi.patchWeakness(wk.id, body);
+    await load();
+  };
+
+  const handleDeleteWeakness = async (wk: WeaknessPatternItem) => {
+    if (!window.confirm(`确定删除卡壳点「${wk.label_zh}」吗？`)) return;
+    await topicsApi.deleteWeakness(wk.id);
+    await load();
   };
 
   useEffect(() => {
@@ -108,11 +165,34 @@ export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ onOpenUn
     <div className="studio-card p-4 sm:p-5">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-slate-900">个人表达库与复用证据</h2>
-          <p className="mt-0.5 text-xs text-slate-500">
-            至少 3 个后续自然日独立语音用对、且跨不同话题，才自动进入「已掌握」；误判可随时撤销重算。
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-semibold text-slate-900">
+              {subTab === "expressions" ? "个人表达库与复用证据" : "高频卡壳点回炉库"}
+            </h2>
+            <div className="studio-segments text-xs">
+              <button
+                type="button"
+                aria-pressed={subTab === "expressions"}
+                onClick={() => setSubTab("expressions")}
+              >
+                表达复用库 ({items.length})
+              </button>
+              <button
+                type="button"
+                aria-pressed={subTab === "weaknesses"}
+                onClick={() => setSubTab("weaknesses")}
+              >
+                卡壳点回炉 ({wkCounts.active}{wkCounts.due > 0 ? ` · ${wkCounts.due}待测` : ""})
+              </button>
+            </div>
+          </div>
+          <p className="mt-1 text-xs text-slate-500">
+            {subTab === "expressions"
+              ? "至少 3 个后续自然日独立语音用对、且跨不同话题，才自动进入「已掌握」；误判可随时撤销重算。"
+              : "严格批改中反复出现的冠词/介词/搭配/时态/提问语序坑会自动进入回炉队列并注入次日练习，脱稿语音跨日零错 3 次才标为「已稳固」。"}
           </p>
         </div>
+        {subTab === "expressions" && (
         <div className="flex flex-wrap items-center gap-2">
           <form
             className="flex items-center gap-1.5"
@@ -143,9 +223,194 @@ export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ onOpenUn
             <option value="paused">已暂停</option>
           </select>
         </div>
+        )}
       </div>
 
-      {loading ? (
+      {subTab === "weaknesses" ? (
+        loading ? (
+          <p className="text-xs text-slate-500">加载卡壳点回炉库…</p>
+        ) : weaknesses.length === 0 ? (
+          <p className="rounded-xl bg-slate-50 p-4 text-xs text-slate-500">
+            暂无已记录卡壳点。完成短写、脱稿复述或严格对话复盘后，冠词/介词/搭配/时态/提问语序等高频问题会自动沉淀到这里并安排回炉复测。
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {weaknesses.map((wk) => (
+              <div key={wk.id} className="rounded-xl border border-slate-200 bg-white p-3.5 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded bg-rose-100 px-2 py-0.5 font-semibold text-rose-800">
+                        {WEAKNESS_CATEGORY_LABELS[wk.category] || wk.category}
+                      </span>
+                      <span className="text-sm font-semibold text-slate-900">{wk.label_zh}</span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                          wk.state === "stabilized"
+                            ? "bg-emerald-50 text-emerald-700"
+                            : wk.state === "paused"
+                            ? "bg-amber-50 text-amber-700"
+                            : wk.is_due
+                            ? "bg-rose-50 text-rose-700"
+                            : "bg-sky-50 text-sky-700"
+                        }`}
+                      >
+                        {wk.state === "stabilized"
+                          ? "已稳固"
+                          : wk.state === "paused"
+                          ? "已暂停"
+                          : wk.is_due
+                          ? "今日待回炉"
+                          : "追踪中"}
+                      </span>
+                      <span className="text-slate-500">
+                        出错 {wk.occurrences} 次 · 脱稿零错 {wk.clean_streak_days} / {wk.target_clean_days} 天
+                      </span>
+                    </div>
+                    {blindTestingId === wk.id && !blindResultById[wk.id] ? (
+                      <div className="mt-2 space-y-2 rounded-xl border border-sky-200 bg-sky-50/50 p-3">
+                        <div className="flex items-center gap-1.5 font-semibold text-sky-900">
+                          <EyeOff className="h-3.5 w-3.5" />
+                          旧例句已隐藏 · 请直接用英语造一句（避开「{wk.label_zh}」）
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <input
+                            value={blindInput}
+                            onChange={(e) => setBlindInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleSubmitBlindTest(wk);
+                              }
+                            }}
+                            placeholder={
+                              wk.category === "question_form"
+                                ? "直接写出一个完整的英文问句（以 ? 结尾）…"
+                                : "直接写出 1 句自然的英文，检验是否还会踩这个坑…"
+                            }
+                            className="studio-input min-w-[220px] flex-1 px-3 py-1.5 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={blindSubmitting || !blindInput.trim()}
+                            onClick={() => void handleSubmitBlindTest(wk)}
+                            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                          >
+                            {blindSubmitting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
+                            提交盲测
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {blindResultById[wk.id] && (
+                          <div
+                            className={`mt-2 rounded-xl border p-2.5 text-xs ${
+                              blindResultById[wk.id].passed
+                                ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                                : "border-rose-200 bg-rose-50 text-rose-900"
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 font-semibold">
+                              {blindResultById[wk.id].passed ? (
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                              ) : (
+                                <AlertTriangle className="h-3.5 w-3.5" />
+                              )}
+                              {blindResultById[wk.id].verdict_zh}
+                            </div>
+                            {blindResultById[wk.id].concise_spoken && (
+                              <p lang="en" className="mt-1 font-medium text-slate-900">
+                                参考口语版：{blindResultById[wk.id].concise_spoken}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                        {(wk.example_wrong || wk.example_fix) && (
+                          <div className="rounded-lg bg-slate-50 px-3 py-2 text-xs">
+                            {wk.example_wrong && (
+                              <p lang="en" className="text-slate-500 line-through decoration-rose-400">
+                                {wk.example_wrong}
+                              </p>
+                            )}
+                            {wk.example_fix && (
+                              <p lang="en" className="mt-0.5 font-medium text-slate-900">
+                                → {wk.example_fix}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {wk.state === "active" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (blindTestingId === wk.id) {
+                            setBlindTestingId(null);
+                          } else {
+                            setBlindTestingId(wk.id);
+                            setBlindInput("");
+                            setBlindResultById((prev) => {
+                              const cp = { ...prev };
+                              delete cp[wk.id];
+                              return cp;
+                            });
+                          }
+                        }}
+                        className="studio-action text-xs text-sky-700"
+                      >
+                        <EyeOff className="h-3 w-3" />
+                        {blindTestingId === wk.id ? "取消盲测" : "先盲测"}
+                      </button>
+                    )}
+                    {wk.state === "active" && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePatchWeakness(wk, { state: "paused" })}
+                        className="studio-action text-xs"
+                      >
+                        <Pause className="h-3 w-3" />
+                        暂停
+                      </button>
+                    )}
+                    {wk.state === "paused" && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePatchWeakness(wk, { state: "active" })}
+                        className="studio-action text-xs text-sky-700"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        解除暂停
+                      </button>
+                    )}
+                    {wk.state !== "active" && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePatchWeakness(wk, { state: "active", reset_streak: true })}
+                        className="studio-action text-xs text-amber-800"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        从零重测
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteWeakness(wk)}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      title="删除卡壳点"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )
+      ) : loading ? (
         <p className="text-xs text-slate-500">加载表达库中…</p>
       ) : items.length === 0 ? (
         <p className="rounded-xl bg-slate-50 p-4 text-xs text-slate-500">

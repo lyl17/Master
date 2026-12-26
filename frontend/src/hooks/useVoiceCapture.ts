@@ -9,14 +9,18 @@ export interface UseVoiceCaptureOptions {
   onCaptured: (file: File) => void;
 }
 
+type CapturePhase = "idle" | "requesting" | "recording" | "stopping";
+
 /**
- * Shared microphone capture controller for Topic Chat & Blind Transfer (fixes R01 & R02).
+ * Shared microphone capture controller for Topic Chat, Rehearsal Retell & Blind Transfer.
  * Guarantees:
- * - Unmount cleanup is decoupled from `recording` state changes (never kills recorder on start!).
- * - Pending getUserMedia promises check generation tokens and stop leaked tracks if cancelled/unmounted.
- * - Esc, window blur, visibilitychange (hidden), and component unmount immediately cancel & stop all tracks
- *   with ZERO uploads emitted.
- * - Enforces >= 300ms minimum duration and <= 60s maximum duration.
+ * - Explicit phase state machine: idle -> requesting -> recording -> stopping -> idle.
+ * - Releasing or cancelling during delayed getUserMedia ("requesting") immediately stops
+ *   tracks once the stream resolves and never leaks the microphone.
+ * - MediaRecorder constructor/start/onerror failures stop local stream tracks immediately.
+ * - Stale generation callbacks never clobber a newer capture gesture or release its mic claim.
+ * - Esc, window blur, visibilitychange (hidden), and component unmount cancel with ZERO uploads.
+ * - Enforces >= 300ms minimum duration and <= maxSeconds maximum duration outside React updaters.
  */
 export function useVoiceCapture({
   audioFocus,
@@ -27,12 +31,12 @@ export function useVoiceCapture({
 }: UseVoiceCaptureOptions) {
   const [permission, setPermission] = useState<"unknown" | "granted" | "denied">("unknown");
   const [recording, setRecording] = useState(false);
+  const [requesting, setRequesting] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [level, setLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
-  const recordingRef = useRef(false);
-  const startingRef = useRef(false);
+  const phaseRef = useRef<CapturePhase>("idle");
   const genRef = useRef(0);
   const cancelledRef = useRef(false);
   const startMsRef = useRef(0);
@@ -52,7 +56,25 @@ export function useVoiceCapture({
     audioFocusRef.current = audioFocus;
   }, [audioFocus]);
 
-  const teardownHardware = useCallback(() => {
+  const stopTracks = (stream: MediaStream | null) => {
+    if (!stream) return;
+    stream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {
+        // ignore
+      }
+    });
+  };
+
+  const teardownHardware = useCallback((expectedGen?: number, localStream?: MediaStream | null) => {
+    if (localStream && localStream !== streamRef.current) {
+      stopTracks(localStream);
+    }
+    const isStale = expectedGen !== undefined && genRef.current !== expectedGen;
+    if (isStale) {
+      return;
+    }
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -66,19 +88,13 @@ export function useVoiceCapture({
       audioCtxRef.current = null;
     }
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => {
-        try {
-          t.stop();
-        } catch {
-          // ignore
-        }
-      });
+      stopTracks(streamRef.current);
       streamRef.current = null;
     }
     recorderRef.current = null;
-    recordingRef.current = false;
-    startingRef.current = false;
+    phaseRef.current = "idle";
     setLevel(0);
+    setRequesting(false);
     setRecording(false);
     audioFocusRef.current.releaseMic();
   }, []);
@@ -89,8 +105,22 @@ export function useVoiceCapture({
         genRef.current += 1;
         cancelledRef.current = true;
       }
+
+      // If still waiting for getUserMedia, cancel immediately so the resolved stream is stopped on arrival
+      if (phaseRef.current === "requesting") {
+        genRef.current += 1;
+        cancelledRef.current = true;
+        teardownHardware();
+        return;
+      }
+
       const rec = recorderRef.current;
       if (rec && rec.state !== "inactive") {
+        phaseRef.current = "stopping";
+        if (timerRef.current !== null) {
+          window.clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
         try {
           rec.stop();
           return;
@@ -98,17 +128,17 @@ export function useVoiceCapture({
           // fall through to direct hardware teardown
         }
       }
-      if (recordingRef.current || startingRef.current || streamRef.current) {
+      if (phaseRef.current !== "idle" || streamRef.current) {
         teardownHardware();
       }
     },
     [teardownHardware]
   );
 
-  // Single mount-only lifecycle effect: handles Esc, window blur, page hide, and true unmount!
+  // Single mount-only lifecycle effect: handles Esc, window blur, page hide, and true unmount
   useEffect(() => {
     const cancelIfActive = () => {
-      if (recordingRef.current || startingRef.current || streamRef.current) {
+      if (phaseRef.current !== "idle" || streamRef.current) {
         stop(true);
       }
     };
@@ -129,7 +159,6 @@ export function useVoiceCapture({
       window.removeEventListener("blur", cancelIfActive);
       window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("visibilitychange", onVisChange);
-      // Force cancel & release all tracks on unmount (R02 fix!)
       genRef.current += 1;
       cancelledRef.current = true;
       const rec = recorderRef.current;
@@ -137,6 +166,7 @@ export function useVoiceCapture({
         try {
           rec.ondataavailable = null;
           rec.onstop = null;
+          rec.onerror = null;
           rec.stop();
         } catch {
           // ignore
@@ -156,7 +186,7 @@ export function useVoiceCapture({
     const myGen = ++genRef.current;
     try {
       const s = await navigator.mediaDevices.getUserMedia({ audio: true });
-      s.getTracks().forEach((t) => t.stop());
+      stopTracks(s);
       if (genRef.current === myGen) {
         setPermission("granted");
       }
@@ -171,7 +201,7 @@ export function useVoiceCapture({
   }, []);
 
   const start = useCallback(async () => {
-    if (recordingRef.current || startingRef.current) return;
+    if (phaseRef.current !== "idle") return;
     setError(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setPermission("denied");
@@ -180,20 +210,23 @@ export function useVoiceCapture({
     }
 
     const myGen = ++genRef.current;
-    startingRef.current = true;
+    phaseRef.current = "requesting";
+    setRequesting(true);
     cancelledRef.current = false;
     audioFocusRef.current.claimMic();
 
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
       });
 
-      // If cancelled or unmounted while waiting for getUserMedia, stop tracks immediately!
-      if (genRef.current !== myGen || cancelledRef.current) {
-        stream.getTracks().forEach((t) => t.stop());
-        startingRef.current = false;
-        audioFocusRef.current.releaseMic();
+      // If cancelled, released, or unmounted while waiting for getUserMedia, stop tracks immediately!
+      if (genRef.current !== myGen || cancelledRef.current || phaseRef.current !== "requesting") {
+        stopTracks(stream);
+        if (genRef.current === myGen) {
+          teardownHardware(myGen);
+        }
         return;
       }
 
@@ -211,15 +244,29 @@ export function useVoiceCapture({
       startMsRef.current = performance.now();
 
       recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+        if (ev.data && ev.data.size > 0 && genRef.current === myGen) {
+          chunksRef.current.push(ev.data);
+        }
       };
+
+      recorder.onerror = () => {
+        stopTracks(stream);
+        if (genRef.current === myGen) {
+          teardownHardware(myGen, stream);
+          setError("录音过程发生异常，请重试或改用打字。");
+        }
+      };
+
       recorder.onstop = () => {
         const elapsedMs = performance.now() - startMsRef.current;
         const wasCancelled = cancelledRef.current || genRef.current !== myGen;
-        const blobs = [...chunksRef.current];
+        const blobs = genRef.current === myGen ? [...chunksRef.current] : [];
         const finalMime = recorder.mimeType || "audio/webm";
-        chunksRef.current = [];
-        teardownHardware();
+        if (genRef.current === myGen) {
+          chunksRef.current = [];
+        }
+        stopTracks(stream);
+        teardownHardware(myGen, stream);
 
         if (wasCancelled) return;
         if (elapsedMs < minMs || blobs.length === 0) {
@@ -245,7 +292,7 @@ export function useVoiceCapture({
         audioCtxRef.current = ctx;
         const data = new Uint8Array(analyser.frequencyBinCount);
         const tick = () => {
-          if (!recordingRef.current) return;
+          if (phaseRef.current !== "recording" || genRef.current !== myGen) return;
           analyser.getByteFrequencyData(data);
           let sum = 0;
           for (let i = 0; i < data.length; i++) sum += data[i];
@@ -258,27 +305,31 @@ export function useVoiceCapture({
       }
 
       recorderRef.current = recorder;
-      recordingRef.current = true;
-      startingRef.current = false;
+      phaseRef.current = "recording";
       recorder.start();
+      setRequesting(false);
       setRecording(true);
       setSeconds(0);
 
       timerRef.current = window.setInterval(() => {
-        setSeconds((s) => {
-          const next = s + 1;
-          if (next >= maxSeconds) {
-            stop(false);
-          }
-          return next;
-        });
-      }, 1000);
-    } catch {
-      startingRef.current = false;
-      audioFocusRef.current.releaseMic();
+        if (phaseRef.current !== "recording" || genRef.current !== myGen) return;
+        const elapsed = Math.floor((performance.now() - startMsRef.current) / 1000);
+        setSeconds(elapsed);
+        if (elapsed >= maxSeconds) {
+          stop(false);
+        }
+      }, 250);
+    } catch (err) {
+      stopTracks(stream);
       if (genRef.current === myGen) {
-        setPermission("denied");
-        setError("无法访问麦克风，请检查浏览器权限或改用打字。");
+        teardownHardware(myGen, stream);
+        const isNotAllowed = err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "NotFoundError");
+        if (isNotAllowed) {
+          setPermission("denied");
+          setError("无法访问麦克风，请检查浏览器权限或改用打字。");
+        } else {
+          setError("当前浏览器录音启动失败，请重试或改用打字。");
+        }
       }
     }
   }, [filePrefix, maxSeconds, minMs, stop, teardownHardware]);
@@ -286,6 +337,8 @@ export function useVoiceCapture({
   return {
     permission,
     recording,
+    requesting,
+    recordingOrRequesting: recording || requesting,
     seconds,
     level,
     error,

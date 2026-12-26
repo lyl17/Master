@@ -15,6 +15,7 @@ import type {
   TopicUnit,
   TransferAttempt,
   TransferItem,
+  WeaknessPatternItem,
   WeeklyReport,
 } from "../types/topics";
 
@@ -225,21 +226,72 @@ export const topicsApi = {
     unitId: string,
     afterTurnId: string | null,
     ifMatch?: number | null,
-    idempotencyKey = newIdempotencyKey()
+    idempotencyKey = newIdempotencyKey(),
+    chatMode?: "mixed" | "answer" | "ask",
+    closingReply = false
   ) =>
     topicReq<TopicUnit>(`/api/topics/${encodeURIComponent(unitId)}/questions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       ifMatch,
       idempotencyKey,
-      body: JSON.stringify({ after_turn_id: afterTurnId, timezone: getLocalTimezone() }),
+      body: JSON.stringify({
+        after_turn_id: afterTurnId,
+        ...(chatMode ? { chat_mode: chatMode } : {}),
+        ...(closingReply ? { closing_reply: true } : {}),
+        timezone: getLocalTimezone(),
+      }),
     }),
 
-  uploadDraft: (unitId: string, audio: File, purpose: "chat" | "transfer", ifMatch?: number | null) => {
+  prepareRehearsalPrompts: (unitId: string, refresh = false, ifMatch?: number | null) =>
+    topicReq<TopicUnit>(`/api/topics/${encodeURIComponent(unitId)}/rehearsal/prompts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      ifMatch,
+      body: JSON.stringify({ refresh, timezone: getLocalTimezone() }),
+    }),
+
+  submitRehearsalWriting: (
+    unitId: string,
+    answers: { prompt_id: string; answer: string }[],
+    ifMatch?: number | null,
+    promptSetId?: string | null
+  ) =>
+    topicReq<TopicUnit>(`/api/topics/${encodeURIComponent(unitId)}/rehearsal/write`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      ifMatch,
+      body: JSON.stringify({
+        answers,
+        ...(promptSetId ? { prompt_set_id: promptSetId } : {}),
+        timezone: getLocalTimezone(),
+      }),
+    }),
+
+  submitRehearsalRetell: (
+    unitId: string,
+    body: {
+      draft_id?: string | null;
+      text?: string | null;
+      edited?: string | null;
+      duration_sec?: number;
+      attempt_no?: number;
+      used_cues?: boolean;
+    },
+    ifMatch?: number | null
+  ) =>
+    topicReq<TopicUnit>(`/api/topics/${encodeURIComponent(unitId)}/rehearsal/retell`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      ifMatch,
+      body: JSON.stringify({ timezone: getLocalTimezone(), ...body }),
+    }),
+
+  uploadDraft: (unitId: string, audio: File, purpose: "chat" | "transfer" | "retell", ifMatch?: number | null) => {
     const fd = new FormData();
     fd.append("purpose", purpose);
     fd.append("audio", audio);
-    return topicReq<AudioDraft & { unit_id: string; revision: number }>(
+    return topicReq<AudioDraft & { unit_id: string; revision: number; unit?: TopicUnit }>(
       `/api/topics/${encodeURIComponent(unitId)}/drafts`,
       { method: "POST", body: fd, ifMatch }
     );
@@ -255,6 +307,7 @@ export const topicsApi = {
       uncertain_spans: { text: string; start: number; end: number; reason: string }[];
       has_chinese: boolean;
       status: "ok" | "uncertain" | "empty";
+      unit?: TopicUnit;
     }>(`/api/topics/${encodeURIComponent(unitId)}/drafts/${encodeURIComponent(draftId)}/transcribe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -326,13 +379,18 @@ export const topicsApi = {
       }
     ),
 
-  generateReview: (unitId: string, ifMatch?: number | null, idempotencyKey = newIdempotencyKey()) =>
+  generateReview: (
+    unitId: string,
+    ifMatch?: number | null,
+    idempotencyKey = newIdempotencyKey(),
+    strictAudit = true
+  ) =>
     topicReq<TopicUnit>(`/api/topics/${encodeURIComponent(unitId)}/review`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       ifMatch,
       idempotencyKey,
-      body: JSON.stringify({ timezone: getLocalTimezone() }),
+      body: JSON.stringify({ strict_audit: strictAudit, timezone: getLocalTimezone() }),
     }),
 
   synthesizeSpeech: (
@@ -399,6 +457,17 @@ export const topicsApi = {
       }
     ),
 
+  revealTransferHint: (unitId: string, transferId: string, ifMatch?: number | null) =>
+    topicReq<{ unit_id: string; revision: number; transfer: TransferItem; unit: TopicUnit }>(
+      `/api/topics/${encodeURIComponent(unitId)}/transfers/${encodeURIComponent(transferId)}/reveal-hint`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        ifMatch,
+        body: JSON.stringify({ timezone: getLocalTimezone() }),
+      }
+    ),
+
   submitTransferAnswer: (
     unitId: string,
     transferId: string,
@@ -460,6 +529,7 @@ export const topicsApi = {
         audio_files_count: number;
         turns_count: number;
         events_count: number;
+        weakness_events_count?: number;
         orphan_expressions_count: number;
         preserved_materials_count: number;
       };
@@ -538,5 +608,43 @@ export const topicsApi = {
       impact: { expression_id: string; pattern: string; events_count: number; note: string };
     }>(`/api/expressions/${encodeURIComponent(expressionId)}?preview=${preview ? "true" : "false"}`, {
       method: "DELETE",
+    }),
+
+  listWeaknesses: (params?: { state?: string; category?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.state) qs.set("state", params.state);
+    if (params?.category) qs.set("category", params.category);
+    return topicReq<{
+      items: WeaknessPatternItem[];
+      counts: { active: number; due: number; stabilized: number };
+    }>(`/api/weaknesses?${qs.toString()}`);
+  },
+
+  patchWeakness: (
+    weaknessId: string,
+    body: { state?: "active" | "stabilized" | "paused"; reset_streak?: boolean }
+  ) =>
+    topicReq<WeaknessPatternItem>(`/api/weaknesses/${encodeURIComponent(weaknessId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  deleteWeakness: (weaknessId: string) =>
+    topicReq<{ deleted: boolean; id: string }>(`/api/weaknesses/${encodeURIComponent(weaknessId)}`, {
+      method: "DELETE",
+    }),
+
+  blindTestWeakness: (weaknessId: string, body: { text: string; mode?: "voice" | "text" }) =>
+    topicReq<{
+      ok: boolean;
+      passed: boolean;
+      verdict_zh: string;
+      concise_spoken: string;
+      weakness: WeaknessPatternItem;
+    }>(`/api/weaknesses/${encodeURIComponent(weaknessId)}/blind-test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ timezone: getLocalTimezone(), ...body }),
     }),
 };

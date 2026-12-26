@@ -587,8 +587,9 @@ def refresh_material_guide(material_id: int, body: GuideRefreshRequest | None = 
                 detail="该材料暂无英文原稿，且未配置 Groq API Key 或转写失败，请先配置 Groq Key 或在材料库补充原稿。",
             )
 
-    # Ensure Azure + Parselmouth reference cache is populated if Azure is configured
-    if not mat.get("ref_words"):
+    # Ensure Azure + Parselmouth reference cache is populated if Azure is configured AND external consent granted (P0-3)
+    settings_check = storage.get_all_settings()
+    if not mat.get("ref_words") and topic_service.has_external_consent(settings_check, "tts"):
         try:
             mat = _analyze_and_cache_reference(material_id)
         except Exception:

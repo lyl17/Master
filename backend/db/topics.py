@@ -105,6 +105,38 @@ def init_topics_tables(conn: sqlite3.Connection) -> None:
             status TEXT NOT NULL DEFAULT 'done',
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS weakness_patterns (
+            id TEXT PRIMARY KEY,
+            category TEXT NOT NULL CHECK(category IN
+                ('article','prep','collocation','tense_number','question_form','skeleton','other')),
+            pattern_key TEXT NOT NULL UNIQUE,
+            label_zh TEXT NOT NULL,
+            example_wrong TEXT NOT NULL DEFAULT '',
+            example_fix TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','stabilized','paused')),
+            occurrences INTEGER NOT NULL DEFAULT 1,
+            clean_streak_days INTEGER NOT NULL DEFAULT 0,
+            target_clean_days INTEGER NOT NULL DEFAULT 3,
+            next_due_at TEXT,
+            last_seen_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_weakness_due ON weakness_patterns(state, next_due_at);
+
+        CREATE TABLE IF NOT EXISTS weakness_events (
+            event_id TEXT PRIMARY KEY,
+            weakness_id TEXT NOT NULL REFERENCES weakness_patterns(id) ON DELETE CASCADE,
+            unit_id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('error','clean_pass','trigger')),
+            evidence_key TEXT NOT NULL UNIQUE,
+            quote TEXT NOT NULL DEFAULT '',
+            fix TEXT NOT NULL DEFAULT '',
+            local_day TEXT NOT NULL,
+            occurred_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_weakness_events_wid ON weakness_events(weakness_id, local_day);
         """
     )
     # Non-destructive incremental column migrations for existing V2 tables
@@ -132,7 +164,14 @@ def init_topics_tables(conn: sqlite3.Connection) -> None:
     if "status" not in att_cols:
         conn.execute("ALTER TABLE topic_compare_attempts ADD COLUMN status TEXT NOT NULL DEFAULT 'done'")
 
+    wev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(weakness_events)").fetchall()}
+    if "source_ref" not in wev_cols:
+        conn.execute("ALTER TABLE weakness_events ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''")
+    if "invalidated_at" not in wev_cols:
+        conn.execute("ALTER TABLE weakness_events ADD COLUMN invalidated_at TEXT")
+
     conn.execute("CREATE INDEX IF NOT EXISTS idx_idem_entity ON topic_idempotency(entity_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_weakness_events_unit ON weakness_events(unit_id)")
 
 
 def ensure_topics_schema() -> None:
@@ -814,5 +853,347 @@ def get_expression_detail(expression_id: str) -> dict[str, Any] | None:
         result["events"] = ev_list
         result["evidence_summary"] = summarize_expression_evidence_in_conn(conn, expression_id)
         return result
+    finally:
+        conn.close()
+
+
+# ---- Weakness / Recurring Error Pattern Queue (V2.4 P2) ----
+
+VALID_WEAKNESS_CATEGORIES = (
+    "article",
+    "prep",
+    "collocation",
+    "tense_number",
+    "question_form",
+    "skeleton",
+    "other",
+)
+
+# §4.4 Canonical weakness taxonomy + synonym alias table (prevents key fragmentation & double-prefixing)
+CANONICAL_WEAKNESS_LABELS: dict[str, str] = {
+    "article:missing_indefinite_singular": "单数可数名词漏用 a/an",
+    "article:missing_definite": "特指名词漏用/误用 the",
+    "article:extra_article": "不可数或泛指名词多加冠词",
+    "prep:wrong_preposition": "高频介词搭配误用",
+    "prep:missing_preposition": "动词或名词后漏介词",
+    "collocation:verb_pattern": "高频动词固定搭配（如 spend time doing）",
+    "collocation:word_choice": "高频动宾搭配生硬",
+    "tense_number:agreement_or_plural": "主谓一致或可数名词单复数",
+    "tense_number:past_tense": "过去事实未切换过去时",
+    "question_form:opinion_wh": "问看法误用疑问词（用 What do you think / How do you feel）",
+    "question_form:missing_do_support": "一般疑问/特殊疑问漏助动词 do/does/did",
+    "question_form:word_order": "疑问句或间接问句语序错位",
+    "question_form:confirm_term": "确认英文叫法句式（What do you call ...）",
+    "skeleton:chinglish_literal": "中式逐词直译，缺少现成英语骨架",
+}
+
+WEAKNESS_ALIAS_MAP: dict[str, tuple[str, str]] = {
+    # Article aliases
+    "missing_a": ("article", "missing_indefinite_singular"),
+    "missing_an": ("article", "missing_indefinite_singular"),
+    "missing_a_an": ("article", "missing_indefinite_singular"),
+    "omit_a_an": ("article", "missing_indefinite_singular"),
+    "omit_a": ("article", "missing_indefinite_singular"),
+    "missing_indefinite_article": ("article", "missing_indefinite_singular"),
+    "missing_indefinite_singular": ("article", "missing_indefinite_singular"),
+    "indefinite_article": ("article", "missing_indefinite_singular"),
+    "missing_article": ("article", "missing_indefinite_singular"),
+    "missing_the": ("article", "missing_definite"),
+    "definite_article": ("article", "missing_definite"),
+    "wrong_the": ("article", "missing_definite"),
+    "extra_article": ("article", "extra_article"),
+    "extra_the": ("article", "extra_article"),
+    # Question form aliases
+    "how_vs_what_think": ("question_form", "opinion_wh"),
+    "how_do_you_think": ("question_form", "opinion_wh"),
+    "opinion_wh": ("question_form", "opinion_wh"),
+    "ask_opinion": ("question_form", "opinion_wh"),
+    "missing_do": ("question_form", "missing_do_support"),
+    "missing_do_support": ("question_form", "missing_do_support"),
+    "missing_auxiliary": ("question_form", "missing_do_support"),
+    "do_support": ("question_form", "missing_do_support"),
+    "question_word_order": ("question_form", "word_order"),
+    "indirect_question": ("question_form", "word_order"),
+    "word_order": ("question_form", "word_order"),
+    "confirm_term": ("question_form", "confirm_term"),
+    "what_do_you_call": ("question_form", "confirm_term"),
+    # Tense / number aliases
+    "subject_verb": ("tense_number", "agreement_or_plural"),
+    "subject_verb_agreement": ("tense_number", "agreement_or_plural"),
+    "third_person": ("tense_number", "agreement_or_plural"),
+    "singular_plural": ("tense_number", "agreement_or_plural"),
+    "plural": ("tense_number", "agreement_or_plural"),
+    "agreement_or_plural": ("tense_number", "agreement_or_plural"),
+    "past_tense": ("tense_number", "past_tense"),
+    "tense": ("tense_number", "past_tense"),
+    # Preposition & collocation aliases
+    "wrong_prep": ("prep", "wrong_preposition"),
+    "wrong_preposition": ("prep", "wrong_preposition"),
+    "preposition": ("prep", "wrong_preposition"),
+    "missing_prep": ("prep", "missing_preposition"),
+    "missing_preposition": ("prep", "missing_preposition"),
+    "verb_pattern": ("collocation", "verb_pattern"),
+    "spend_time_doing": ("collocation", "verb_pattern"),
+    "chinglish": ("skeleton", "chinglish_literal"),
+    "chinglish_literal": ("skeleton", "chinglish_literal"),
+    "literal_translation": ("skeleton", "chinglish_literal"),
+}
+
+
+def normalize_weakness_key(category: str, raw_key: str, label_zh: str = "") -> str:
+    cat = category if category in VALID_WEAKNESS_CATEGORIES else "other"
+    raw = (raw_key or "").strip().lower()
+    # Strip any existing category prefix ONCE (fixes article:missing_a -> article:article_missing_a!)
+    if ":" in raw:
+        pref, rest = raw.split(":", 1)
+        if pref.strip() in VALID_WEAKNESS_CATEGORIES:
+            cat = pref.strip()
+            raw = rest.strip()
+    base = raw or (label_zh or "general").strip().lower()
+    base = "".join(ch if (ch.isalnum() or ch in ("_", "-", " ")) else " " for ch in base)
+    slug = "_".join(base.replace("-", "_").split()).strip("_")[:48] or "general"
+    # Strip duplicated leading category token e.g. "article_missing_a" -> "missing_a"
+    if slug.startswith(f"{cat}_") and len(slug) > len(cat) + 2:
+        slug = slug[len(cat) + 1 :]
+    if slug in WEAKNESS_ALIAS_MAP:
+        mapped_cat, mapped_slug = WEAKNESS_ALIAS_MAP[slug]
+        return f"{mapped_cat}:{mapped_slug}"
+    return f"{cat}:{slug}"[:64]
+
+
+def upsert_weakness_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    category: str,
+    pattern_key: str,
+    label_zh: str,
+    example_wrong: str = "",
+    example_fix: str = "",
+    now_iso: str | None = None,
+    next_due_at: str | None = None,
+    increment_occurrences: bool = False,
+) -> dict[str, Any]:
+    norm_key = normalize_weakness_key(category, pattern_key, label_zh)
+    cat = norm_key.split(":", 1)[0]
+    if cat not in VALID_WEAKNESS_CATEGORIES:
+        cat = "other"
+    canonical_label = CANONICAL_WEAKNESS_LABELS.get(norm_key) or (label_zh or norm_key).strip()[:120]
+    now = now_iso or utc_now_iso()
+    existing = conn.execute(
+        "SELECT * FROM weakness_patterns WHERE pattern_key=?",
+        (norm_key,),
+    ).fetchone()
+    if existing:
+        wid = existing["id"]
+        next_state = existing["state"] if existing["state"] == "paused" else "active"
+        occ_expr = "occurrences + 1" if increment_occurrences else "occurrences"
+        conn.execute(
+            f"""
+            UPDATE weakness_patterns
+            SET label_zh=?,
+                example_wrong=CASE WHEN ? != '' THEN ? ELSE example_wrong END,
+                example_fix=CASE WHEN ? != '' THEN ? ELSE example_fix END,
+                state=?,
+                occurrences={occ_expr},
+                next_due_at=COALESCE(?, next_due_at),
+                last_seen_at=?,
+                updated_at=?
+            WHERE id=?
+            """,
+            (
+                canonical_label,
+                example_wrong.strip(),
+                example_wrong.strip()[:260],
+                example_fix.strip(),
+                example_fix.strip()[:260],
+                next_state,
+                next_due_at,
+                now,
+                now,
+                wid,
+            ),
+        )
+    else:
+        wid = f"wk_{hashlib.sha1(norm_key.encode('utf-8')).hexdigest()[:10]}"
+        conn.execute(
+            """
+            INSERT INTO weakness_patterns
+                (id, category, pattern_key, label_zh, example_wrong, example_fix, state,
+                 occurrences, clean_streak_days, target_clean_days, next_due_at, last_seen_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 0, 3, ?, ?, ?, ?)
+            """,
+            (
+                wid,
+                cat,
+                norm_key,
+                canonical_label,
+                example_wrong.strip()[:260],
+                example_fix.strip()[:260],
+                1 if increment_occurrences else 0,
+                next_due_at,
+                now,
+                now,
+                now,
+            ),
+        )
+    row = conn.execute("SELECT * FROM weakness_patterns WHERE id=?", (wid,)).fetchone()
+    return dict(row)
+
+
+def record_weakness_event_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    weakness_id: str,
+    unit_id: str,
+    kind: str,
+    evidence_key: str,
+    local_day: str,
+    quote: str = "",
+    fix: str = "",
+    source_ref: str = "",
+    occurred_at: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    now = occurred_at or utc_now_iso()
+    existing = conn.execute(
+        "SELECT * FROM weakness_events WHERE evidence_key=?",
+        (evidence_key,),
+    ).fetchone()
+    if existing:
+        return dict(existing), False
+    ev_id = f"wev_{uuid.uuid4().hex[:10]}"
+    conn.execute(
+        """
+        INSERT INTO weakness_events
+            (event_id, weakness_id, unit_id, kind, evidence_key, quote, fix, source_ref, local_day, occurred_at, invalidated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        """,
+        (ev_id, weakness_id, unit_id, kind, evidence_key, quote[:320], fix[:320], source_ref[:80], local_day, now),
+    )
+    row = conn.execute("SELECT * FROM weakness_events WHERE event_id=?", (ev_id,)).fetchone()
+    return dict(row), True
+
+
+def purge_weaknesses_for_unit_in_conn(conn: sqlite3.Connection, unit_id: str) -> dict[str, int]:
+    """
+    P0-4 fix: delete all weakness_events belonging to a deleted unit, rebuild remaining
+    weakness_patterns (examples, counts, streak, state) from live events, and drop patterns
+    with zero remaining sources so deleted transcripts NEVER linger in the weakness queue.
+    """
+    affected_rows = conn.execute(
+        "SELECT DISTINCT weakness_id FROM weakness_events WHERE unit_id=?",
+        (unit_id,),
+    ).fetchall()
+    affected_ids = [r["weakness_id"] for r in affected_rows]
+    deleted_events = conn.execute("DELETE FROM weakness_events WHERE unit_id=?", (unit_id,)).rowcount
+
+    from backend.topics import scheduler as _sched
+
+    deleted_patterns = 0
+    for wid in affected_ids:
+        rem = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM weakness_events WHERE weakness_id=? AND invalidated_at IS NULL",
+            (wid,),
+        ).fetchone()["cnt"]
+        if int(rem) == 0:
+            conn.execute("DELETE FROM weakness_patterns WHERE id=?", (wid,))
+            deleted_patterns += 1
+        else:
+            _sched.recompute_weakness_state_in_conn(conn, wid)
+
+    # Also clean stale embedded due_weaknesses snapshots in other units referencing deleted patterns
+    if deleted_patterns > 0:
+        live_ids = {r["id"] for r in conn.execute("SELECT id FROM weakness_patterns").fetchall()}
+        for u_row in conn.execute("SELECT id, snapshot_json FROM topic_units").fetchall():
+            if "due_weaknesses" not in (u_row["snapshot_json"] or ""):
+                continue
+            snap = json.loads(u_row["snapshot_json"])
+            changed = False
+            if isinstance(snap.get("due_weaknesses"), list):
+                filtered = [w for w in snap["due_weaknesses"] if w.get("id") in live_ids]
+                if len(filtered) != len(snap["due_weaknesses"]):
+                    snap["due_weaknesses"] = filtered
+                    changed = True
+            if isinstance(snap.get("rehearsal"), dict) and isinstance(snap["rehearsal"].get("due_weaknesses"), list):
+                filtered = [w for w in snap["rehearsal"]["due_weaknesses"] if w.get("id") in live_ids]
+                if len(filtered) != len(snap["rehearsal"]["due_weaknesses"]):
+                    snap["rehearsal"]["due_weaknesses"] = filtered
+                    changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE topic_units SET snapshot_json=? WHERE id=?",
+                    (json.dumps(snap, ensure_ascii=False), u_row["id"]),
+                )
+
+    return {"deleted_events": int(deleted_events), "deleted_patterns": deleted_patterns}
+
+
+def list_weaknesses(
+    *,
+    state: str = "",
+    category: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    conn = storage.get_conn()
+    try:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if state in ("active", "stabilized", "paused"):
+            clauses.append("state = ?")
+            params.append(state)
+        if category in VALID_WEAKNESS_CATEGORIES:
+            clauses.append("category = ?")
+            params.append(category)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        safe_limit = max(1, min(100, int(limit)))
+        rows = conn.execute(
+            f"""
+            SELECT * FROM weakness_patterns
+            {where}
+            ORDER BY
+                CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END ASC,
+                COALESCE(next_due_at, '9999-12-31') ASC,
+                occurrences DESC,
+                updated_at DESC
+            LIMIT ?
+            """,
+            [*params, safe_limit],
+        ).fetchall()
+        now_iso = utc_now_iso()
+        items = []
+        for r in rows:
+            d = dict(r)
+            evs = conn.execute(
+                """
+                SELECT event_id, unit_id, kind, quote, fix, source_ref, local_day, occurred_at
+                FROM weakness_events
+                WHERE weakness_id=? AND invalidated_at IS NULL
+                ORDER BY occurred_at DESC
+                LIMIT 6
+                """,
+                (r["id"],),
+            ).fetchall()
+            d["recent_events"] = [dict(e) for e in evs]
+            d["is_due"] = bool(d["state"] == "active" and (not d["next_due_at"] or d["next_due_at"] <= now_iso))
+            items.append(d)
+
+        # UI #6 fix: aggregate counts across the ENTIRE table, never capped by `limit=50`!
+        agg = conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN state='active' THEN 1 ELSE 0 END) AS active_cnt,
+                SUM(CASE WHEN state='active' AND (next_due_at IS NULL OR next_due_at <= ?) THEN 1 ELSE 0 END) AS due_cnt,
+                SUM(CASE WHEN state='stabilized' THEN 1 ELSE 0 END) AS stab_cnt
+            FROM weakness_patterns
+            """,
+            (now_iso,),
+        ).fetchone()
+        return {
+            "items": items,
+            "counts": {
+                "active": int(agg["active_cnt"] or 0),
+                "due": int(agg["due_cnt"] or 0),
+                "stabilized": int(agg["stab_cnt"] or 0),
+            },
+        }
     finally:
         conn.close()

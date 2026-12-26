@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import { TopicApiError, topicsApi } from "../../api/topics";
+import { TopicJourneyOverview } from "./TopicJourneyStepper";
 import type { Material, PublicSettings } from "../../types";
 import {
   SKILL_LABELS,
@@ -42,7 +43,7 @@ interface TopicHomeProps {
   onOpenUnit: (unitId: string) => void;
   onGoStudioLinkImport: () => void;
   onGoSettings: () => void;
-  onGoLibrary: (tab?: "topics" | "expressions" | "weekly") => void;
+  onGoLibrary: (tab?: "topics" | "expressions" | "weekly", subTab?: "expressions" | "weaknesses") => void;
   onConsentError?: (err: TopicApiError, retry?: () => Promise<void> | void) => void;
 }
 
@@ -55,6 +56,7 @@ const SUGGESTION_CHIPS = [
 const STAGE_LABEL: Record<string, string> = {
   draft: "准备中",
   reading: "阅读中",
+  rehearsal: "热身复述中",
   chat: "对话中",
   review: "待精修",
   drill: "精修中",
@@ -163,6 +165,7 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
         source_published_on: opts.source_published_on,
         level: targetLevel,
         skill,
+        goal: 4,
       });
       // Immediately prepare reading (or extract chunks for paste/material/link if LLM ready)
       const runPrepare = async (targetUnit: TopicUnit) => {
@@ -367,10 +370,10 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
   );
 
   return (
-    <div className="mx-auto max-w-[1152px] space-y-5 pb-12">
-      {/* Resume unfinished unit banner */}
+    <div className="mx-auto max-w-[1152px] space-y-4 pb-12">
+      {/* Resume unfinished unit banner — aligned cleanly to the 780px home column */}
       {activeResume && (
-        <div className="studio-card flex flex-wrap items-center justify-between gap-4 border-sky-200 bg-sky-50/50 px-5 py-4">
+        <div className="studio-card mx-auto flex max-w-[780px] flex-wrap items-center justify-between gap-4 border-sky-200 bg-sky-50/50 px-5 py-4">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-sky-700">
               <span>继续上次</span>
@@ -403,6 +406,34 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
           </div>
         </div>
       )}
+
+      {/* Due weakness recycling banner (V2.4 P2) */}
+      {weeklySummary?.weakness_summary && weeklySummary.weakness_summary.due_count > 0 && (
+        <div className="mx-auto flex max-w-[780px] flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-950">
+          <span>
+            <strong>今日待回炉卡壳点（{weeklySummary.weakness_summary.due_count} 项）：</strong>
+            {(
+              weeklySummary.weakness_summary.top_active.filter((w) => w.is_due).length > 0
+                ? weeklySummary.weakness_summary.top_active.filter((w) => w.is_due)
+                : weeklySummary.weakness_summary.top_active
+            )
+              .slice(0, 2)
+              .map((w) => w.label_zh)
+              .join(" · ")}
+            （可先做 1 题盲测，也会自动融入今天练习）
+          </span>
+          <button
+            type="button"
+            onClick={() => onGoLibrary("expressions", "weaknesses")}
+            className="font-semibold text-amber-900 underline hover:text-amber-700"
+          >
+            先去盲测 / 查看回炉库 →
+          </button>
+        </div>
+      )}
+
+      {/* Visual 6-step daily learning roadmap (shows what today's path is & current resume step) */}
+      <TopicJourneyOverview activeResume={activeResume} onResumeClick={onOpenUnit} />
 
       {/* Main natural-language intake card */}
       <article className="studio-card mx-auto max-w-[780px] p-5 sm:p-9">
@@ -886,7 +917,7 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
                       type="button"
                       disabled={busy}
                       onClick={async () => {
-                        await topicsApi.patchConsent({ scopes: ["llm", "asr", "tts", "search"] });
+                        await topicsApi.patchConsent({ scopes: ["search"] });
                         void handleDiscoverSubmit("discover");
                       }}
                       className="inline-flex min-h-[36px] items-center rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
@@ -905,7 +936,7 @@ export const TopicHome: React.FC<TopicHomeProps> = ({
                           setError(null);
                           try {
                             await api.saveSettings({ search_provider: "gemini_search" });
-                            await topicsApi.patchConsent({ scopes: ["llm", "asr", "tts", "search"] });
+                            await topicsApi.patchConsent({ scopes: ["search"] });
                             await handleDiscoverSubmit("discover");
                           } catch (err) {
                             setError(err instanceof Error ? err.message : "开启 Gemini 联网检索失败");

@@ -70,6 +70,7 @@ interface StudioPageProps {
   onExitTopicDrill?: () => void;
   onNextTopicDrill?: () => void;
   onGoTopicTransfer?: () => void;
+  onStartDailyPackFromMaterial?: (mat: Material) => void;
   onActivateSession: (s: PracticeSession) => void;
   onUpdateSessionCache: (s: PracticeSession) => void;
   onClearActiveSession: () => void;
@@ -87,6 +88,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   onExitTopicDrill,
   onNextTopicDrill,
   onGoTopicTransfer,
+  onStartDailyPackFromMaterial,
   onActivateSession,
   onUpdateSessionCache,
   onClearActiveSession,
@@ -1412,6 +1414,18 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             {materialPicker}
           </div>
           <div className="flex items-center gap-2">
+            {!topicDrillContext && selectedMaterial && selectedMaterial.transcript?.trim() && onStartDailyPackFromMaterial && (
+              <button
+                type="button"
+                disabled={isRecording}
+                onClick={() => onStartDailyPackFromMaterial(selectedMaterial)}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
+                title="以当前原声片段为起点，进入 25 分钟听说读写 + 角色反问 + 严改闭环"
+              >
+                <BookOpenCheck className="size-3.5" />
+                25分钟综合练
+              </button>
+            )}
             <button
               type="button"
               disabled={isRecording}

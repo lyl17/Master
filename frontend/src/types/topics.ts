@@ -7,7 +7,8 @@ export type TopicSkill =
   | "compare"
   | "hypothesize"
   | "stance"
-  | "organize";
+  | "organize"
+  | "ask";
 
 export const SKILL_LABELS: Record<TopicSkill, string> = {
   describe: "描述事实",
@@ -17,10 +18,30 @@ export const SKILL_LABELS: Record<TopicSkill, string> = {
   hypothesize: "假设推理",
   stance: "表达态度",
   organize: "组织长表达",
+  ask: "主动发问",
+};
+
+export type WeaknessCategory =
+  | "article"
+  | "prep"
+  | "collocation"
+  | "tense_number"
+  | "question_form"
+  | "skeleton"
+  | "other";
+
+export const WEAKNESS_CATEGORY_LABELS: Record<WeaknessCategory, string> = {
+  article: "冠词",
+  prep: "介词",
+  collocation: "搭配",
+  tense_number: "时态/单复数",
+  question_form: "提问语序",
+  skeleton: "句式骨架",
+  other: "基础准确度",
 };
 
 export type ReadingLevel = "B1" | "B1+" | "B2";
-export type TopicStage = "draft" | "reading" | "chat" | "review" | "drill" | "transfer" | "done";
+export type TopicStage = "draft" | "reading" | "rehearsal" | "chat" | "review" | "drill" | "transfer" | "done";
 export type SourceKind = "topic" | "search" | "paste" | "material" | "link";
 export type DrillVariant = "original" | "minimal" | "natural" | "confirmed_alt" | "example";
 
@@ -123,6 +144,7 @@ export interface ReadingSentence {
 export interface ReadingChunk {
   id: string;
   expression_id?: string;
+  track?: "telling" | "asking";
   pattern: string;
   anchor_text?: string;
   meaning_zh: string;
@@ -151,6 +173,7 @@ export interface ReadingVersion {
   word_count: number;
   discussion: string;
   reason_if_few?: string;
+  retell_cues?: string[];
   chunks: ReadingChunk[];
   focus_ids: string[];
   feedback: "easy" | "right" | "hard" | null;
@@ -161,6 +184,10 @@ export interface ChatTurn {
   id: string;
   role: "coach" | "learner";
   revision?: number;
+  turn_mode?: "answer" | "ask";
+  ask_mission_zh?: string;
+  ask_mission_type?: string;
+  is_closing_reply?: boolean;
   mode?: "voice" | "text";
   text?: string;
   purpose?: string;
@@ -181,7 +208,7 @@ export interface ChatTurn {
 
 export interface AudioDraft {
   draft_id: string;
-  purpose: "chat" | "transfer";
+  purpose: "chat" | "transfer" | "retell";
   audio_id: string;
   audio_url: string;
   duration_ms: number;
@@ -200,9 +227,15 @@ export interface WordDiffOp {
 export interface ReviewCard {
   id: string;
   turn_id: string;
+  sentence_id?: string;
   turn_revision: number;
+  turn_mode?: "answer" | "ask";
   quote: string;
   category: "grammar" | "naturalness" | "clarify" | "translation_help" | "correct";
+  error_tags?: WeaknessCategory[];
+  error_details_zh?: string[];
+  concise_spoken?: string;
+  tts_too_long?: boolean;
   intent_zh: string;
   minimal: string;
   natural: string;
@@ -216,7 +249,14 @@ export interface ReviewCard {
 
 export interface ReviewData {
   chat_version: number;
+  strict_audit?: boolean;
   stale?: boolean;
+  audit_coverage?: {
+    total_sentences: number;
+    audited_sentences: number;
+    issue_cards: number;
+    missed_sentences: number;
+  };
   cards: ReviewCard[];
   praise_turns: { turn_id: string; quote: string; reason_zh: string }[];
   focus_feedback: {
@@ -226,7 +266,102 @@ export interface ReviewData {
     turn_ids: string[];
     note_zh: string;
   }[];
+  weakness_updates?: {
+    recorded: { id: string; category: WeaknessCategory; label_zh: string; occurrences: number; state: string }[];
+    passed: { id: string; label_zh: string; clean_streak_days: number; target_clean_days: number; state: string }[];
+  };
   created_at: string;
+}
+
+export interface RehearsalPromptItem {
+  id: string;
+  task_type: "telling" | "asking";
+  situation_en: string;
+  intent_zh: string;
+  suggested_skeleton?: string;
+  target_weakness_id?: string;
+}
+
+export interface RehearsalWriteAuditItem {
+  prompt_id: string;
+  original: string;
+  passed: boolean;
+  error_tags: WeaknessCategory[];
+  issues_zh: string[];
+  concise_spoken: string;
+  diff?: WordDiffOp[];
+}
+
+export interface RehearsalRetellSentenceAudit {
+  quote: string;
+  error_tags: WeaknessCategory[];
+  issues_zh: string[];
+  concise_spoken: string;
+  diff?: WordDiffOp[];
+}
+
+export interface RehearsalRetellAudit {
+  attempt_no?: number;
+  used_cues?: boolean;
+  mode: "voice" | "text";
+  audio_id?: string | null;
+  audio_url?: string | null;
+  transcript: string;
+  verdict_zh: string;
+  covered_cues: string[];
+  missed_cues: string[];
+  contradicted_facts?: string[];
+  sentence_audits: RehearsalRetellSentenceAudit[];
+  recorded_weaknesses?: { id: string; category: WeaknessCategory; label_zh: string }[];
+  passed_weaknesses?: { id: string; label_zh: string; clean_streak_days: number; target_clean_days: number; state: string }[];
+  submitted_at: string;
+}
+
+export interface RehearsalData {
+  prompt_set_id?: string;
+  prompts?: RehearsalPromptItem[];
+  due_weaknesses?: {
+    id: string;
+    category: WeaknessCategory;
+    label_zh: string;
+    clean_streak_days: number;
+    target_clean_days: number;
+  }[];
+  write_audit?: {
+    prompt_set_id?: string;
+    summary_zh: string;
+    items: RehearsalWriteAuditItem[];
+    recorded_weaknesses?: { id: string; category: WeaknessCategory; label_zh: string; occurrences: number }[];
+    submitted_at: string;
+  };
+  retell_audit?: RehearsalRetellAudit;
+  retell_attempts?: RehearsalRetellAudit[];
+  created_at?: string;
+}
+
+export interface WeaknessPatternItem {
+  id: string;
+  category: WeaknessCategory;
+  pattern_key: string;
+  label_zh: string;
+  example_wrong: string;
+  example_fix: string;
+  state: "active" | "stabilized" | "paused";
+  occurrences: number;
+  clean_streak_days: number;
+  target_clean_days: number;
+  next_due_at: string | null;
+  last_seen_at: string;
+  is_due?: boolean;
+  recent_events?: {
+    event_id: string;
+    unit_id: string;
+    kind: "error" | "clean_pass" | "trigger";
+    quote: string;
+    fix: string;
+    local_day: string;
+    occurred_at: string;
+  }[];
 }
 
 export interface DrillItem {
@@ -257,6 +392,8 @@ export interface TransferAttempt {
     status?: "evaluated" | "unevaluated";
     verdict_zh: string;
     evidence_span: string;
+    error_tags?: WeaknessCategory[];
+    concise_spoken?: string;
     suggestion_zh: string;
   };
   created_at: string;
@@ -275,6 +412,7 @@ export interface TransferItem {
   audio_id?: string | null;
   audio_url?: string | null;
   used_hint?: boolean;
+  hint_revealed?: boolean;
   feedback: TransferAttempt["feedback"] | null;
   created_at: string;
 }
@@ -314,6 +452,7 @@ export interface TopicSnapshot {
     date_note?: string;
     access?: string;
     material_id?: number;
+    ref_audio_url?: string | null;
     raw_text?: string;
     level?: ReadingLevel;
     version?: number;
@@ -321,6 +460,16 @@ export interface TopicSnapshot {
   reading: ReadingVersion | null;
   reading_history: ReadingVersion[];
   chunks: ReadingChunk[];
+  retell_cues?: string[];
+  due_weaknesses?: {
+    id: string;
+    category: WeaknessCategory;
+    pattern_key?: string;
+    label_zh: string;
+    clean_streak_days: number;
+    target_clean_days: number;
+  }[];
+  rehearsal?: RehearsalData;
   focus_ids: string[];
   saved_items: {
     expression_id: string;
@@ -336,9 +485,11 @@ export interface TopicSnapshot {
     goal: number;
     version: number;
     locked: boolean;
+    preferred_mode?: "mixed" | "answer" | "ask";
     turns: ChatTurn[];
   };
   draft: AudioDraft | null;
+  drafts_by_purpose?: Partial<Record<"chat" | "transfer" | "retell", AudioDraft>>;
   hints_used: { question_id: string; type: string; starter: string; note_zh: string; created_at: string }[];
   review: ReviewData | null;
   drills: DrillItem[];
@@ -485,6 +636,12 @@ export interface WeeklyReport {
     independent_uses_last_7d: number;
     pause_new_recommended: boolean;
     weekly_new_target: number;
+  };
+  weakness_summary?: {
+    active_count: number;
+    due_count: number;
+    stabilized_count: number;
+    top_active: WeaknessPatternItem[];
   };
   can_say_independently: {
     expression_id: string;
