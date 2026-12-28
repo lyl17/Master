@@ -12,7 +12,7 @@ from fastapi import UploadFile
 from backend.core.audio_utils import convert_to_wav16k, get_audio_duration, validate_audio_quality
 from backend.core.reference_service import analyze_material_reference_safe, create_material_from_wav_in_conn
 from backend.db import storage, topics as topics_db
-from backend.plugins import article_search, azure_tts, groq_asr
+from backend.plugins import article_search, azure_tts, elevenlabs_tts, groq_asr
 from backend.topics import coach, daily_catalog, reading, scheduler
 from backend.topics.schemas import (
     AddUnknownWordsRequest,
@@ -93,6 +93,8 @@ def require_external_consent(
     *,
     unit_id: str | None = None,
     revision: int | None = None,
+    target_override: str | None = None,
+    data_desc_override: str | None = None,
 ) -> None:
     if has_external_consent(settings, scope):
         return
@@ -102,7 +104,9 @@ def require_external_consent(
         "tts": ("Azure Speech TTS", "当前选中的英文整句文本"),
         "search": (settings.get("search_provider") or "search", "精简的主题检索关键词与时间窗口"),
     }
-    target, data_desc = scope_info.get(scope, ("外部云服务", "当前操作所需文本或音频"))
+    default_target, default_desc = scope_info.get(scope, ("外部云服务", "当前操作所需文本或音频"))
+    target = target_override or default_target
+    data_desc = data_desc_override or default_desc
     raise_topic_error(
         403,
         "CONSENT_REQUIRED",
@@ -164,6 +168,8 @@ def _capabilities() -> dict[str, Any]:
         "tts_ready": cfg["tts_ready"],
         "asr_ready": cfg["asr_ready"],
         "azure_ready": cfg["azure"],
+        "elevenlabs_ready": cfg.get("elevenlabs", False),
+        "tts_provider": pub["values"].get("tts_provider") or "auto",
         "default_voice": pub["values"].get("tts_voice") or azure_tts.DEFAULT_VOICE,
         "coach_auto_play": pub["values"].get("coach_auto_play") == "1",
         "external_consent": consent,
@@ -1772,9 +1778,18 @@ def create_learner_turn(
             wk = str(vr["word_key"] or "").strip()
             if not wk:
                 continue
-            # Match exact phrase or inflected stem (e.g. hurdle/hurdles, negotiate/negotiated)
-            stem = wk[:-1] if len(wk) >= 5 and wk.endswith(("s", "e")) else wk
-            if re.search(rf"\b{re.escape(wk)}\b", eff_low) or (len(stem) >= 4 and re.search(rf"\b{re.escape(stem)}[a-z]{{0,3}}\b", eff_low)):
+            # P1-05 fix: strict grammatical inflection matching (never match 'store' inside 'story'!)
+            if " " in wk:
+                matched_vocab = bool(re.search(rf"\b{re.escape(wk)}\b", eff_low))
+            elif len(wk) >= 4 and wk.endswith("e"):
+                matched_vocab = bool(re.search(rf"\b{re.escape(wk[:-1])}(?:e|es|ed|ing)\b", eff_low))
+            elif len(wk) >= 4 and wk.endswith("y"):
+                matched_vocab = bool(re.search(rf"\b{re.escape(wk[:-1])}(?:y|ies|ied)\b", eff_low))
+            elif len(wk) >= 4 and wk.endswith("s"):
+                matched_vocab = bool(re.search(rf"\b{re.escape(wk[:-1])}(?:s|es)?\b", eff_low))
+            else:
+                matched_vocab = bool(re.search(rf"\b{re.escape(wk)}(?:s|es|ed|ing)?\b", eff_low))
+            if matched_vocab:
                 used_vocab_words.append({"id": vr["id"], "word": vr["word"], "zh": vr["zh"]})
 
         turn_id = f"t_{uuid.uuid4().hex[:8]}"
@@ -2556,6 +2571,137 @@ def _resolve_speakable_text(
     return "", ""
 
 
+def _resolve_tts_plan(
+    *,
+    text: str,
+    variant: str,
+    settings: dict[str, str],
+    requested_voice: str | None,
+) -> dict[str, Any]:
+    """
+    Single source of truth for TTS provider routing, consent target disclosure, and drill cache key!
+    Ensures consent dialog, actual execution, and drill reuse ALWAYS agree 100%.
+    """
+    provider_pref = (settings.get("tts_provider") or "auto").strip().lower()
+    el_key = (settings.get("elevenlabs_api_key") or "").strip()
+    az_ok = bool(settings.get("azure_speech_key") and settings.get("azure_speech_region"))
+    el_voice = (settings.get("elevenlabs_voice_id") or elevenlabs_tts.DEFAULT_VOICE_ID).strip()
+    el_model = (settings.get("elevenlabs_model_id") or elevenlabs_tts.DEFAULT_MODEL_ID).strip()
+    az_voice = (requested_voice or settings.get("tts_voice") or azure_tts.DEFAULT_VOICE).strip()
+
+    primary: str | None = None
+    fallback: str | None = None
+    if provider_pref == "azure":
+        primary = "azure" if az_ok else None
+    elif provider_pref == "elevenlabs":
+        primary = "elevenlabs" if el_key else None
+    else:
+        want_el = bool(el_key) and (
+            variant in ("evening_script", "day_demo")
+            or len(text) > azure_tts.MAX_SENTENCE_CHARS
+            or not az_ok
+        )
+        if want_el:
+            primary = "elevenlabs"
+            fallback = "azure" if az_ok else None
+        elif az_ok:
+            primary = "azure"
+        elif el_key:
+            primary = "elevenlabs"
+
+    if primary == "elevenlabs":
+        target_label = "ElevenLabs TTS（异常时回退 Azure Speech）" if fallback == "azure" else "ElevenLabs TTS"
+        effective_voice = el_voice
+        effective_model = el_model
+    elif primary == "azure":
+        target_label = "Azure Speech TTS"
+        effective_voice = az_voice
+        effective_model = "azure_neural"
+    else:
+        target_label = "Azure Speech TTS" if provider_pref == "azure" else "ElevenLabs / Azure TTS"
+        effective_voice = az_voice if provider_pref == "azure" else el_voice
+        effective_model = ""
+
+    if variant == "evening_script":
+        data_desc = "整段 30 秒晚间口语短文" if len(text) > 120 else "晚间口语短文中的单句"
+    elif variant == "day_demo":
+        data_desc = "白天口语聊天示范短文"
+    else:
+        data_desc = "当前选中的英文整句文本"
+
+    return {
+        "primary": primary,
+        "fallback": fallback,
+        "voice": effective_voice,
+        "model_id": effective_model,
+        "az_voice": az_voice,
+        "el_voice": el_voice,
+        "el_model": el_model,
+        "consent_target": target_label,
+        "consent_data": data_desc,
+    }
+
+
+def _synthesize_topic_tts(
+    *,
+    text: str,
+    variant: str,
+    settings: dict[str, str],
+    requested_voice: str | None,
+    rate: float,
+    plan: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute TTS strictly according to `_resolve_tts_plan`."""
+    p = plan or _resolve_tts_plan(text=text, variant=variant, settings=settings, requested_voice=requested_voice)
+    primary = p["primary"]
+    fallback = p["fallback"]
+    if not primary:
+        pref = (settings.get("tts_provider") or "auto").strip().lower()
+        msg = (
+            "当前策略为「仅使用 Azure Speech」，但尚未配置 Azure Speech Key / Region。"
+            if pref == "azure"
+            else (
+                "当前策略为「仅使用 ElevenLabs」，但尚未配置 ElevenLabs API Key。"
+                if pref == "elevenlabs"
+                else "尚未配置 ElevenLabs 或 Azure Speech 语音合成密钥，请前往设置页填写。"
+            )
+        )
+        return {"ok": False, "code": "TTS_UNCONFIGURED", "retryable": False, "message": msg}
+
+    el_err: dict[str, Any] | None = None
+    if primary == "elevenlabs":
+        el_res = elevenlabs_tts.synthesize_speech(
+            text=text,
+            api_key=settings.get("elevenlabs_api_key", ""),
+            output_dir=storage.AUDIO_DIR,
+            voice_id=p["el_voice"],
+            model_id=p["el_model"],
+            rate=rate,
+        )
+        if el_res.get("ok"):
+            return el_res
+        el_err = el_res
+        if fallback != "azure":
+            return el_res
+
+    max_c = 700 if variant == "evening_script" else azure_tts.MAX_SENTENCE_CHARS
+    az_res = azure_tts.synthesize_sentence(
+        text=text,
+        speech_key=settings.get("azure_speech_key", ""),
+        speech_region=settings.get("azure_speech_region", ""),
+        output_dir=storage.AUDIO_DIR,
+        voice=p["az_voice"],
+        rate=rate,
+        max_chars=max_c,
+    )
+    if az_res.get("ok"):
+        az_res["provider"] = "azure"
+        az_res["model_id"] = "azure_neural"
+        az_res.setdefault("word_timings", [])
+        return az_res
+    return el_err or az_res
+
+
 def synthesize_topic_speech(unit_id: str, body: SpeechRequest) -> dict[str, Any]:
     unit = topics_db.get_unit(unit_id)
     if not unit:
@@ -2563,17 +2709,29 @@ def synthesize_topic_speech(unit_id: str, body: SpeechRequest) -> dict[str, Any]
 
     text, _ = _resolve_speakable_text(unit["snapshot"], body.source_id, body.variant, confirmed=body.confirmed)
     settings = storage.get_all_settings()
-    if settings.get("azure_speech_key") and settings.get("azure_speech_region"):
-        require_external_consent(settings, "tts", unit_id=unit_id, revision=unit["revision"])
-    voice = body.voice or settings.get("tts_voice") or azure_tts.DEFAULT_VOICE
-
-    res = azure_tts.synthesize_sentence(
+    plan = _resolve_tts_plan(
         text=text,
-        speech_key=settings.get("azure_speech_key", ""),
-        speech_region=settings.get("azure_speech_region", ""),
-        output_dir=storage.AUDIO_DIR,
-        voice=voice,
+        variant=body.variant,
+        settings=settings,
+        requested_voice=body.voice,
+    )
+    if plan["primary"]:
+        require_external_consent(
+            settings,
+            "tts",
+            unit_id=unit_id,
+            revision=unit["revision"],
+            target_override=plan["consent_target"],
+            data_desc_override=plan["consent_data"],
+        )
+
+    res = _synthesize_topic_tts(
+        text=text,
+        variant=body.variant,
+        settings=settings,
+        requested_voice=body.voice,
         rate=body.rate,
+        plan=plan,
     )
     if not res.get("ok"):
         status = 503 if res.get("code") == "TTS_UNCONFIGURED" else (422 if res.get("code") in ("TEXT_TOO_LONG", "INVALID_VOICE", "INVALID_RATE") else 502)
@@ -2601,6 +2759,8 @@ def synthesize_topic_speech(unit_id: str, body: SpeechRequest) -> dict[str, Any]
 
     return {
         "ok": True,
+        "provider": res.get("provider", "azure"),
+        "model_id": res.get("model_id", ""),
         "audio_id": audio_meta["audio_id"],
         "audio_url": f"/api/topics/{unit_id}/audio/{audio_meta['audio_id']}",
         "voice": res["voice"],
@@ -2608,6 +2768,7 @@ def synthesize_topic_speech(unit_id: str, body: SpeechRequest) -> dict[str, Any]
         "cached": res["cached"],
         "duration_sec": res["duration_sec"],
         "text": text,
+        "word_timings": res.get("word_timings") or [],
     }
 
 
@@ -2645,14 +2806,23 @@ def create_topic_drill(
         snap = unit["snapshot"]
         text, label_suffix = _resolve_speakable_text(snap, body.source_id, body.variant, confirmed=body.confirmed)
         settings = storage.get_all_settings()
-        voice = body.voice or settings.get("tts_voice") or azure_tts.DEFAULT_VOICE
+        tts_plan = _resolve_tts_plan(
+            text=text,
+            variant=body.variant,
+            settings=settings,
+            requested_voice=body.voice,
+        )
 
-        # Reuse existing non-stale drill mapping with matching (source_id, variant, voice, rate, text)
+        # P1-08 fix: match existing drill reuse against ACTUAL (provider, model_id, voice, rate, text)!
         for existing in snap.get("drills") or []:
+            ex_provider = existing.get("provider") or "azure"
+            ex_model = existing.get("model_id") or ("azure_neural" if ex_provider == "azure" else "")
             if (
                 existing.get("source_id") == body.source_id
                 and existing.get("variant") == body.variant
-                and existing.get("voice") == voice
+                and ex_provider == tts_plan["primary"]
+                and ex_model == tts_plan["model_id"]
+                and existing.get("voice") == tts_plan["voice"]
                 and round(float(existing.get("rate", 1.0)), 2) == round(float(body.rate), 2)
                 and existing.get("text") == text
                 and existing.get("material_id")
@@ -2665,24 +2835,30 @@ def create_topic_drill(
                         "stage": unit["stage"],
                         "drill_id": existing["id"],
                         "material": mat,
-                        # F09 fix: report actual Azure ref analysis cache status, not deterministic guide existence!
                         "ref_status": "ready" if mat.get("ref_prosody_cached") else "pending",
                         "reused": True,
                     }
     finally:
         conn.close()
 
-    if settings.get("azure_speech_key") and settings.get("azure_speech_region"):
-        require_external_consent(settings, "tts", unit_id=unit_id, revision=unit["revision"])
+    if tts_plan["primary"]:
+        require_external_consent(
+            settings,
+            "tts",
+            unit_id=unit_id,
+            revision=unit["revision"],
+            target_override=tts_plan["consent_target"],
+            data_desc_override=tts_plan["consent_data"],
+        )
 
-    # Synthesize outside DB transaction
-    tts_res = azure_tts.synthesize_sentence(
+    # Synthesize outside DB transaction (strictly using resolved plan)
+    tts_res = _synthesize_topic_tts(
         text=text,
-        speech_key=settings.get("azure_speech_key", ""),
-        speech_region=settings.get("azure_speech_region", ""),
-        output_dir=storage.AUDIO_DIR,
-        voice=voice,
+        variant=body.variant,
+        settings=settings,
+        requested_voice=body.voice,
         rate=body.rate,
+        plan=tts_plan,
     )
     if not tts_res.get("ok"):
         status = 503 if tts_res.get("code") == "TTS_UNCONFIGURED" else (422 if tts_res.get("code") in ("TEXT_TOO_LONG", "INVALID_VOICE", "INVALID_RATE") else 502)
@@ -2714,11 +2890,17 @@ def create_topic_drill(
                 extra={"current": sanitize_unit_for_client(fresh)},
             )
 
-        # R09 fix: re-check inside write transaction in case a concurrent identical request already committed this drill!
+        # R09 + P1-08 fix: re-check inside write transaction with actual (provider, model_id, voice, rate, text)!
+        actual_provider = tts_res.get("provider") or "azure"
+        actual_model = tts_res.get("model_id") or ("azure_neural" if actual_provider == "azure" else "")
         for existing in (fresh["snapshot"].get("drills") or []):
+            ex_provider = existing.get("provider") or "azure"
+            ex_model = existing.get("model_id") or ("azure_neural" if ex_provider == "azure" else "")
             if (
                 existing.get("source_id") == body.source_id
                 and existing.get("variant") == body.variant
+                and ex_provider == actual_provider
+                and ex_model == actual_model
                 and existing.get("voice") == tts_res["voice"]
                 and round(float(existing.get("rate", 1.0)), 2) == round(float(tts_res["rate"]), 2)
                 and existing.get("text") == text
@@ -2744,7 +2926,7 @@ def create_topic_drill(
             title=mat_title,
             transcript=text,
             source_wav=synth_wav,
-            tags=f"topic-drill,tts:{tts_res['voice']}",
+            tags=f"topic-drill,tts:{actual_provider}:{tts_res['voice']}",
         )
 
         fsnap = json.loads(json.dumps(fresh["snapshot"]))
@@ -2753,6 +2935,8 @@ def create_topic_drill(
             "id": drill_id,
             "source_id": body.source_id,
             "variant": body.variant,
+            "provider": actual_provider,
+            "model_id": actual_model,
             "voice": tts_res["voice"],
             "rate": tts_res["rate"],
             "source_kind": "synthesized_ga",
@@ -4817,8 +5001,10 @@ def polish_unit_turn(unit_id: str, turn_id: str) -> dict[str, Any]:
         l_turn = next((t for t in turns if t.get("id") == turn_id and t.get("role") == "learner"), None)
         if not l_turn:
             raise_topic_error(404, "TURN_NOT_FOUND", "对话消息不存在。", unit_id=unit_id)
-        if l_turn.get("micro_polish"):
-            return {"ok": True, "cached": True, "turn_id": turn_id, "polish": l_turn["micro_polish"]}
+        cur_turn_rev = int(l_turn.get("revision") or 1)
+        cached_pol = l_turn.get("micro_polish")
+        if cached_pol and int(cached_pol.get("turn_revision") or 1) == cur_turn_rev:
+            return {"ok": True, "cached": True, "turn_id": turn_id, "polish": cached_pol}
 
         learner_text = (l_turn.get("edited") or l_turn.get("raw") or l_turn.get("text") or "").strip()
         if not learner_text:
@@ -4845,6 +5031,7 @@ def polish_unit_turn(unit_id: str, turn_id: str) -> dict[str, Any]:
     if not res.get("ok"):
         raise_topic_error(502, "LLM_INVALID_OUTPUT", "微调生成失败，请重试。", retryable=True, unit_id=unit_id)
     polish_obj = res["data"]
+    polish_obj["turn_revision"] = cur_turn_rev
 
     conn = storage.get_conn()
     try:
@@ -4868,8 +5055,11 @@ def polish_unit_turn(unit_id: str, turn_id: str) -> dict[str, Any]:
 
 def start_targeted_practice(unit_id: str, body: PracticeStartRequest) -> dict[str, Any]:
     """
-    Mine all learner chat mistakes & collocations into 2-4 crisp targets,
-    plus initial 5 Stage-1 fill/fix drills and 3 Stage-2 simple scene prompts.
+    Mine all learner chat mistakes & collocations into verified targets + Stage-1 & Stage-2 drills.
+    - P0-04 fix: assigns unique `pack_id` & `pack_version`; `force=True, reset=False` incrementally
+      merges newly discovered targets WITHOUT wiping answered drills or the saved evening script!
+    - P0-05 fix: allows genuine zero-mistake packs (`no_mistakes=True`); ONLY writes verified mistakes
+      bound to real `turn:{source_turn_id}` into `weakness_patterns` / `weakness_events`!
     """
     conn = storage.get_conn()
     try:
@@ -4878,7 +5068,7 @@ def start_targeted_practice(unit_id: str, body: PracticeStartRequest) -> dict[st
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         snap = unit["snapshot"]
         existing = snap.get("practice")
-        if existing and not body.force and existing.get("targets"):
+        if existing and not body.force and not body.reset and (existing.get("targets") or existing.get("no_mistakes")):
             return {"ok": True, "cached": True, "practice": existing, "unit": sanitize_unit_for_client(unit)}
 
         turns = (snap.get("chat") or {}).get("turns") or []
@@ -4886,12 +5076,14 @@ def start_targeted_practice(unit_id: str, body: PracticeStartRequest) -> dict[st
         if not learner_turns:
             raise_topic_error(422, "NO_LEARNER_TURNS", "请先在对话中发送至少 1 句话，再开始针对性巩固。", unit_id=unit_id)
 
+        # P1-05 fix: only query `status='to_learn'` unknown words!
         vrows = conn.execute(
-            "SELECT word, zh FROM reading_vocab WHERE unit_id=? ORDER BY created_at ASC LIMIT 12",
+            "SELECT word, zh FROM reading_vocab WHERE unit_id=? AND status='to_learn' ORDER BY created_at ASC LIMIT 12",
             (unit_id,),
         ).fetchall()
         art_words = [{"word": r["word"], "zh": r["zh"]} for r in vrows]
         level = str((snap.get("reading") or {}).get("level") or "B1+")
+        chat_turn_count = len(learner_turns)
     finally:
         conn.close()
 
@@ -4915,10 +5107,10 @@ def start_targeted_practice(unit_id: str, body: PracticeStartRequest) -> dict[st
             retryable=True,
             unit_id=unit_id,
         )
-    practice_obj = res["data"]
-    practice_obj["generated_at"] = topics_db.utc_now_iso()
-
+    incoming_pack = res["data"]
+    now_iso = topics_db.utc_now_iso()
     l_day = scheduler.local_day_for_tz(body.timezone)
+
     conn = storage.get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -4926,12 +5118,70 @@ def start_targeted_practice(unit_id: str, body: PracticeStartRequest) -> dict[st
         if not fresh:
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         fsnap = json.loads(json.dumps(fresh["snapshot"]))
+        old_prac = fsnap.get("practice")
+
+        if old_prac and not body.reset and old_prac.get("pack_id"):
+            # Incremental merge: preserve existing answered drills + saved evening script!
+            merged = json.loads(json.dumps(old_prac))
+            merged["pack_version"] = int(merged.get("pack_version") or 1) + 1
+            merged["generated_at"] = now_iso
+            merged["chat_turn_count"] = chat_turn_count
+            existing_forms = {str(t.get("correct_form") or "").strip().lower() for t in (merged.get("targets") or [])}
+            existing_s1 = {str(x.get("prompt_en") or "").strip().lower() for x in (merged.get("stage1_items") or [])}
+            existing_s2 = {str(x.get("scene_zh") or "").strip().lower() for x in (merged.get("stage2_items") or [])}
+
+            tid_remap: dict[str, str] = {}
+            new_targets: list[dict[str, Any]] = []
+            for nt in incoming_pack.get("targets") or []:
+                fl = str(nt.get("correct_form") or "").strip().lower()
+                if fl in existing_forms:
+                    old_match = next(
+                        (ot for ot in (merged.get("targets") or []) if str(ot.get("correct_form") or "").strip().lower() == fl),
+                        None,
+                    )
+                    if old_match:
+                        tid_remap[nt["id"]] = old_match["id"]
+                    continue
+                new_tid = f"t_{len(merged.get('targets') or []) + len(new_targets) + 1}_{uuid.uuid4().hex[:3]}"
+                tid_remap[nt["id"]] = new_tid
+                nt_copy = dict(nt)
+                nt_copy["id"] = new_tid
+                new_targets.append(nt_copy)
+                existing_forms.add(fl)
+
+            if new_targets:
+                merged.setdefault("targets", []).extend(new_targets)
+                merged["no_mistakes"] = False
+                for s1 in incoming_pack.get("stage1_items") or []:
+                    mapped_tid = tid_remap.get(s1["target_id"], s1["target_id"])
+                    if mapped_tid in {t["id"] for t in new_targets} and str(s1.get("prompt_en") or "").strip().lower() not in existing_s1:
+                        s1_copy = dict(s1)
+                        s1_copy["target_id"] = mapped_tid
+                        merged.setdefault("stage1_items", []).append(s1_copy)
+                        existing_s1.add(str(s1.get("prompt_en") or "").strip().lower())
+                for s2 in incoming_pack.get("stage2_items") or []:
+                    mapped_tid = tid_remap.get(s2["target_id"], s2["target_id"])
+                    if mapped_tid in {t["id"] for t in new_targets} and str(s2.get("scene_zh") or "").strip().lower() not in existing_s2:
+                        s2_copy = dict(s2)
+                        s2_copy["target_id"] = mapped_tid
+                        merged.setdefault("stage2_items", []).append(s2_copy)
+                        existing_s2.add(str(s2.get("scene_zh") or "").strip().lower())
+            practice_obj = merged
+            targets_to_record = new_targets
+        else:
+            practice_obj = dict(incoming_pack)
+            practice_obj["pack_id"] = f"pk_{uuid.uuid4().hex[:8]}"
+            practice_obj["pack_version"] = 1
+            practice_obj["generated_at"] = now_iso
+            practice_obj["chat_turn_count"] = chat_turn_count
+            targets_to_record = practice_obj.get("targets") or []
+
         fsnap["practice"] = practice_obj
         topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
 
-        # Also gently record real mistake targets into weakness_items for cross-day spaced recycling
-        for tgt in practice_obj.get("targets") or []:
-            if not tgt.get("wrong_example"):
+        # P0-05 fix: ONLY record VERIFIED mistakes tied to a real learner turn_id (`source_ref=turn:{tid}`)!
+        for tgt in targets_to_record:
+            if not tgt.get("verified_mistake") or not tgt.get("wrong_example") or not tgt.get("source_turn_id"):
                 continue
             cat = tgt.get("category") or "collocation"
             if cat == "pattern":
@@ -4950,11 +5200,11 @@ def start_targeted_practice(unit_id: str, body: PracticeStartRequest) -> dict[st
                 weakness_id=wk["id"],
                 unit_id=unit_id,
                 kind="error",
-                evidence_key=f"practice:{unit_id}:{wk['id']}:{pkey}",
+                evidence_key=f"practice:{unit_id}:{tgt['source_turn_id']}:{wk['id']}:{pkey}",
                 local_day=l_day,
                 quote=tgt.get("source_quote") or tgt.get("wrong_example") or "",
                 fix=tgt.get("source_fix") or tgt.get("correct_form") or "",
-                source_ref=f"practice:{tgt.get('id') or pkey}",
+                source_ref=f"turn:{tgt['source_turn_id']}",
             )
             scheduler.recompute_weakness_state_in_conn(conn, wk["id"])
         conn.commit()
@@ -4966,7 +5216,7 @@ def start_targeted_practice(unit_id: str, body: PracticeStartRequest) -> dict[st
 
 
 def generate_more_practice(unit_id: str, body: PracticeMoreRequest) -> dict[str, Any]:
-    """On-demand infinite exercise generator: appends +N fresh Stage-1 or Stage-2 items without repeating scenes."""
+    """On-demand infinite exercise generator with pack_id concurrency check & deduplication."""
     conn = storage.get_conn()
     try:
         unit = topics_db.get_unit_in_conn(conn, unit_id)
@@ -4974,6 +5224,9 @@ def generate_more_practice(unit_id: str, body: PracticeMoreRequest) -> dict[str,
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         snap = unit["snapshot"]
         prac = snap.get("practice") or {}
+        cur_pack_id = prac.get("pack_id")
+        if body.pack_id and cur_pack_id and body.pack_id != cur_pack_id:
+            raise_topic_error(409, "STALE_PRACTICE_PACK", "练习包已更新，请刷新当前题目后再试。", unit_id=unit_id)
         targets = prac.get("targets") or []
         if not targets:
             raise_topic_error(422, "NO_PRACTICE_PACK", "请先开始本轮错点巩固。", unit_id=unit_id)
@@ -5015,8 +5268,14 @@ def generate_more_practice(unit_id: str, body: PracticeMoreRequest) -> dict[str,
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         fsnap = json.loads(json.dumps(fresh["snapshot"]))
         fprac = fsnap.get("practice") or {}
+        if cur_pack_id and fprac.get("pack_id") != cur_pack_id:
+            raise_topic_error(409, "STALE_PRACTICE_PACK", "练习包已在加题期间被重置，已丢弃过期新题。", unit_id=unit_id)
         list_key = "stage1_items" if body.stage == "stage1" else "stage2_items"
-        fprac.setdefault(list_key, []).extend(new_items)
+        dedupe_field = "prompt_en" if body.stage == "stage1" else "scene_zh"
+        existing_keys = {str(x.get(dedupe_field) or "").strip().lower() for x in (fprac.get(list_key) or [])}
+        filtered_new = [x for x in new_items if str(x.get(dedupe_field) or "").strip().lower() not in existing_keys]
+        fprac.setdefault(list_key, []).extend(filtered_new)
+        fprac["pack_version"] = int(fprac.get("pack_version") or 1) + 1
         fsnap["practice"] = fprac
         topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
         conn.commit()
@@ -5024,11 +5283,16 @@ def generate_more_practice(unit_id: str, body: PracticeMoreRequest) -> dict[str,
     finally:
         conn.close()
 
-    return {"ok": True, "added": new_items, "practice": fprac, "unit": sanitize_unit_for_client(updated)}
+    return {"ok": True, "added": filtered_new, "practice": fprac, "unit": sanitize_unit_for_client(updated)}
 
 
 def check_practice_item(unit_id: str, body: PracticeCheckRequest) -> dict[str, Any]:
-    """Check one Stage-1 fill/fix answer (0ms local) or one Stage-2 scene sentence (surgical AI check)."""
+    """
+    Check one Stage-1 or Stage-2 item with:
+    - P0-04 pack_id & item existence re-verification inside BEGIN IMMEDIATE (409 on stale pack/item, NEVER item=None!)
+    - P1-10 fast-path: exact local match on Stage-1 passes in 0ms; non-exact or creative answers go to LLM!
+    - P1-02 separation of `last_passed` vs `passed`, recording `seen_hint`, `seen_model`, and `clean_sentence`.
+    """
     ans = (body.answer or "").strip()
     if not ans:
         raise_topic_error(422, "EMPTY_ANSWER", "请先输入你的答案。", unit_id=unit_id)
@@ -5040,11 +5304,24 @@ def check_practice_item(unit_id: str, body: PracticeCheckRequest) -> dict[str, A
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         snap = unit["snapshot"]
         prac = snap.get("practice") or {}
+        cur_pack_id = prac.get("pack_id")
+        if body.pack_id and cur_pack_id and body.pack_id != cur_pack_id:
+            raise_topic_error(409, "STALE_PRACTICE_PACK", "练习包已更新，请在新题上作答。", unit_id=unit_id)
         targets = prac.get("targets") or []
         list_key = "stage1_items" if body.stage == "stage1" else "stage2_items"
         target_item = next((x for x in (prac.get(list_key) or []) if x.get("id") == body.item_id), None)
         if not target_item:
             raise_topic_error(404, "ITEM_NOT_FOUND", "未找到该练习题。", unit_id=unit_id)
+        # Idempotent attempt_id deduplication
+        if body.attempt_id and target_item.get("last_attempt_id") == body.attempt_id and target_item.get("feedback"):
+            return {
+                "ok": True,
+                "passed": bool(target_item.get("last_passed", target_item.get("passed"))),
+                "item": target_item,
+                "feedback": target_item["feedback"],
+                "practice": prac,
+                "unit": sanitize_unit_for_client(unit),
+            }
         t_obj = next((t for t in targets if t.get("id") == target_item.get("target_id")), None) or {}
         level = str((snap.get("reading") or {}).get("level") or "B1+")
     finally:
@@ -5052,7 +5329,17 @@ def check_practice_item(unit_id: str, body: PracticeCheckRequest) -> dict[str, A
 
     settings = storage.get_all_settings()
     if body.stage == "stage1":
-        if settings.get("gemini_api_key") or settings.get("openai_api_key"):
+        # P1-10 fast-path: exact standard answer passes in 0ms; anything else gets full LLM analysis!
+        local_res = coach.check_stage1_fill_locally(target_item, ans)
+        if local_res["passed"]:
+            feedback_payload = {
+                "passed": True,
+                "feedback_zh": local_res["feedback_zh"],
+                "corrected_sentence": str(target_item.get("full_sentence") or ans),
+                "diff": [],
+            }
+            passed = True
+        elif settings.get("gemini_api_key") or settings.get("openai_api_key"):
             require_external_consent(settings, "llm", unit_id=unit_id)
             res = coach.check_stage1_drill_answer(
                 item=target_item,
@@ -5067,9 +5354,8 @@ def check_practice_item(unit_id: str, body: PracticeCheckRequest) -> dict[str, A
             feedback_payload = res["data"]
             passed = bool(feedback_payload.get("passed"))
         else:
-            result = coach.check_stage1_fill_locally(target_item, ans)
-            feedback_payload = result
-            passed = bool(result["passed"])
+            feedback_payload = local_res
+            passed = False
     else:
         if not (settings.get("gemini_api_key") or settings.get("openai_api_key")):
             raise_topic_error(503, "LLM_UNCONFIGURED", "尚未配置文本模型，无法评判造句。", unit_id=unit_id)
@@ -5095,15 +5381,27 @@ def check_practice_item(unit_id: str, body: PracticeCheckRequest) -> dict[str, A
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         fsnap = json.loads(json.dumps(fresh["snapshot"]))
         fprac = fsnap.get("practice") or {}
+        if cur_pack_id and fprac.get("pack_id") != cur_pack_id:
+            raise_topic_error(409, "STALE_PRACTICE_PACK", "练习包已重置，该题提交已过期。", unit_id=unit_id)
         updated_item = None
         for it in fprac.get(list_key) or []:
             if it.get("id") == body.item_id:
                 it["user_input"] = ans
                 it["attempts"] = int(it.get("attempts") or 0) + 1
+                it["last_passed"] = passed
                 it["passed"] = bool(it.get("passed")) or passed
+                it["seen_hint"] = bool(it.get("seen_hint")) or bool(body.seen_hint)
+                it["seen_model"] = bool(it.get("seen_model")) or bool(body.seen_model)
+                if body.stage == "stage2" and passed:
+                    it["clean_sentence"] = str(feedback_payload.get("minimal_fix") or ans).strip()
+                if body.attempt_id:
+                    it["last_attempt_id"] = body.attempt_id
                 it["feedback"] = feedback_payload
                 updated_item = it
                 break
+        if updated_item is None:
+            raise_topic_error(409, "STALE_PRACTICE_ITEM", "该练习题已不存在于当前练习包中。", unit_id=unit_id)
+        fprac["pack_version"] = int(fprac.get("pack_version") or 1) + 1
         fsnap["practice"] = fprac
         topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
         conn.commit()
@@ -5122,7 +5420,13 @@ def check_practice_item(unit_id: str, body: PracticeCheckRequest) -> dict[str, A
 
 
 def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRequest) -> dict[str, Any]:
-    """Weave all practiced target collocations into ONE short, natural everyday US spoken script for evening speaking."""
+    """
+    Weave today's article + learner's real chat opinions + practiced collocations into ONE 25-30s US spoken script.
+    - P0-05 fix: works cleanly even when `targets == []` (zero-mistake conversation) or practice wasn't started!
+    - P0-04 fix: re-checks `pack_id` inside transaction so stale evening script never attaches to a reset pack!
+    - P1-02 fix: ONLY includes PASSED `clean_sentence` from Stage-2 (never failed learner sentences)!
+    - P1-03 fix: prioritizes latest learner turns and records `source_chat_turns` so UI can flag new chat turns!
+    """
     conn = storage.get_conn()
     try:
         unit = topics_db.get_unit_in_conn(conn, unit_id)
@@ -5130,9 +5434,15 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         snap = unit["snapshot"]
         prac = snap.get("practice") or {}
-        targets = prac.get("targets") or []
-        if not targets:
-            raise_topic_error(422, "NO_PRACTICE_PACK", "请先完成本轮错点提取。", unit_id=unit_id)
+        cur_pack_id = prac.get("pack_id")
+        if body.pack_id and cur_pack_id and body.pack_id != cur_pack_id:
+            raise_topic_error(409, "STALE_PRACTICE_PACK", "练习包已更新，请重新生成晚间短文。", unit_id=unit_id)
+
+        chat_turns = (snap.get("chat") or {}).get("turns") or []
+        active_learner_turns = [t for t in chat_turns if t.get("role") == "learner" and not t.get("excluded")]
+        if not active_learner_turns and not (snap.get("reading") or {}).get("text"):
+            raise_topic_error(422, "NO_LEARNER_TURNS", "请先阅读或聊几句，再生成晚间口语短文。", unit_id=unit_id)
+
         if prac.get("evening_script") and not body.force:
             return {
                 "ok": True,
@@ -5141,18 +5451,38 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
                 "practice": prac,
                 "unit": sanitize_unit_for_client(unit),
             }
+
+        targets = prac.get("targets") or []
+        # P1-02 fix: ONLY take verified PASSED Stage-2 sentences!
         mastered_sents: list[str] = []
         for s2 in prac.get("stage2_items") or []:
-            fb = s2.get("feedback") or {}
-            cand = str(fb.get("minimal_fix") or s2.get("user_input") or "").strip()
-            if cand:
-                mastered_sents.append(cand)
+            if s2.get("clean_sentence"):
+                mastered_sents.append(str(s2["clean_sentence"]).strip())
+            elif s2.get("last_passed") and (s2.get("feedback") or {}).get("passed"):
+                cand = str((s2.get("feedback") or {}).get("minimal_fix") or s2.get("user_input") or "").strip()
+                if cand:
+                    mastered_sents.append(cand)
+
+        # P1-03 fix: prioritize latest learner turns (up to 6) + keep original text when micro_polish truncated!
+        reading_obj = snap.get("reading") or {}
+        reading_excerpt = str(reading_obj.get("summary_zh") or reading_obj.get("text") or "")[:650]
+        learner_chat_points: list[str] = []
+        for t in active_learner_turns[-6:]:
+            orig = str(t.get("edited") or t.get("raw") or t.get("text") or "").strip()
+            pol = (t.get("micro_polish") or {}).get("minimal_fix") or ""
+            pol_s = str(pol).strip()
+            chosen = pol_s if (pol_s and len(pol_s) >= len(orig) * 0.7) else orig
+            if chosen:
+                learner_chat_points.append(chosen)
+
+        # P1-05 fix: only include `status='to_learn'` unknown words!
         vrows = conn.execute(
-            "SELECT word, zh FROM reading_vocab WHERE unit_id=? ORDER BY created_at ASC LIMIT 8",
+            "SELECT word, zh FROM reading_vocab WHERE unit_id=? AND status='to_learn' ORDER BY created_at ASC LIMIT 8",
             (unit_id,),
         ).fetchall()
         art_words = [{"word": r["word"], "zh": r["zh"]} for r in vrows]
-        level = str((snap.get("reading") or {}).get("level") or "B1+")
+        level = str(reading_obj.get("level") or "B1+")
+        source_chat_turns = len(active_learner_turns)
     finally:
         conn.close()
 
@@ -5168,11 +5498,14 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
         article_unknown_words=art_words,
         level=level,
         settings=settings,
+        reading_excerpt=reading_excerpt,
+        learner_chat_points=learner_chat_points,
     )
     if not res.get("ok"):
         raise_topic_error(502, "LLM_INVALID_OUTPUT", "生成晚间口语短文失败，请重试。", retryable=True, unit_id=unit_id)
     script_obj = res["data"]
     script_obj["generated_at"] = topics_db.utc_now_iso()
+    script_obj["source_chat_turns"] = source_chat_turns
 
     conn = storage.get_conn()
     try:
@@ -5182,7 +5515,17 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
             raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
         fsnap = json.loads(json.dumps(fresh["snapshot"]))
         fprac = fsnap.get("practice") or {}
+        if cur_pack_id and fprac.get("pack_id") and fprac.get("pack_id") != cur_pack_id:
+            raise_topic_error(409, "STALE_PRACTICE_PACK", "练习包已重置，过期晚稿未写入。", unit_id=unit_id)
+        if not fprac.get("pack_id"):
+            fprac["pack_id"] = f"pk_{uuid.uuid4().hex[:8]}"
+            fprac["pack_version"] = 1
+            fprac.setdefault("schema_v", 2)
+            fprac.setdefault("targets", [])
+            fprac.setdefault("stage1_items", [])
+            fprac.setdefault("stage2_items", [])
         fprac["evening_script"] = script_obj
+        fprac["pack_version"] = int(fprac.get("pack_version") or 1) + 1
         fsnap["practice"] = fprac
         topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
         conn.commit()

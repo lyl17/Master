@@ -447,8 +447,8 @@ export default function App() {
               setActiveSession(found);
               navigate("studio");
             }}
-            onOpenTopic={(unitId) => {
-              setTopicNavTarget({ unitId });
+            onOpenTopic={(unitId, preferredView) => {
+              setTopicNavTarget({ unitId, view: preferredView });
               navigate("topics");
             }}
             onStartTopicWithSkill={(sk) => {

@@ -286,6 +286,7 @@ class CreateDrillRequest(BaseModel):
 
 class PracticeStartRequest(BaseModel):
     force: bool = False
+    reset: bool = False
     timezone: str = "Asia/Shanghai"
 
 
@@ -293,6 +294,8 @@ class PracticeMoreRequest(BaseModel):
     stage: Literal["stage1", "stage2"]
     target_id: str | None = None
     count: int | None = None
+    pack_id: str | None = None
+    pack_version: int | None = None
     timezone: str = "Asia/Shanghai"
 
 
@@ -300,11 +303,17 @@ class PracticeCheckRequest(BaseModel):
     stage: Literal["stage1", "stage2"]
     item_id: str
     answer: str
+    pack_id: str | None = None
+    pack_version: int | None = None
+    attempt_id: str | None = None
+    seen_hint: bool = False
+    seen_model: bool = False
     timezone: str = "Asia/Shanghai"
 
 
 class PracticeEveningScriptRequest(BaseModel):
     force: bool = False
+    pack_id: str | None = None
     timezone: str = "Asia/Shanghai"
 
 

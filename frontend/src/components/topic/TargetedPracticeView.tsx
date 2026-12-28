@@ -13,18 +13,20 @@ import {
   Lightbulb,
   Loader2,
   Moon,
+  Pause,
   Plus,
   RefreshCw,
   Sparkles,
   Volume2,
 } from "lucide-react";
-import { topicsApi } from "../../api/topics";
+import { TopicApiError, topicsApi } from "../../api/topics";
 import type { AudioFocusController } from "../../hooks/useAudioFocus";
 import type {
   DrillVariant,
   PracticeStage1Feedback,
   PracticeStage1Item,
   PracticeStage2Item,
+  SpeechWordTiming,
   TargetedPracticeData,
   TopicUnit,
   WordDiffOp,
@@ -185,7 +187,63 @@ function renderStage1Prompt(item: PracticeStage1Item, revealed: boolean) {
   });
 }
 
-function renderHighlightedSentence(en: string, highlight?: string) {
+function renderHighlightedSentence(
+  en: string,
+  highlight?: string,
+  sentenceOffsetInFull?: number,
+  wordTimings?: SpeechWordTiming[],
+  activeTimeMs?: number | null
+) {
+  // If we have active word-level timestamps from ElevenLabs, render real-time synced word highlighting!
+  if (
+    typeof sentenceOffsetInFull === "number" &&
+    wordTimings &&
+    wordTimings.length > 0 &&
+    typeof activeTimeMs === "number" &&
+    activeTimeMs >= 0
+  ) {
+    const sentEnd = sentenceOffsetInFull + en.length;
+    const sentWords = wordTimings.filter(
+      (w) => w.char_start >= sentenceOffsetInFull && w.char_start < sentEnd
+    );
+    if (sentWords.length > 0) {
+      const hlLow = (highlight || "").toLowerCase();
+      const hlStart = hlLow ? en.toLowerCase().indexOf(hlLow) : -1;
+      const hlEnd = hlStart >= 0 ? hlStart + hlLow.length : -1;
+      const nodes: React.ReactNode[] = [];
+      let cursor = 0;
+      sentWords.forEach((w, idx) => {
+        const localStart = Math.max(cursor, w.char_start - sentenceOffsetInFull);
+        const localEnd = Math.min(en.length, w.char_end - sentenceOffsetInFull);
+        if (localStart > cursor) {
+          nodes.push(<React.Fragment key={`gap-${idx}`}>{en.slice(cursor, localStart)}</React.Fragment>);
+        }
+        const tok = en.slice(localStart, localEnd);
+        const isSpokenNow = activeTimeMs >= w.start_ms && activeTimeMs <= w.end_ms + 90;
+        const isInCollocation = hlStart >= 0 && localStart < hlEnd && localEnd > hlStart;
+        nodes.push(
+          <span
+            key={`w-${idx}`}
+            className={
+              isSpokenNow
+                ? "rounded bg-sky-600 px-1 py-0.5 font-semibold text-white transition-colors duration-75"
+                : isInCollocation
+                ? "rounded bg-sky-100 px-0.5 font-semibold text-sky-900"
+                : undefined
+            }
+          >
+            {tok}
+          </span>
+        );
+        cursor = localEnd;
+      });
+      if (cursor < en.length) {
+        nodes.push(<React.Fragment key="tail">{en.slice(cursor)}</React.Fragment>);
+      }
+      return nodes;
+    }
+  }
+
   if (!highlight) return en;
   const idx = en.toLowerCase().indexOf(highlight.toLowerCase());
   if (idx < 0) return en;
@@ -239,15 +297,16 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   const [loadingEvening, setLoadingEvening] = useState(false);
   const [drillingStudio, setDrillingStudio] = useState(false);
 
-  // Stage 1 state
+  // Stage 1 state (keyed strictly by pack_id + item_id so switching items NEVER bleeds feedback!)
+  const packId = practice?.pack_id || "legacy";
   const [s1Idx, setS1Idx] = useState(() => {
     const firstOpen = stage1Items.findIndex((x) => !x.passed);
     return firstOpen >= 0 ? firstOpen : 0;
   });
-  const [s1Input, setS1Input] = useState("");
-  const [s1Checking, setS1Checking] = useState(false);
+  const [s1Drafts, setS1Drafts] = useState<Record<string, string>>({});
+  const [s1CheckingIds, setS1CheckingIds] = useState<Record<string, boolean>>({});
   const [s1ShowHint, setS1ShowHint] = useState(false);
-  const [s1LastFeedback, setS1LastFeedback] = useState<PracticeStage1Feedback | null>(null);
+  const [s1FeedbackByKey, setS1FeedbackByKey] = useState<Record<string, PracticeStage1Feedback>>({});
   const s1InputRef = useRef<HTMLInputElement | null>(null);
 
   // Stage 2 state (blind direct Chinese -> simple English, NO target spoiler!)
@@ -255,15 +314,53 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
     const firstOpen = stage2Items.findIndex((x) => !x.passed);
     return firstOpen >= 0 ? firstOpen : 0;
   });
-  const [s2Input, setS2Input] = useState("");
-  const [s2Checking, setS2Checking] = useState(false);
+  const [s2Drafts, setS2Drafts] = useState<Record<string, string>>({});
+  const [s2CheckingIds, setS2CheckingIds] = useState<Record<string, boolean>>({});
   const [s2ShowTarget, setS2ShowTarget] = useState(false);
   const [s2ShowModel, setS2ShowModel] = useState(false);
   const [composing, setComposing] = useState(false);
 
-  // Stage 3 (Evening script) state
+  // Stage 3 (Evening 30s script + ElevenLabs word-synced audio player + V1 transfer return) state
   const [blindMode, setBlindMode] = useState(false);
   const [peekIds, setPeekIds] = useState<Record<string, boolean>>({});
+  const [eveningAudioLoading, setEveningAudioLoading] = useState(false);
+  const [eveningAudioPlaying, setEveningAudioPlaying] = useState(false);
+  const [eveningTimeMs, setEveningTimeMs] = useState<number | null>(null);
+  const [eveningAudioMeta, setEveningAudioMeta] = useState<{
+    scriptText: string;
+    audioUrl: string;
+    provider: string;
+    modelId: string;
+    voice: string;
+    durationSec: number;
+    wordTimings: SpeechWordTiming[];
+  } | null>(null);
+  const eveningAudioRef = useRef<HTMLAudioElement | null>(null);
+  const eveningPausedMsRef = useRef<number>(0);
+  const eveningStopAtMsRef = useRef<number | null>(null);
+  const eveningRafRef = useRef<number | null>(null);
+  const eveningPlayGenRef = useRef<number>(0);
+
+  // P0-06: V1 "换题脱稿说" inline return card inside ④ Evening
+  const transfers = unit.snapshot.transfers || [];
+  const latestTransfer = transfers.length > 0 ? transfers[transfers.length - 1] : null;
+  const [transferInput, setTransferInput] = useState("");
+  const [submittingTransfer, setSubmittingTransfer] = useState(false);
+
+  const unitIdRef = useRef(unit.id);
+  useEffect(() => {
+    unitIdRef.current = unit.id;
+  }, [unit.id]);
+
+  const tabRef = useRef(tab);
+  useEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
+
+  const learnerTurnsCount = useMemo(
+    () => (unit.snapshot.chat.turns || []).filter((t) => t.role === "learner" && !t.excluded).length,
+    [unit.snapshot.chat.turns]
+  );
 
   const initAttemptedRef = useRef<string | null>(null);
 
@@ -273,24 +370,33 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
     return m;
   }, [targets]);
 
-  const triggerStartPractice = async (force = false) => {
+  const triggerStartPractice = async (force = false, reset = false) => {
     if (loadingInit) return;
+    if (reset && !window.confirm("重置题包将清空本篇已答进度与晚间短文，并重新生成全套题目。确认继续吗？")) {
+      return;
+    }
+    const reqUid = unit.id;
     setLoadingInit(true);
     try {
-      const res = await topicsApi.startPractice(unit.id, force);
+      const res = await topicsApi.startPractice(reqUid, force, reset);
+      if (unitIdRef.current !== reqUid) return;
       onUnitUpdated(res.unit);
-      setS1Idx(0);
-      setS2Idx(0);
-      setS1Input("");
+      if (reset || !practice) {
+        setS1Idx(0);
+        setS2Idx(0);
+        setS1Drafts({});
+        setS1FeedbackByKey({});
+        setS2Drafts({});
+      }
       setS1ShowHint(false);
-      setS1LastFeedback(null);
-      setS2Input("");
       setS2ShowTarget(false);
       setS2ShowModel(false);
     } catch (err) {
-      onError(err, () => void triggerStartPractice(force));
+      if (unitIdRef.current === reqUid) {
+        onError(err, () => void triggerStartPractice(force, reset));
+      }
     } finally {
-      setLoadingInit(false);
+      if (unitIdRef.current === reqUid) setLoadingInit(false);
     }
   };
 
@@ -299,26 +405,42 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
     const isLegacyV1 = Boolean(practice && (practice.schema_v ?? 1) < 2);
     const hasProgress =
       stage1Items.some((x) => x.passed) || stage2Items.some((x) => x.passed) || Boolean(eveningScript);
-    if (practice && targets.length > 0 && !(isLegacyV1 && !hasProgress)) return;
+    if (practice && (targets.length > 0 || practice.no_mistakes) && !(isLegacyV1 && !hasProgress)) return;
     const guardKey = `${unit.id}:${isLegacyV1 ? "upgrade_v2" : "init"}`;
     if (initAttemptedRef.current === guardKey) return;
     initAttemptedRef.current = guardKey;
-    void triggerStartPractice(isLegacyV1);
-  }, [unit.id, practice?.schema_v, targets.length]);
+    void triggerStartPractice(isLegacyV1, isLegacyV1);
+  }, [unit.id, practice?.schema_v, practice?.no_mistakes, targets.length]);
 
   const curS1: PracticeStage1Item | null = stage1Items[s1Idx] || stage1Items[0] || null;
+  const curS1Key = curS1 ? `${packId}:${curS1.id}` : "";
+  const s1Input = curS1 ? (s1Drafts[curS1Key] ?? curS1.user_input ?? (curS1.passed ? curS1.answer : "")) : "";
+  const setS1Input = (val: string) => {
+    if (!curS1Key) return;
+    setS1Drafts((prev) => ({ ...prev, [curS1Key]: val }));
+  };
+  const s1Checking = Boolean(curS1Key && s1CheckingIds[curS1Key]);
+  const s1LastFeedback: PracticeStage1Feedback | null = curS1
+    ? s1FeedbackByKey[curS1Key] || curS1.feedback || null
+    : null;
+
   useEffect(() => {
     if (!curS1) return;
-    setS1Input(curS1.user_input || (curS1.passed ? curS1.answer : ""));
-    setS1LastFeedback(curS1.feedback || null);
     setS1ShowHint(false);
     window.setTimeout(() => s1InputRef.current?.focus(), 40);
   }, [curS1?.id]);
 
   const curS2: PracticeStage2Item | null = stage2Items[s2Idx] || stage2Items[0] || null;
+  const curS2Key = curS2 ? `${packId}:${curS2.id}` : "";
+  const s2Input = curS2 ? (s2Drafts[curS2Key] ?? curS2.user_input ?? "") : "";
+  const setS2Input = (val: string) => {
+    if (!curS2Key) return;
+    setS2Drafts((prev) => ({ ...prev, [curS2Key]: val }));
+  };
+  const s2Checking = Boolean(curS2Key && s2CheckingIds[curS2Key]);
+
   useEffect(() => {
     if (!curS2) return;
-    setS2Input(curS2.user_input || "");
     setS2ShowTarget(false);
     setS2ShowModel(false);
   }, [curS2?.id]);
@@ -328,71 +450,129 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
 
   const handleCheckStage1 = async () => {
     if (!curS1 || !s1Input.trim() || s1Checking) return;
-    setS1Checking(true);
+    const reqUid = unit.id;
+    const reqItemId = curS1.id;
+    const reqKey = curS1Key;
+    const reqAns = s1Input.trim();
+    const attemptId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setS1CheckingIds((prev) => ({ ...prev, [reqKey]: true }));
     try {
-      const res = await topicsApi.checkPracticeItem(unit.id, {
+      const res = await topicsApi.checkPracticeItem(reqUid, {
         stage: "stage1",
-        item_id: curS1.id,
-        answer: s1Input.trim(),
+        item_id: reqItemId,
+        answer: reqAns,
+        pack_id: practice?.pack_id,
+        pack_version: practice?.pack_version,
+        attempt_id: attemptId,
+        seen_hint: s1ShowHint,
       });
+      if (unitIdRef.current !== reqUid) return;
       onUnitUpdated(res.unit);
       const fb = res.feedback as PracticeStage1Feedback;
-      setS1LastFeedback({
-        passed: res.passed,
-        feedback_zh: fb.feedback_zh,
-        corrected_sentence: fb.corrected_sentence,
-        diff: fb.diff,
-      });
-      if (!res.passed) {
-        // Keep the user's input right in the box so they can see their mistake & edit it directly!
-        window.setTimeout(() => s1InputRef.current?.focus(), 40);
-      }
+      // Strictly store feedback under reqKey so switching questions NEVER bleeds into another question!
+      setS1FeedbackByKey((prev) => ({
+        ...prev,
+        [reqKey]: {
+          passed: res.passed,
+          feedback_zh: fb.feedback_zh,
+          corrected_sentence: fb.corrected_sentence,
+          diff: fb.diff,
+        },
+      }));
     } catch (err) {
-      onError(err);
+      if (unitIdRef.current === reqUid) onError(err);
     } finally {
-      setS1Checking(false);
+      setS1CheckingIds((prev) => {
+        if (!prev[reqKey]) return prev;
+        const next = { ...prev };
+        delete next[reqKey];
+        return next;
+      });
     }
   };
 
   const handleMoreItems = async (stage: "stage1" | "stage2", targetId?: string) => {
     if (loadingMore) return;
+    const reqUid = unit.id;
     setLoadingMore(true);
     try {
       const prevLen = stage === "stage1" ? stage1Items.length : stage2Items.length;
-      const res = await topicsApi.generateMorePractice(unit.id, {
+      const res = await topicsApi.generateMorePractice(reqUid, {
         stage,
         target_id: targetId,
         count: stage === "stage1" ? (targetId ? 3 : 5) : 3,
+        pack_id: practice?.pack_id,
+        pack_version: practice?.pack_version,
       });
+      if (unitIdRef.current !== reqUid) return;
       onUnitUpdated(res.unit);
-      if (stage === "stage1") {
-        setS1Idx(prevLen);
-        setTab("stage1");
-      } else {
-        setS2Idx(prevLen);
-        setTab("stage2");
+      if (res.added.length > 0) {
+        if (stage === "stage1") {
+          setS1Idx(prevLen);
+          setTab("stage1");
+        } else {
+          setS2Idx(prevLen);
+          setTab("stage2");
+        }
       }
     } catch (err) {
-      onError(err);
+      if (unitIdRef.current === reqUid) onError(err);
     } finally {
-      setLoadingMore(false);
+      if (unitIdRef.current === reqUid) setLoadingMore(false);
     }
   };
 
   const handleCheckStage2 = async () => {
     if (!curS2 || !s2Input.trim() || s2Checking) return;
-    setS2Checking(true);
+    const reqUid = unit.id;
+    const reqItemId = curS2.id;
+    const reqKey = curS2Key;
+    const reqAns = s2Input.trim();
+    const attemptId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setS2CheckingIds((prev) => ({ ...prev, [reqKey]: true }));
     try {
-      const res = await topicsApi.checkPracticeItem(unit.id, {
+      const res = await topicsApi.checkPracticeItem(reqUid, {
         stage: "stage2",
-        item_id: curS2.id,
-        answer: s2Input.trim(),
+        item_id: reqItemId,
+        answer: reqAns,
+        pack_id: practice?.pack_id,
+        pack_version: practice?.pack_version,
+        attempt_id: attemptId,
+        seen_hint: s2ShowTarget,
+        seen_model: s2ShowModel,
       });
+      if (unitIdRef.current !== reqUid) return;
       onUnitUpdated(res.unit);
     } catch (err) {
-      onError(err);
+      if (unitIdRef.current === reqUid) onError(err);
     } finally {
-      setS2Checking(false);
+      setS2CheckingIds((prev) => {
+        if (!prev[reqKey]) return prev;
+        const next = { ...prev };
+        delete next[reqKey];
+        return next;
+      });
+    }
+  };
+
+  const handleSubmitInlineTransfer = async () => {
+    if (!latestTransfer || !transferInput.trim() || submittingTransfer) return;
+    const reqUid = unit.id;
+    setSubmittingTransfer(true);
+    try {
+      const res = await topicsApi.submitTransferAnswer(
+        reqUid,
+        latestTransfer.id,
+        { text: transferInput.trim(), used_hint: Boolean(latestTransfer.hint_revealed) },
+        unit.revision
+      );
+      if (unitIdRef.current !== reqUid) return;
+      onUnitUpdated(res.unit);
+      setTransferInput("");
+    } catch (err) {
+      if (unitIdRef.current === reqUid) onError(err);
+    } finally {
+      if (unitIdRef.current === reqUid) setSubmittingTransfer(false);
     }
   };
 
@@ -401,37 +581,208 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
     onModeChange?.("evening");
     if (eveningScript && !force) return;
     if (loadingEvening) return;
+    const reqUid = unit.id;
     setLoadingEvening(true);
     try {
-      if (!practice || targets.length === 0) {
-        const stRes = await topicsApi.startPractice(unit.id, false);
-        onUnitUpdated(stRes.unit);
-      }
-      const res = await topicsApi.generateEveningScript(unit.id, force);
+      const res = await topicsApi.generateEveningScript(reqUid, force, practice?.pack_id);
+      if (unitIdRef.current !== reqUid) return;
       onUnitUpdated(res.unit);
       setBlindMode(false);
       setPeekIds({});
     } catch (err) {
-      onError(err, () => void handleOpenOrGenerateEvening(force));
+      if (unitIdRef.current === reqUid) {
+        onError(err, () => void handleOpenOrGenerateEvening(force));
+      }
     } finally {
-      setLoadingEvening(false);
+      if (unitIdRef.current === reqUid) setLoadingEvening(false);
     }
   };
 
   useEffect(() => {
     if (mode === "evening") {
       if (tab !== "evening") setTab("evening");
-      if (!eveningScript && !loadingEvening && !loadingInit && practice && targets.length > 0) {
+      if (!eveningScript && !loadingEvening && !loadingInit) {
         void handleOpenOrGenerateEvening(false);
       }
     } else if (mode === "practice" && tab === "evening") {
       setTab("stage1");
     }
-  }, [mode, practice?.targets?.length, eveningScript]);
+  }, [mode, eveningScript]);
 
-  const playEveningAudio = (sourceId: string, fallbackText: string) => {
+  const stopEveningFullPlayer = (resetPosition = true) => {
+    eveningPlayGenRef.current += 1;
+    if (eveningRafRef.current !== null) {
+      window.cancelAnimationFrame(eveningRafRef.current);
+      eveningRafRef.current = null;
+    }
+    if (eveningAudioRef.current) {
+      if (!resetPosition && eveningAudioRef.current.currentTime > 0) {
+        eveningPausedMsRef.current = Math.round(eveningAudioRef.current.currentTime * 1000);
+      } else {
+        eveningPausedMsRef.current = 0;
+      }
+      eveningAudioRef.current.pause();
+    }
+    eveningStopAtMsRef.current = null;
+    setEveningAudioPlaying(false);
+    if (resetPosition) setEveningTimeMs(null);
+  };
+
+  // P1-09 fix: immediately stop evening audio whenever leaving ④ Evening tab!
+  useEffect(() => {
+    if (tab !== "evening") {
+      stopEveningFullPlayer(true);
+    }
+  }, [tab]);
+
+  // Stop synced evening player on unmount or script change
+  useEffect(() => {
+    return () => {
+      eveningPlayGenRef.current += 1;
+      if (eveningRafRef.current !== null) window.cancelAnimationFrame(eveningRafRef.current);
+      if (eveningAudioRef.current) {
+        eveningAudioRef.current.pause();
+        eveningAudioRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    stopEveningFullPlayer(true);
+    setEveningAudioMeta(null);
+  }, [eveningScript?.full_text, unit.capabilities?.tts_provider, unit.capabilities?.default_voice]);
+
+  // Compute each sentence's exact character offset in `eveningScript.full_text`
+  const sentenceOffsets = useMemo(() => {
+    if (!eveningScript) return [] as { start: number; end: number }[];
+    const ranges: { start: number; end: number }[] = [];
+    let cursor = 0;
+    const full = eveningScript.full_text || "";
+    for (const s of eveningScript.sentences) {
+      const pos = full.indexOf(s.en, cursor);
+      const start = pos >= 0 ? pos : cursor;
+      const end = start + s.en.length;
+      ranges.push({ start, end });
+      cursor = end;
+    }
+    return ranges;
+  }, [eveningScript?.full_text, eveningScript?.sentences]);
+
+  const startEveningAudioPlayback = (audioUrl: string, seekStartMs?: number, stopEndMs?: number | null) => {
+    audioFocus.stopPlayback();
+    if (!eveningAudioRef.current || eveningAudioRef.current.src !== new URL(audioUrl, window.location.origin).href) {
+      if (eveningAudioRef.current) eveningAudioRef.current.pause();
+      eveningAudioRef.current = new Audio(audioUrl);
+    }
+    const el = eveningAudioRef.current;
+    eveningStopAtMsRef.current = stopEndMs ?? null;
+    el.currentTime = seekStartMs ? Math.max(0, seekStartMs / 1000) : 0;
+
+    const tick = () => {
+      if (!eveningAudioRef.current || eveningAudioRef.current.paused) return;
+      const ms = Math.round(eveningAudioRef.current.currentTime * 1000);
+      setEveningTimeMs(ms);
+      if (eveningStopAtMsRef.current !== null && ms >= eveningStopAtMsRef.current) {
+        stopEveningFullPlayer();
+        return;
+      }
+      eveningRafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    el.onended = () => stopEveningFullPlayer();
+    el.onerror = () => stopEveningFullPlayer();
+    setEveningAudioPlaying(true);
+    setEveningTimeMs(seekStartMs ?? 0);
+    el.play()
+      .then(() => {
+        eveningRafRef.current = window.requestAnimationFrame(tick);
+      })
+      .catch(() => {
+        stopEveningFullPlayer();
+      });
+  };
+
+  const ensureEveningFullAudio = async (): Promise<{
+    scriptText: string;
+    audioUrl: string;
+    provider: string;
+    modelId: string;
+    voice: string;
+    durationSec: number;
+    wordTimings: SpeechWordTiming[];
+  } | null> => {
+    if (!eveningScript) return null;
+    if (eveningAudioMeta && eveningAudioMeta.scriptText === eveningScript.full_text) {
+      return eveningAudioMeta;
+    }
+    if (!unit.capabilities?.tts_ready) return null;
+    const reqUid = unit.id;
+    setEveningAudioLoading(true);
+    try {
+      const res = await topicsApi.synthesizeSpeech(reqUid, {
+        source_id: "evening_full",
+        variant: "evening_script",
+        voice: unit.capabilities?.default_voice,
+      });
+      if (unitIdRef.current !== reqUid) return null;
+      const meta = {
+        scriptText: eveningScript.full_text,
+        audioUrl: res.audio_url,
+        provider: res.provider || "azure",
+        modelId: "",
+        voice: res.voice,
+        durationSec: res.duration_sec,
+        wordTimings: res.word_timings || [],
+      };
+      setEveningAudioMeta(meta);
+      return meta;
+    } catch (err) {
+      if (unitIdRef.current === reqUid) {
+        onError(err, () => void handleToggleEveningFullPlay());
+      }
+      return null;
+    } finally {
+      if (unitIdRef.current === reqUid) setEveningAudioLoading(false);
+    }
+  };
+
+  const handleToggleEveningFullPlay = async () => {
+    if (!eveningScript) return;
+    if (eveningAudioPlaying) {
+      stopEveningFullPlayer(false);
+      return;
+    }
+    if (!unit.capabilities?.tts_ready) {
+      audioFocus.speakBrowser("evening:evening_full", eveningScript.full_text);
+      return;
+    }
+    const playGen = ++eveningPlayGenRef.current;
+    const meta = await ensureEveningFullAudio();
+    // P1-09 + P0-01 fix: abort if user switched tabs/left page during fetch, and NEVER silently fallback to browser speech on consent/config error!
+    if (playGen !== eveningPlayGenRef.current || tabRef.current !== "evening") return;
+    if (meta) {
+      startEveningAudioPlayback(meta.audioUrl, eveningPausedMsRef.current || 0, null);
+    }
+  };
+
+  const playEveningAudio = (sourceId: string, fallbackText: string, sentenceIdx?: number) => {
+    if (
+      typeof sentenceIdx === "number" &&
+      eveningAudioMeta &&
+      eveningAudioMeta.wordTimings.length > 0 &&
+      sentenceOffsets[sentenceIdx]
+    ) {
+      const { start, end } = sentenceOffsets[sentenceIdx];
+      const sw = eveningAudioMeta.wordTimings.filter((w) => w.char_start >= start && w.char_start < end);
+      if (sw.length > 0) {
+        startEveningAudioPlayback(eveningAudioMeta.audioUrl, sw[0].start_ms, sw[sw.length - 1].end_ms + 160);
+        return;
+      }
+    }
+
+    stopEveningFullPlayer(true);
     const key = `evening:${sourceId}`;
-    if (unit.capabilities?.tts_ready && fallbackText.length <= 300) {
+    if (unit.capabilities?.tts_ready && fallbackText.length <= 700) {
       void audioFocus.playAsync(
         key,
         async () => {
@@ -442,11 +793,15 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
               voice: unit.capabilities?.default_voice,
             });
             return res.audio_url;
-          } catch {
+          } catch (err) {
+            if (err instanceof TopicApiError && (err.code === "CONSENT_REQUIRED" || err.status === 503)) {
+              onError(err, () => playEveningAudio(sourceId, fallbackText, sentenceIdx));
+              return null;
+            }
             return null;
           }
         },
-        { browserFallbackText: fallbackText }
+        { browserFallbackText: undefined }
       );
     } else {
       audioFocus.speakBrowser(key, fallbackText);
@@ -502,11 +857,12 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
               setTab("stage1");
               onModeChange?.("practice");
             }}
-            className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition ${
+            className={`flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-2.5 text-xs font-semibold transition sm:px-3 ${
               tab === "stage1" ? "bg-sky-600 text-white shadow-xs" : "text-slate-600 hover:bg-slate-50"
             }`}
           >
-            <span>3A 盲测快练（盲填 / 找茬）</span>
+            <span className="sm:hidden">3A 快练</span>
+            <span className="hidden sm:inline">3A 盲测快练（盲填 / 找茬）</span>
             {stage1Items.length > 0 && (
               <span className={`text-[10px] ${tab === "stage1" ? "text-sky-100" : "text-slate-400"}`}>
                 {s1PassedCount}/{stage1Items.length}
@@ -519,11 +875,12 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
               setTab("stage2");
               onModeChange?.("practice");
             }}
-            className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition ${
+            className={`flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-2.5 text-xs font-semibold transition sm:px-3 ${
               tab === "stage2" ? "bg-sky-600 text-white shadow-xs" : "text-slate-600 hover:bg-slate-50"
             }`}
           >
-            <span>3B 大白话盲译造句</span>
+            <span className="sm:hidden">3B 造句</span>
+            <span className="hidden sm:inline">3B 大白话盲译造句</span>
             {stage2Items.length > 0 && (
               <span className={`text-[10px] ${tab === "stage2" ? "text-sky-100" : "text-slate-400"}`}>
                 {s2PassedCount}/{stage2Items.length}
@@ -590,14 +947,45 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
         </div>
       )}
 
+      {/* P0-05: Zero-mistake clean pass state -> go directly to ④ Evening script */}
+      {!loadingInit && tab !== "evening" && practice?.no_mistakes && targets.length === 0 && (
+        <div className="studio-card p-6 text-center sm:p-8">
+          <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
+            <CheckCircle2 className="h-5 w-5" />
+          </div>
+          <h2 className="text-base font-bold text-slate-900">刚才的对话很扎实，暂未发现明显硬伤</h2>
+          <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
+            无需硬凑错题。你可以直接把今天聊过的真实观点串成一段 30 秒美式口语短文，晚上张嘴练。
+          </p>
+          <div className="mt-5 flex flex-wrap justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => void handleOpenOrGenerateEvening(false)}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white hover:bg-sky-700"
+            >
+              <Moon className="h-4 w-4" />
+              直接生成晚间 30s 短文
+            </button>
+            <button
+              type="button"
+              onClick={() => void triggerStartPractice(true, false)}
+              className="studio-action min-h-[42px] text-xs"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              重新扫描对话
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Empty / retry fallback */}
-      {!loadingInit && (!practice || targets.length === 0) && (
+      {!loadingInit && tab !== "evening" && (!practice || (!practice.no_mistakes && targets.length === 0)) && (
         <div className="studio-card p-6 text-center">
           <p className="text-sm text-slate-700">暂时还没拿到本轮针对性训练题。</p>
           <div className="mt-4 flex justify-center gap-2">
             <button
               type="button"
-              onClick={() => void triggerStartPractice(true)}
+              onClick={() => void triggerStartPractice(true, false)}
               className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white hover:bg-sky-700"
             >
               <RefreshCw className="h-4 w-4" />
@@ -610,8 +998,8 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
         </div>
       )}
 
-      {/* Main practice content */}
-      {!loadingInit && practice && targets.length > 0 && (
+      {/* Main practice content (3A / 3B) */}
+      {!loadingInit && tab !== "evening" && practice && targets.length > 0 && (
         <>
           {/* Collapsible Anti-Spoiler Target Notes Bar */}
           <div className="mb-4 rounded-2xl border border-slate-200/80 bg-white px-4 py-3 shadow-xs">
@@ -627,16 +1015,28 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                   {showTargetNotes ? "收起笔记" : "点此展开笔记"}）
                 </span>
               </button>
-              <button
-                type="button"
-                disabled={loadingInit}
-                onClick={() => void triggerStartPractice(true)}
-                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-sky-700"
-                title="重新全面扫描对话错点并生成新题"
-              >
-                <RefreshCw className="h-3 w-3" />
-                重新提炼
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  disabled={loadingInit}
+                  onClick={() => void triggerStartPractice(true, false)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline"
+                  title="保留已答进度与晚稿，增量补充后续对话中的新错点"
+                >
+                  <Plus className="h-3 w-3" />
+                  补充新错点
+                </button>
+                <button
+                  type="button"
+                  disabled={loadingInit}
+                  onClick={() => void triggerStartPractice(true, true)}
+                  className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-rose-600"
+                  title="清空本篇题包进度与晚稿并重新生成"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  重置题包
+                </button>
+              </div>
             </div>
 
             {showTargetNotes && (
@@ -704,22 +1104,26 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                   )}
                 </div>
 
-                {/* Clickable question progress dots */}
-                <div className="flex flex-wrap items-center gap-1.5">
+                {/* Clickable question progress dots (larger hit targets) */}
+                <div className="flex flex-wrap items-center gap-0.5">
                   {stage1Items.map((it, i) => (
                     <button
                       key={it.id}
                       type="button"
                       onClick={() => setS1Idx(i)}
-                      className={`h-2.5 w-2.5 rounded-full transition ${
-                        i === s1Idx
-                          ? "scale-125 bg-sky-600"
-                          : it.passed
-                          ? "bg-emerald-500"
-                          : "bg-slate-200 hover:bg-slate-300"
-                      }`}
+                      className="inline-flex items-center justify-center p-1"
                       title={`第 ${i + 1} 题`}
-                    />
+                    >
+                      <span
+                        className={`block h-2.5 w-2.5 rounded-full transition ${
+                          i === s1Idx
+                            ? "scale-125 bg-sky-600"
+                            : it.passed
+                            ? "bg-emerald-500"
+                            : "bg-slate-200 hover:bg-slate-300"
+                        }`}
+                      />
+                    </button>
                   ))}
                 </div>
               </div>
@@ -902,21 +1306,25 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                   </span>
                   <span className="text-[11px] text-slate-400">直接翻成简单英文，不提前剧透考点</span>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-0.5">
                   {stage2Items.map((it, i) => (
                     <button
                       key={it.id}
                       type="button"
                       onClick={() => setS2Idx(i)}
-                      className={`h-2.5 w-2.5 rounded-full transition ${
-                        i === s2Idx
-                          ? "scale-125 bg-sky-600"
-                          : it.passed
-                          ? "bg-emerald-500"
-                          : "bg-slate-200 hover:bg-slate-300"
-                      }`}
+                      className="inline-flex items-center justify-center p-1"
                       title={`第 ${i + 1} 句`}
-                    />
+                    >
+                      <span
+                        className={`block h-2.5 w-2.5 rounded-full transition ${
+                          i === s2Idx
+                            ? "scale-125 bg-sky-600"
+                            : it.last_passed ?? it.passed
+                            ? "bg-emerald-500"
+                            : "bg-slate-200 hover:bg-slate-300"
+                        }`}
+                      />
+                    </button>
                   ))}
                 </div>
               </div>
@@ -959,7 +1367,13 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey && !composing && s2Input.trim()) {
                       e.preventDefault();
-                      void handleCheckStage2();
+                      const latestOk = curS2.last_passed ?? curS2.feedback?.passed;
+                      if (latestOk && s2Input.trim() === (curS2.user_input || "").trim()) {
+                        if (s2Idx < stage2Items.length - 1) setS2Idx(s2Idx + 1);
+                        else void handleOpenOrGenerateEvening(false);
+                      } else {
+                        void handleCheckStage2();
+                      }
                     }
                   }}
                   placeholder="直接写出简单自然的英文短句（Enter 检查）…"
@@ -1111,75 +1525,180 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
               </div>
             </section>
           )}
+        </>
+      )}
 
-          {/* ==================== STAGE ④: 专属晚间口语短文 ==================== */}
-          {tab === "evening" && (
-            <section className="studio-card p-6 sm:p-8">
-              {loadingEvening && (
-                <div className="flex flex-col items-center justify-center gap-3 py-12 text-center">
-                  <Loader2 className="h-6 w-6 animate-spin text-sky-600" />
-                  <div className="text-sm font-medium text-slate-700">
-                    正在把今天练熟的高频搭配串成一段自然美式口语短文…
+      {/* ==================== STAGE ④: 专属晚间口语短文（支持零错误直接进入 + V1 换题回跳） ==================== */}
+      {!loadingInit && tab === "evening" && (
+        <div className="space-y-4">
+          {/* P0-06: Inline V1「换题脱稿说」return card when user clicked 换题脱稿说 from Studio */}
+          {latestTransfer && latestTransfer.question && (
+            <section className="studio-card border-sky-200 bg-sky-50/40 p-5 sm:p-6">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-sky-100 px-2.5 py-1 text-xs font-semibold text-sky-800">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  换题脱稿说 · 刚精修完趁热试一句
+                </span>
+                {latestTransfer.answer_text && (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    已完成
+                  </span>
+                )}
+              </div>
+              {latestTransfer.scenario_zh && (
+                <p className="mt-2.5 text-sm font-medium text-slate-800">{latestTransfer.scenario_zh}</p>
+              )}
+              <p lang="en" className="mt-1.5 text-base font-semibold text-slate-900">
+                “{latestTransfer.question}”
+              </p>
+
+              {latestTransfer.answer_text ? (
+                <div className="mt-3 space-y-2 rounded-xl bg-white p-3.5 text-sm ring-1 ring-slate-200/80">
+                  <div lang="en" className="font-medium text-slate-800">
+                    你的回答：{latestTransfer.answer_text}
+                  </div>
+                  {latestTransfer.feedback && (
+                    <div className="space-y-1 text-xs leading-relaxed text-slate-600">
+                      {latestTransfer.feedback.verdict_zh && <p className="font-medium text-slate-800">{latestTransfer.feedback.verdict_zh}</p>}
+                      {latestTransfer.feedback.concise_spoken && (
+                        <p lang="en" className="text-sky-800">参考地道说法：{latestTransfer.feedback.concise_spoken}</p>
+                      )}
+                      {latestTransfer.feedback.suggestion_zh && <p>{latestTransfer.feedback.suggestion_zh}</p>}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="mt-3 space-y-2">
+                  <textarea
+                    rows={2}
+                    value={transferInput}
+                    onChange={(e) => setTransferInput(e.target.value)}
+                    onCompositionStart={() => setComposing(true)}
+                    onCompositionEnd={() => setComposing(false)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !composing && transferInput.trim()) {
+                        e.preventDefault();
+                        void handleSubmitInlineTransfer();
+                      }
+                    }}
+                    placeholder="用刚才练顺的表达直接回复这个新场景（Enter 提交）…"
+                    className="studio-input w-full bg-white px-3.5 py-2.5 text-sm"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={submittingTransfer || !transferInput.trim()}
+                      onClick={() => void handleSubmitInlineTransfer()}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                    >
+                      {submittingTransfer ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                      提交脱稿回答
+                    </button>
                   </div>
                 </div>
               )}
+            </section>
+          )}
 
-              {!loadingEvening && !eveningScript && (
-                <div className="py-8 text-center">
-                  <p className="text-sm text-slate-600">
-                    把你今天巩固的 {targets.length} 个核心搭配，串成一段轻松自然的美式口语短文，留着晚上张嘴练。
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenOrGenerateEvening(false)}
-                    className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-sky-600 px-6 text-sm font-semibold text-white hover:bg-sky-700"
-                  >
-                    <Sparkles className="h-4 w-4" />
-                    立即生成我的晚间口语短文
-                  </button>
+          <section className="studio-card p-6 sm:p-8">
+            {loadingEvening && (
+              <div className="flex flex-col items-center justify-center gap-3 py-12 text-center">
+                <Loader2 className="h-6 w-6 animate-spin text-sky-600" />
+                <div className="text-sm font-medium text-slate-700">
+                  正在把今天聊过的真实观点与搭配串成一段 30 秒美式口语短文…
                 </div>
-              )}
+              </div>
+            )}
 
-              {!loadingEvening && eveningScript && (
-                <div>
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700">
-                        <Moon className="h-3.5 w-3.5" />
-                        专属晚间口语练习文本
-                      </div>
-                      <h2 className="mt-1 text-lg font-bold text-slate-900">{eveningScript.title_zh}</h2>
-                      {eveningScript.context_zh && (
-                        <p className="mt-1 text-xs text-slate-500">{eveningScript.context_zh}</p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setBlindMode((v) => !v);
-                          setPeekIds({});
-                        }}
-                        className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition ${
-                          blindMode
-                            ? "bg-amber-100 text-amber-900 ring-1 ring-amber-300"
-                            : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                        }`}
-                      >
-                        {blindMode ? <BookOpen className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                        {blindMode ? "显示原文" : "遮住原文 · 看着搭配说"}
-                      </button>
+            {!loadingEvening && !eveningScript && (
+              <div className="py-8 text-center">
+                <p className="text-sm text-slate-600">
+                  把今天聊过的观点与高频搭配，串成一段 30 秒轻松自然的美式口语短文，留着晚上张嘴练。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOrGenerateEvening(false)}
+                  className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-sky-600 px-6 text-sm font-semibold text-white hover:bg-sky-700"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  立即生成我的晚间口语短文
+                </button>
+              </div>
+            )}
+
+            {!loadingEvening && eveningScript && (
+              <div>
+                {/* P1-03: Notify user if new chat turns happened after script generation */}
+                {Boolean(eveningScript.source_chat_turns) &&
+                  learnerTurnsCount > (eveningScript.source_chat_turns || 0) && (
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/75 px-3.5 py-2 text-xs text-sky-900">
+                      <span>
+                        你刚才又聊了 {learnerTurnsCount - (eveningScript.source_chat_turns || 0)} 轮，可以把最新观点也合进这段 30 秒短文。
+                      </span>
                       <button
                         type="button"
                         onClick={() => void handleOpenOrGenerateEvening(true)}
-                        className="studio-action min-h-[36px] px-2.5 text-xs"
-                        title="换一个小故事串起这些搭配"
+                        className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700"
                       >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        换一段
+                        <RefreshCw className="h-3 w-3" />
+                        更新 30s 短文
                       </button>
                     </div>
+                  )}
+
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-sky-700">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Moon className="h-3.5 w-3.5" />
+                        专属晚间 30 秒口语文本
+                      </span>
+                      <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200/70">
+                        {eveningAudioMeta
+                          ? `${Math.round(eveningAudioMeta.durationSec)} 秒`
+                          : `约 ${eveningScript.est_seconds || Math.max(15, Math.round((eveningScript.full_text.split(/\s+/).length || 60) / 2.75))} 秒`}{" "}
+                        · {eveningScript.word_count || eveningScript.full_text.split(/\s+/).filter(Boolean).length} 词
+                      </span>
+                      {/* P1-08: Only claim ElevenLabs word-sync when actual wordTimings are present */}
+                      {eveningAudioMeta && eveningAudioMeta.wordTimings.length > 0 && (
+                        <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-emerald-200/70">
+                          ElevenLabs 逐词同步
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="mt-1 text-lg font-bold text-slate-900">{eveningScript.title_zh}</h2>
+                    {eveningScript.context_zh && (
+                      <p className="mt-1 text-xs text-slate-500">{eveningScript.context_zh}</p>
+                    )}
                   </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBlindMode((v) => !v);
+                        setPeekIds({});
+                      }}
+                      className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition ${
+                        blindMode
+                          ? "bg-amber-100 text-amber-900 ring-1 ring-amber-300"
+                          : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                      }`}
+                    >
+                      {blindMode ? <BookOpen className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                      {blindMode ? "显示原文" : "遮住原文"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOrGenerateEvening(true)}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-sky-700"
+                      title="紧贴今天文章与对话重新生成一段 30 秒口语短文"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      更新短文
+                    </button>
+                  </div>
+                </div>
 
                   {eveningScript.used_phrases && eveningScript.used_phrases.length > 0 && (
                     <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -1199,16 +1718,30 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                   <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl bg-[#f4f6f9] p-3">
                     <button
                       type="button"
-                      onClick={() => playEveningAudio("evening_full", eveningScript.full_text)}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white shadow-xs hover:bg-sky-700"
+                      disabled={eveningAudioLoading}
+                      onClick={() => void handleToggleEveningFullPlay()}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white shadow-xs hover:bg-sky-700 disabled:opacity-60"
                     >
-                      <Volume2 className="h-4 w-4" />
-                      {audioFocus.playingKey === "evening:evening_full" ? "正在播放整段…" : "听整段美音示范"}
+                      {eveningAudioLoading ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : eveningAudioPlaying ? (
+                        <Pause className="h-4 w-4" />
+                      ) : (
+                        <Volume2 className="h-4 w-4" />
+                      )}
+                      {eveningAudioLoading
+                        ? "正在合成美音…"
+                        : eveningAudioPlaying
+                        ? "暂停播放"
+                        : "听整段美音示范"}
                     </button>
                     <button
                       type="button"
                       disabled={drillingStudio}
-                      onClick={() => void handleLaunchEveningStudio("evening_full")}
+                      onClick={() => {
+                        stopEveningFullPlayer();
+                        void handleLaunchEveningStudio("evening_full");
+                      }}
                       className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-4 text-xs font-semibold text-slate-800 ring-1 ring-slate-200 hover:bg-sky-50 hover:text-sky-800 disabled:opacity-50"
                     >
                       {drillingStudio ? (
@@ -1223,16 +1756,41 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                   <div className="mt-5 space-y-3">
                     {eveningScript.sentences.map((s, idx) => {
                       const revealed = !blindMode || Boolean(peekIds[s.id]);
+                      const range = sentenceOffsets[idx];
+                      const isSentenceActive = Boolean(
+                        eveningAudioPlaying &&
+                          eveningTimeMs !== null &&
+                          eveningAudioMeta &&
+                          eveningAudioMeta.wordTimings.length > 0 &&
+                          range &&
+                          eveningAudioMeta.wordTimings.some(
+                            (w) =>
+                              w.char_start >= range.start &&
+                              w.char_start < range.end &&
+                              eveningTimeMs >= w.start_ms &&
+                              eveningTimeMs <= w.end_ms + 140
+                          )
+                      );
                       return (
                         <div
                           key={s.id}
-                          className="rounded-2xl border border-slate-200/80 bg-white px-4 py-3.5 transition hover:border-sky-200"
+                          className={`rounded-2xl border px-4 py-3.5 transition ${
+                            isSentenceActive
+                              ? "border-sky-300 bg-sky-50/50 shadow-xs"
+                              : "border-slate-200/80 bg-white hover:border-sky-200"
+                          }`}
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0 flex-1">
                               {revealed ? (
                                 <p lang="en" className="text-[17px] leading-relaxed text-slate-900">
-                                  {renderHighlightedSentence(s.en, s.highlight)}
+                                  {renderHighlightedSentence(
+                                    s.en,
+                                    s.highlight,
+                                    range?.start,
+                                    eveningAudioMeta?.wordTimings,
+                                    eveningAudioPlaying ? eveningTimeMs : null
+                                  )}
                                 </p>
                               ) : (
                                 <div className="space-y-1.5">
@@ -1261,7 +1819,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                               )}
                               <button
                                 type="button"
-                                onClick={() => playEveningAudio(s.id, s.en)}
+                                onClick={() => playEveningAudio(s.id, s.en, idx)}
                                 className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-sky-50 hover:text-sky-700"
                                 title="听这一句美音"
                               >
@@ -1290,9 +1848,8 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                   </div>
                 </div>
               )}
-            </section>
-          )}
-        </>
+          </section>
+        </div>
       )}
     </div>
   );

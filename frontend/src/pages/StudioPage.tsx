@@ -1365,7 +1365,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               ← 返回主题：{topicDrillContext.unitTitle}
             </button>
             <span className="rounded-md bg-white px-2 py-0.5 text-slate-600 ring-1 ring-sky-200">
-              精修第 {topicDrillContext.drillIndex + 1} / {topicDrillContext.totalDrills} 句
+              {topicDrillContext.totalDrills === 1 && topicDrillContext.focusId === "evening_full"
+                ? "精修整段 30s 晚间短文"
+                : `精修第 ${topicDrillContext.drillIndex + 1} / ${topicDrillContext.totalDrills} 句`}
             </span>
             <span className="text-slate-500">· 美音合成示范</span>
           </div>

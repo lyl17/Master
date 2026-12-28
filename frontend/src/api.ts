@@ -319,7 +319,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ values }),
     }),
-  testConnection: (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan" | "search" | "tts_sentence") =>
+  testConnection: (provider: "gemini" | "openai" | "azure" | "elevenlabs" | "groq" | "siyuan" | "search" | "tts_sentence") =>
     req<{
       ok: boolean;
       message: string;

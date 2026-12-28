@@ -150,7 +150,11 @@ SETTING_ENV_MAP = {
     "tavily_api_key": "TAVILY_API_KEY",
     "brave_api_key": "BRAVE_API_KEY",
     "serper_api_key": "SERPER_API_KEY",
+    "tts_provider": "TTS_PROVIDER",
     "tts_voice": "TTS_VOICE",
+    "elevenlabs_api_key": "ELEVENLABS_API_KEY",
+    "elevenlabs_voice_id": "ELEVENLABS_VOICE_ID",
+    "elevenlabs_model_id": "ELEVENLABS_MODEL_ID",
     "coach_auto_play": "COACH_AUTO_PLAY",
     "external_consent_ack": "EXTERNAL_CONSENT_ACK",
     "external_consent_scopes": "EXTERNAL_CONSENT_SCOPES",
@@ -165,7 +169,10 @@ SETTING_DEFAULTS = {
     "groq_model": "whisper-large-v3-turbo",
     "siyuan_url": "http://127.0.0.1:6806",
     "search_provider": "none",
+    "tts_provider": "auto",
     "tts_voice": "en-US-AriaNeural",
+    "elevenlabs_voice_id": "21m00Tcm4TlvDq8ikWAM",
+    "elevenlabs_model_id": "eleven_flash_v2_5",
     "coach_auto_play": "0",
     "external_consent_ack": "",
     "external_consent_scopes": "",
@@ -176,6 +183,7 @@ SECRET_SETTING_KEYS = {
     "gemini_api_key",
     "openai_api_key",
     "azure_speech_key",
+    "elevenlabs_api_key",
     "groq_api_key",
     "siyuan_token",
     "tavily_api_key",
@@ -231,6 +239,14 @@ def get_public_settings() -> dict[str, Any]:
             masked[k] = v
 
     azure_ok = bool(raw.get("azure_speech_key") and raw.get("azure_speech_region"))
+    elevenlabs_ok = bool(raw.get("elevenlabs_api_key"))
+    tts_pref = (raw.get("tts_provider") or "auto").strip().lower()
+    if tts_pref == "azure":
+        tts_ready_val = azure_ok
+    elif tts_pref == "elevenlabs":
+        tts_ready_val = elevenlabs_ok
+    else:
+        tts_ready_val = bool(azure_ok or elevenlabs_ok)
     groq_ok = bool(raw.get("groq_api_key"))
     llm_ok = bool(raw.get("gemini_api_key") or raw.get("openai_api_key"))
     search_ok = is_search_ready(raw)
@@ -241,11 +257,12 @@ def get_public_settings() -> dict[str, Any]:
             "gemini": bool(raw.get("gemini_api_key")),
             "openai": bool(raw.get("openai_api_key")),
             "azure": azure_ok,
+            "elevenlabs": elevenlabs_ok,
             "groq": groq_ok,
             "siyuan": bool(raw.get("siyuan_url") and raw.get("siyuan_token")),
             "llm_any": llm_ok,
             "search_ready": search_ok,
-            "tts_ready": azure_ok,
+            "tts_ready": tts_ready_val,
             "asr_ready": groq_ok,
         },
         "secret_set": status,

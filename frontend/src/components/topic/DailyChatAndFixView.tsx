@@ -276,10 +276,12 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
   }, [step, showScaffold, chat.locked, unit.id, latestCoach?.id, latestCoach?.scaffold]);
 
   useEffect(() => {
+    // P0-06 fix: when parent controls `workspaceTab`, NEVER auto-override it (prevents evening -> practice hijack)!
+    if (workspaceTab) return;
     if (hasPractice && (unit.stage === "review" || unit.stage === "transfer" || unit.stage === "drill")) {
       setStep("fix");
     }
-  }, [hasPractice, unit.stage]);
+  }, [workspaceTab, hasPractice, unit.stage]);
 
   useEffect(() => {
     if (step === "chat") {
@@ -341,10 +343,45 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
     }
   };
 
+  // P0-02 fix: detect if the latest non-excluded turn is an unanswered learner turn (e.g. /questions failed earlier)
+  const lastActiveTurn = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (!turns[i].excluded) return turns[i];
+    }
+    return null;
+  }, [turns]);
+  const awaitingCoachRetry = Boolean(
+    lastActiveTurn && lastActiveTurn.role === "learner" && !fetchingCoach && !sending && !chat.locked
+  );
+
+  const handleRetryCoachReply = async () => {
+    if (!lastActiveTurn || lastActiveTurn.role !== "learner" || fetchingCoach) return;
+    const cur = unitRef.current;
+    const activeCount = (cur.snapshot.chat.turns || []).filter((t) => t.role === "learner" && !t.excluded).length;
+    const reachedHardCap = activeCount >= DAILY_MAX_TURNS;
+    setFetchingCoach(true);
+    try {
+      const nextUnit = await topicsApi.createQuestion(
+        cur.id,
+        lastActiveTurn.id,
+        cur.revision,
+        `daily-q-${cur.id}-${lastActiveTurn.id}-${reachedHardCap ? "close" : "next"}`,
+        "mixed",
+        reachedHardCap,
+        { dailyMode: true }
+      );
+      onUnitUpdated(nextUnit);
+    } catch (qErr) {
+      onError(qErr);
+    } finally {
+      setFetchingCoach(false);
+    }
+  };
+
   // Free-flowing send: NEVER auto-terminates at turn 4! Keeps the RPG flowing up to 30 turns.
   const handleSendChatTurn = async (textToSend: string, draftId?: string | null) => {
     const cleaned = textToSend.trim();
-    if (!cleaned || sending || fetchingCoach) return;
+    if (!cleaned || sending || fetchingCoach || awaitingCoachRetry) return;
     const cur = unitRef.current;
     const curCoachTurns = (cur.snapshot.chat.turns || []).filter((t) => t.role === "coach");
     const qId = curCoachTurns[curCoachTurns.length - 1]?.id;
@@ -359,7 +396,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
           ? { question_id: qId, draft_id: draftId, edited: cleaned, scaffold_visible: showScaffold }
           : { question_id: qId, text: cleaned, scaffold_visible: showScaffold },
         cur.revision,
-        `daily-turn-${cur.id}-${Date.now()}`
+        `daily-turn-${cur.id}-${qId}-${Date.now()}`
       );
       const updated = turnRes.unit;
       onUnitUpdated(updated);
@@ -384,7 +421,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
           updated.id,
           latestLearnerId,
           updated.revision,
-          `daily-q-${updated.id}-${newLearnerCount}-${reachedHardCap ? "close" : "next"}`,
+          `daily-q-${updated.id}-${latestLearnerId || newLearnerCount}-${reachedHardCap ? "close" : "next"}`,
           "mixed",
           reachedHardCap,
           { dailyMode: true }
@@ -739,7 +776,8 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                   title={showScaffold ? "隐藏右侧语块与词库（纯脱稿练习）" : "显示右侧语块与词库参考"}
                 >
                   {showScaffold ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                  {showScaffold ? "右侧参考已开" : "脱稿模式"}
+                  <span className="hidden lg:inline">{showScaffold ? "右侧参考已开" : "脱稿模式"}</span>
+                  <span className="lg:hidden">{showScaffold ? "看参考" : "脱稿模式"}</span>
                 </button>
               )}
               {learnerTurns.length > 0 && (
@@ -803,8 +841,8 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
               </div>
             )}
 
-            {/* Chat transcript */}
-            <div className="space-y-3.5 pb-6">
+            {/* Chat transcript (extra bottom padding on mobile so sticky input bar never overlaps last bubble) */}
+            <div className="space-y-3.5 pb-24 lg:pb-8">
           {turns.map((t) => {
             const lineText = t.text || t.edited || t.raw || "";
             if (t.role === "coach") {
@@ -945,6 +983,23 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
               <div className="inline-flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
                 {turns.length === 0 ? "正在准备对话开场…" : "对方正在回应并刷新本轮语块词库…"}
+              </div>
+            </div>
+          )}
+
+          {/* P0-02 recovery: learner turn saved, but coach reply failed -> retry ONLY coach reply without losing or duplicating learner turn! */}
+          {awaitingCoachRetry && (
+            <div className="flex justify-start">
+              <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-950">
+                <span>你的发言已保存，对方刚才没能及时回应。</span>
+                <button
+                  type="button"
+                  onClick={() => void handleRetryCoachReply()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  重试对方回应
+                </button>
               </div>
             </div>
           )}

@@ -635,6 +635,12 @@ def list_units(
                 )
             )
             daily_ctx = chat_obj.get("daily_context") or {}
+            prac_obj = snap.get("practice") or {}
+            ev_obj = prac_obj.get("evening_script") or {}
+            pending_transfer = any(
+                bool(tr.get("question")) and not tr.get("feedback")
+                for tr in (snap.get("transfers") or [])
+            )
             items.append(
                 {
                     "id": r["id"],
@@ -675,6 +681,11 @@ def list_units(
                             or (opening_obj.get("line") if can_use_pack_opening else "How would this change things for you?")
                         ),
                         "chat_locked": bool(chat_obj.get("locked")),
+                        "has_evening_script": bool(ev_obj.get("sentences")),
+                        "evening_title_zh": str(ev_obj.get("title_zh") or ""),
+                        "evening_est_seconds": int(ev_obj.get("est_seconds") or 0),
+                        "practice_targets_count": len(prac_obj.get("targets") or []),
+                        "has_pending_transfer": pending_transfer,
                     },
                 }
             )

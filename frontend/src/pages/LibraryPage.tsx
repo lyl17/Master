@@ -7,7 +7,7 @@ import { ExpressionBankView } from "../components/topic/ExpressionBankView";
 import { VocabNotebookView } from "../components/topic/VocabNotebookView";
 import { WeeklyReportView } from "../components/topic/WeeklyReportView";
 import type { HabitStatsResponse, Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
-import type { TopicSkill, TopicSummaryItem } from "../types/topics";
+import type { TopicSkill, TopicStage, TopicSummaryItem } from "../types/topics";
 
 export type LibrarySection = "topics" | "vocab" | "expressions" | "weekly" | "materials" | "history" | "habits";
 
@@ -19,7 +19,7 @@ interface LibraryPageProps {
   onRefresh: () => void;
   onOpenSession: (s: PracticeSession) => void;
   onOpenSessionById?: (sessionId: number) => void;
-  onOpenTopic?: (unitId: string) => void;
+  onOpenTopic?: (unitId: string, preferredView?: TopicStage) => void;
   onStartTopicWithSkill?: (skill: TopicSkill) => void;
 }
 
@@ -365,7 +365,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       )}
 
       {/* Reading Unknown Vocabulary Notebook */}
-      {section === "vocab" && <VocabNotebookView onOpenUnit={(id) => onOpenTopic?.(id)} />}
+      {section === "vocab" && <VocabNotebookView onOpenUnit={(id) => onOpenTopic?.(id, "reading")} />}
 
       {/* Master V2 Expression Bank & Weakness Queue */}
       {section === "expressions" && (

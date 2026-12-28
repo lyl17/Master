@@ -2009,7 +2009,8 @@ def _sanitize_turn_scaffold(
         if wk in seen_w:
             continue
         seen_w.add(wk)
-        from_art = bool(wd.get("from_article")) or (wk in art_keys)
+        # P1-05 fix: ONLY trust verified `art_keys` from DB/pack so model cannot hallucinate `from_article: true`!
+        from_art = (wk in art_keys) if art_keys else False
         words_out.append({"word": w, "zh": zh[:30], "from_article": from_art})
         if len(words_out) >= 11:
             break
@@ -3316,8 +3317,11 @@ def _sanitize_stage1_items(
     fallback_tid: str,
     start_idx: int = 1,
 ) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, list):
+        return []
     out: list[dict[str, Any]] = []
-    for raw in (raw_items or []):
+    seen_prompts: set[str] = set()
+    for raw in raw_items:
         if not isinstance(raw, dict):
             continue
         prompt_en = str(raw.get("prompt_en") or "").strip()
@@ -3332,7 +3336,6 @@ def _sanitize_stage1_items(
         kind = str(raw.get("kind") or "fill").strip().lower()
         if kind not in ("fill", "fix", "spot"):
             kind = "fill"
-        # For 'spot' (hidden error), strip accidental [brackets] so the error is genuinely NOT spoiled!
         wrong_word = str(raw.get("wrong_word") or "").strip()[:40]
         if kind == "spot":
             m_br = re.search(r"\[([^\]]+)\]", prompt_en)
@@ -3340,8 +3343,6 @@ def _sanitize_stage1_items(
                 if not wrong_word:
                     wrong_word = m_br.group(1).strip()[:40]
                 prompt_en = re.sub(r"\[([^\]]+)\]", r"\1", prompt_en)
-            # NEVER allow garbled multi-word word-order monsters like "old phones how to deal" in spot!
-            # Auto-convert to crystal-clear 'fill' blank so the learner doesn't have to guess broken Chinglish!
             if len(wrong_word.split()) > 2 or len(answer.split()) > 3:
                 kind = "fill"
                 if full_sentence and answer.lower() in full_sentence.lower():
@@ -3349,6 +3350,16 @@ def _sanitize_stage1_items(
                 elif wrong_word and wrong_word.lower() in prompt_en.lower():
                     prompt_en = re.sub(re.escape(wrong_word), "______", prompt_en, count=1, flags=re.I)
                 wrong_word = ""
+        # P1-10: ensure `fill` items contain exactly one blank
+        if kind == "fill" and not re.search(r"_{2,}", prompt_en):
+            if answer.lower() in prompt_en.lower():
+                prompt_en = re.sub(re.escape(answer), "______", prompt_en, count=1, flags=re.I)
+            else:
+                continue
+        pkey = prompt_en.lower()
+        if pkey in seen_prompts:
+            continue
+        seen_prompts.add(pkey)
         acc = [str(x).strip() for x in (raw.get("acceptable_answers") or []) if str(x).strip()]
         if answer not in acc:
             acc.insert(0, answer)
@@ -3371,6 +3382,7 @@ def _sanitize_stage1_items(
                 "explanation_zh": str(raw.get("explanation_zh") or "").strip()[:140],
                 "user_input": "",
                 "passed": False,
+                "last_passed": False,
                 "attempts": 0,
             }
         )
@@ -3384,13 +3396,17 @@ def _sanitize_stage2_items(
     fallback_tid: str,
     start_idx: int = 1,
 ) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, list):
+        return []
     out: list[dict[str, Any]] = []
-    for raw in (raw_items or []):
+    seen_scenes: set[str] = set()
+    for raw in raw_items:
         if not isinstance(raw, dict):
             continue
         scene_zh = str(raw.get("scene_zh") or "").strip()
-        if not scene_zh:
+        if not scene_zh or scene_zh.lower() in seen_scenes:
             continue
+        seen_scenes.add(scene_zh.lower())
         tid = str(raw.get("target_id") or "").strip()
         if tid not in valid_target_ids:
             tid = fallback_tid
@@ -3416,7 +3432,11 @@ def _sanitize_stage2_items(
                 "helper_words": helpers,
                 "model_example": str(raw.get("model_example") or "").strip()[:220],
                 "user_input": "",
+                "clean_sentence": "",
                 "passed": False,
+                "last_passed": False,
+                "seen_hint": False,
+                "seen_model": False,
                 "feedback": None,
                 "attempts": 0,
             }
@@ -3442,13 +3462,18 @@ def generate_targeted_practice_pack(
                  (1 per target, up to 8 items), ZERO rambling scenarios, ZERO obscure nouns!
     """
     turn_summaries = []
+    turn_lookup: list[dict[str, Any]] = []
     for idx, t in enumerate(learner_turns, start=1):
         txt = (t.get("edited") or t.get("raw") or t.get("text") or "").strip()
         if not txt:
             continue
         pol = t.get("micro_polish") or {}
+        tid_real = str(t.get("id") or f"turn_{idx}")
+        trev = int(t.get("revision") or 1)
+        turn_lookup.append({"id": tid_real, "rev": trev, "text": txt, "norm": re.sub(r"\s+", " ", txt).lower()})
         turn_summaries.append(
             {
+                "turn_id": tid_real,
                 "turn_no": idx,
                 "learner_said": txt,
                 "already_clean": bool(pol.get("already_clean")) if pol else None,
@@ -3537,8 +3562,28 @@ Return ONLY this JSON object:
 }}"""
 
     def _validate(d: dict[str, Any] | None) -> tuple[bool, str]:
-        if not d or not isinstance(d.get("targets"), list) or not d["targets"]:
-            return False, "缺少 targets 错点列表"
+        if not isinstance(d, dict) or not isinstance(d.get("targets"), list):
+            return False, "缺少 targets 错点列表（必须为数组）"
+        if d.get("stage1_items") is not None and not isinstance(d.get("stage1_items"), list):
+            return False, "stage1_items 必须为数组"
+        if d.get("stage2_items") is not None and not isinstance(d.get("stage2_items"), list):
+            return False, "stage2_items 必须为数组"
+
+        # P0-05 fix: allow genuine zero-mistake result (`targets == []`) cleanly!
+        if len(d["targets"]) == 0:
+            d.clear()
+            d.update(
+                {
+                    "schema_v": 2,
+                    "no_mistakes": True,
+                    "targets": [],
+                    "stage1_items": [],
+                    "stage2_items": [],
+                    "evening_script": None,
+                }
+            )
+            return True, ""
+
         targets_out: list[dict[str, Any]] = []
         seen_t: set[str] = set()
         for idx, raw_t in enumerate(d["targets"][:10], start=1):
@@ -3552,19 +3597,64 @@ Return ONLY this JSON object:
             cat = str(raw_t.get("category") or "collocation").strip().lower()
             if cat not in ("collocation", "prep", "article", "tense_number", "question_form", "pattern", "skeleton"):
                 cat = "collocation"
+
+            wrong_ex = str(raw_t.get("wrong_example") or "").strip()[:80]
+            src_quote = str(raw_t.get("source_quote") or "").strip()[:240]
+            req_turn_id = str(raw_t.get("turn_id") or "").strip()
+
+            # P0-05 evidence guard: verify claimed mistake ACTUALLY appeared in learner's real utterances!
+            matched_turn = None
+            if wrong_ex:
+                w_norm = re.sub(r"\s+", " ", wrong_ex).lower()
+                q_norm = re.sub(r"\s+", " ", src_quote).lower()
+                for tl in turn_lookup:
+                    if req_turn_id and tl["id"] == req_turn_id and (w_norm in tl["norm"] or (q_norm and q_norm in tl["norm"])):
+                        matched_turn = tl
+                        break
+                if not matched_turn:
+                    for tl in turn_lookup:
+                        if w_norm in tl["norm"]:
+                            matched_turn = tl
+                            break
+                if not matched_turn and q_norm:
+                    for tl in turn_lookup:
+                        if q_norm in tl["norm"]:
+                            matched_turn = tl
+                            break
+
+            verified_mistake = bool(wrong_ex and matched_turn is not None)
+            if not verified_mistake:
+                # Demote unverified/fabricated wrong_example so it NEVER pollutes weakness_patterns!
+                wrong_ex = ""
+
             targets_out.append(
                 {
                     "id": tid,
-                    "wrong_example": str(raw_t.get("wrong_example") or "").strip()[:80],
+                    "wrong_example": wrong_ex,
                     "correct_form": cf[:80],
                     "category": cat,
                     "rule_zh": str(raw_t.get("rule_zh") or "").strip()[:100],
-                    "source_quote": str(raw_t.get("source_quote") or "").strip()[:240],
+                    "source_quote": matched_turn["text"][:240] if matched_turn else src_quote,
                     "source_fix": str(raw_t.get("source_fix") or "").strip()[:240],
+                    "source_turn_id": matched_turn["id"] if matched_turn else "",
+                    "source_turn_revision": matched_turn["rev"] if matched_turn else 0,
+                    "verified_mistake": verified_mistake,
                 }
             )
         if not targets_out:
-            return False, "未能提取有效错点"
+            d.clear()
+            d.update(
+                {
+                    "schema_v": 2,
+                    "no_mistakes": True,
+                    "targets": [],
+                    "stage1_items": [],
+                    "stage2_items": [],
+                    "evening_script": None,
+                }
+            )
+            return True, ""
+
         valid_tids = {t["id"] for t in targets_out}
         t_map = {t["id"]: t for t in targets_out}
         s1 = _interleave_by_target(
@@ -3581,6 +3671,7 @@ Return ONLY this JSON object:
         d.update(
             {
                 "schema_v": 2,
+                "no_mistakes": False,
                 "targets": targets_out,
                 "stage1_items": s1[:16],
                 "stage2_items": s2[:10],
@@ -3745,18 +3836,21 @@ Return ONLY this JSON object:
 }}"""
 
     def _validate(d: dict[str, Any] | None) -> tuple[bool, str]:
-        if not d:
+        if not isinstance(d, dict):
             return False, "空对象"
         ut = strict_bool(d.get("used_target"))
         gc = strict_bool(d.get("grammar_clean"))
         ps = strict_bool(d.get("passed"))
-        if gc is None:
-            gc = bool(ps)
+        # P1-02 fix: REQUIRE explicit boolean `passed` AND `grammar_clean`! Never infer passed=True when missing!
+        if ps is None or gc is None:
+            return False, "缺少明确的 passed 或 grammar_clean 布尔判定"
         if ut is None:
             ut = False
-        # NEVER force `used_target` to fail a clean, accurate blind translation!
-        passed_val = bool(gc and (ps if ps is not None else True))
-        fix = str(d.get("minimal_fix") or learner_answer).strip()[:400]
+        passed_val = bool(ps and gc)
+        raw_fix = str(d.get("minimal_fix") or "").strip()[:400]
+        if not passed_val and not raw_fix:
+            return False, "未通过时必须提供 minimal_fix 修订句"
+        fix = raw_fix or learner_answer.strip()
         d["used_target"] = bool(ut)
         d["grammar_clean"] = bool(gc)
         d["passed"] = passed_val
@@ -3776,36 +3870,54 @@ def generate_evening_speaking_script(
     article_unknown_words: list[dict[str, str]],
     level: str,
     settings: dict[str, str],
+    reading_excerpt: str = "",
+    learner_chat_points: list[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Weave ALL today's practiced target collocations/patterns into ONE short, natural, everyday
-    General American spoken monologue/story (4 short sentences, <= 275 chars total so Azure TTS
-    and V1 Pronunciation Studio can play & drill the ENTIRE script natively!) for evening speaking practice.
+    Weave today's article context + learner's real chat opinions + 4-6 practiced collocations/patterns
+    into ONE natural, first-person 25-30s General American conversational monologue (70-95 words,
+    5-6 crisp spoken sentences, <= 600 chars) ideal for ElevenLabs TTS + V1 Pronunciation Studio 30s drill.
     """
-    target_phrases = [t["correct_form"] for t in targets if t.get("correct_form")]
+    target_phrases = [t["correct_form"] for t in targets[:6] if t.get("correct_form")]
     art_words = [w["word"] for w in (article_unknown_words or [])[:4] if w.get("word")]
+    chat_points = [str(x).strip()[:160] for x in (learner_chat_points or [])[:6] if str(x).strip()]
     word_tier = _simple_word_tier_rule(level)
 
     sys_inst = (
-        "You are an American English speaking coach turning today's practiced collocations into ONE super natural, "
-        "easy-to-speak everyday mini-story (4 short spoken sentences) for the learner to speak aloud tonight.\n"
+        "You are an American English speaking coach turning today's reading, conversation, and practiced collocations "
+        "into ONE natural, first-person 25-30 second spoken mini-talk (5-6 short spoken sentences) the learner can actually say tonight.\n"
         "STRICT RULES:\n"
-        "1. Naturally weave in EVERY phrase from `target_phrases` across the 4 sentences.\n"
-        f"2. Keep ALL other words simple everyday {word_tier} spoken American English — ZERO stiff written idioms, ZERO hard words! It should sound like a relaxed friend telling a 20-second story.\n"
-        "3. CRITICAL LENGTH CAP: The combined `full_text` of all 4 sentences MUST be 40-62 words and STRICTLY under 275 characters total (so Azure US TTS synthesizes the entire script in one clip).\n"
-        "4. For each sentence, provide `en` (the sentence), `zh` (natural Chinese cue for blind evening retell), and `highlight` (the exact substring from `en` showing the target collocation used in that sentence).\n"
-        "5. Output ONLY a valid JSON object."
+        "1. GROUND IT IN TODAY'S REAL CONTENT: Base the monologue on `<today_article_context>` and `<learner_real_opinions_from_chat>` — "
+        "sound like a friend casually sharing what they read and what they think about it! NEVER invent a random unrelated story.\n"
+        "2. WEAVE IN PRACTICED TARGETS: Naturally weave in AT LEAST 3-5 phrases from `target_phrases` (all of them if <= 5) across the 5-6 sentences, "
+        "plus 1-2 `article_words` ONLY if they fit smoothly.\n"
+        "3. NATURAL 3-PART SPOKEN FLOW:\n"
+        "   - Sentence 1: Casual opener introducing what you read/noticed today.\n"
+        "   - Sentences 2-4: Your real take / practical idea from today's chat, using the practiced collocations cleanly.\n"
+        "   - Final sentence: A relaxed wrap-up or natural question you'd actually ask a friend.\n"
+        f"4. SIMPLE EVERYDAY WORDS: Keep ALL non-target words simple everyday {word_tier} spoken American English — ZERO stiff written idioms or academic jargon!\n"
+        "5. CRITICAL 25-30 SECOND LENGTH TARGET: The combined `full_text` MUST be 68-96 English words (360-580 characters total, strictly <= 600 chars) "
+        "so it reads aloud in ~25-30 seconds and fits cleanly inside pronunciation assessment.\n"
+        "6. For each sentence, provide `en`, `zh` (concise Chinese cue for blind evening retell), and `highlight` "
+        "(exact substring from `en` showing the practiced target phrase in that sentence, or empty string).\n"
+        "7. Output ONLY a valid JSON object."
     )
-    prompt = f"""Task: generate_evening_speaking_script (schema_version=1)
+    prompt = f"""Task: generate_evening_speaking_script (schema_version=2)
 Today's topic: {json.dumps(topic_title, ensure_ascii=False)}
-Target collocations/patterns to weave in: {json.dumps(target_phrases, ensure_ascii=False)}
-Learner's own practiced sentences today (for vibe/context): {json.dumps(mastered_sentences[:5], ensure_ascii=False)}
-Optional article words (weave in ONLY if effortless & short): {json.dumps(art_words, ensure_ascii=False)}
+<today_article_context>
+{json.dumps((reading_excerpt or topic_title)[:650], ensure_ascii=False)}
+</today_article_context>
+<learner_real_opinions_from_chat>
+{json.dumps(chat_points, ensure_ascii=False)}
+</learner_real_opinions_from_chat>
+Target collocations/patterns practiced today (weave these in naturally!): {json.dumps(target_phrases, ensure_ascii=False)}
+Learner's Stage-2 practiced sentences (for reference): {json.dumps(mastered_sentences[:5], ensure_ascii=False)}
+Optional article words (weave 1-2 ONLY if natural): {json.dumps(art_words, ensure_ascii=False)}
 
 Return ONLY this JSON object:
 {{
-  "title_zh": "今晚开口练：简短中文标题（12字以内）",
-  "context_zh": "一句话说明这段口语小故事在讲什么，以及今晚怎么开口练",
+  "title_zh": "今晚 30 秒开口练：简短中文标题（14字以内）",
+  "context_zh": "一句话说明这段 30 秒口语和今天文章/对话的关联，以及怎么遮字练",
   "used_phrases": ["exact collocations woven into the script"],
   "sentences": [
     {{
@@ -3820,7 +3932,7 @@ Return ONLY this JSON object:
         if not d or not isinstance(d.get("sentences"), list) or len(d["sentences"]) < 2:
             return False, "晚间口语短文句子数量不足"
         sents: list[dict[str, str]] = []
-        for idx, s in enumerate(d["sentences"][:5], start=1):
+        for idx, s in enumerate(d["sentences"][:7], start=1):
             if not isinstance(s, dict):
                 continue
             en = str(s.get("en") or "").strip()
@@ -3830,36 +3942,55 @@ Return ONLY this JSON object:
                 continue
             if hl and hl.lower() not in en.lower():
                 hl = ""
-            sents.append({"id": f"es_{idx}", "en": en, "zh": zh[:90], "highlight": hl})
+            sents.append({"id": f"es_{idx}", "en": en, "zh": zh[:100], "highlight": hl})
         if len(sents) < 2:
             return False, "有效英文句子不足"
         full_text = " ".join(s["en"] for s in sents).strip()
-        if len(full_text) > 295:
-            # Trim last sentence if slightly over Azure 300-char TTS cap while keeping >= 3 sentences
-            while len(sents) > 3 and len(" ".join(s["en"] for s in sents)) > 295:
-                sents.pop()
+        while len(sents) > 4 and len(full_text) > 610:
+            sents.pop()
             full_text = " ".join(s["en"] for s in sents).strip()
-        if len(full_text) > 300:
-            return False, f"短文超过 300 字符（当前 {len(full_text)}），请精简成 4 句短口语"
-        used_p = [str(x).strip() for x in (d.get("used_phrases") or target_phrases) if str(x).strip()][:8]
+        if len(full_text) > 640:
+            return False, f"短文过长（当前 {len(full_text)} 字符），请控制在 25–30 秒（约 70–95 词 / 600 字符以内）"
+        wc = count_english_words(full_text)
+        if wc < 28:
+            return False, f"晚间口语短文过短（仅 {wc} 词），请生成约 68–86 词（25–30 秒）的自然口语段落"
+        est_sec = max(10, int(round(wc / 2.75)))
+        # P1-03 fix: ONLY keep `used_phrases` that genuinely appear in `full_text` (or whose highlight matches)!
+        full_low = full_text.lower()
+        cand_phrases = [str(x).strip() for x in (d.get("used_phrases") or []) if str(x).strip()]
+        hl_phrases = [s["highlight"] for s in sents if s.get("highlight")]
+        verified_phrases: list[str] = []
+        seen_vp: set[str] = set()
+        for ph in cand_phrases + hl_phrases:
+            pl = ph.lower()
+            if pl in seen_vp:
+                continue
+            core_toks = [t for t in re.findall(r"[a-z']+", pl) if len(t) >= 2]
+            if pl in full_low or (len(core_toks) >= 2 and all(re.search(rf"\b{re.escape(tk)}\b", full_low) for tk in core_toks[:3])):
+                seen_vp.add(pl)
+                verified_phrases.append(ph)
+                if len(verified_phrases) >= 8:
+                    break
         d.clear()
         d.update(
             {
-                "title_zh": str(d.get("title_zh") or "今晚开口短文").strip()[:40] if isinstance(d, dict) else "今晚开口短文",
+                "schema_v": 2,
+                "title_zh": "今晚 30 秒开口短文",
                 "context_zh": "",
-                "used_phrases": used_p,
+                "used_phrases": verified_phrases,
                 "sentences": sents,
                 "full_text": full_text,
+                "word_count": wc,
+                "est_seconds": est_sec,
             }
         )
         return True, ""
 
-    # Preserve title_zh & context_zh cleanly before clearing
     def _validate_preserve(d: dict[str, Any] | None) -> tuple[bool, str]:
         if not d:
             return False, "空对象"
-        t_zh = str(d.get("title_zh") or "今晚开口练").strip()[:40]
-        c_zh = str(d.get("context_zh") or "把今天练熟的高频搭配串成 4 句大白话，晚上听一遍再遮字说出来。").strip()[:120]
+        t_zh = str(d.get("title_zh") or "今晚 30 秒开口练").strip()[:45]
+        c_zh = str(d.get("context_zh") or "紧贴今天读的文章与对话，把练熟的搭配串成 30 秒大白话，晚上先听再遮字说。").strip()[:140]
         ok, err = _validate(d)
         if not ok:
             return False, err

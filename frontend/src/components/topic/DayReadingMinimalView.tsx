@@ -85,6 +85,9 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
   const [localVocabCache, setLocalVocabCache] = useState<Record<string, DayPackVocabItem>>({});
 
   const contactSentRef = useRef<string | null>(null);
+  const seenSidsRef = useRef<Set<string>>(new Set());
+  const articleBodyRef = useRef<HTMLDivElement | null>(null);
+  const explainReqIdRef = useRef(0);
   const autoPackAttemptedRef = useRef<string | null>(null);
   const unitRef = useRef(unit);
   useEffect(() => {
@@ -127,23 +130,60 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
     };
   }, [audioFocus.stopPlayback]);
 
-  // Record real daytime reading contact once after brief dwell
+  // P1-07 fix: track ONLY sentences actually visible in viewport via IntersectionObserver!
   useEffect(() => {
-    if (!reading?.sentences?.length) return;
-    const key = `${unit.id}:${reading.version}`;
-    if (contactSentRef.current === key) return;
-    const timer = window.setTimeout(() => {
-      contactSentRef.current = key;
-      const sids = reading.sentences.map((s) => s.id);
+    if (!reading?.sentences?.length || !articleBodyRef.current) return;
+    seenSidsRef.current = new Set();
+    const sentSet = new Set<string>();
+    const flushVisible = () => {
+      const pending = Array.from(seenSidsRef.current).filter((id) => !sentSet.has(id));
+      if (pending.length === 0) return;
+      pending.forEach((id) => sentSet.add(id));
       topicsApi
         .recordExposure(unit.id, {
           view: "day_read",
-          source_ids: sids,
+          source_ids: pending,
           source_hash: pack?.source_hash,
         })
         .catch(() => {});
-    }, 1200);
-    return () => window.clearTimeout(timer);
+    };
+
+    let flushTimer: number | null = null;
+    const observer =
+      typeof IntersectionObserver !== "undefined"
+        ? new IntersectionObserver(
+            (entries) => {
+              let added = false;
+              for (const ent of entries) {
+                if (ent.isIntersecting) {
+                  const sid = (ent.target as HTMLElement).dataset.sid;
+                  if (sid && !seenSidsRef.current.has(sid)) {
+                    seenSidsRef.current.add(sid);
+                    added = true;
+                  }
+                }
+              }
+              if (added && flushTimer === null) {
+                flushTimer = window.setTimeout(() => {
+                  flushTimer = null;
+                  flushVisible();
+                }, 1200);
+              }
+            },
+            { threshold: 0.35 }
+          )
+        : null;
+
+    if (observer) {
+      const nodes = articleBodyRef.current.querySelectorAll<HTMLElement>("[data-sid]");
+      nodes.forEach((el) => observer.observe(el));
+    }
+
+    return () => {
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
+      observer?.disconnect();
+      flushVisible();
+    };
   }, [unit.id, reading?.version, pack?.source_hash]);
 
   const paragraphs = useMemo(() => {
@@ -286,6 +326,7 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
   };
 
   const handleOpenPreVocab = (v: DayPackVocabItem, sentText: string) => {
+    explainReqIdRef.current += 1;
     setVocabErr(null);
     setVocabLoading(false);
     setActiveVocab(v);
@@ -326,6 +367,8 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
       return;
     }
 
+    // P1-07 fix: monotonically increasing request token prevents slow word-A response from overwriting word-B!
+    const reqId = ++explainReqIdRef.current;
     setVocabErr(null);
     setActiveVocab({
       sid: sent.id,
@@ -342,12 +385,19 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
         sid: sent.id,
         level: reading?.level || "B1+",
       });
-      setActiveVocab(res.item);
       setLocalVocabCache((prev) => ({ ...prev, [cacheKey]: res.item }));
+      if (explainReqIdRef.current === reqId) {
+        setActiveVocab(res.item);
+        setActiveVocabSentence(sent.text);
+      }
     } catch (err) {
-      setVocabErr(err instanceof Error ? err.message : "暂时无法获取语境释义，请稍后重试。");
+      if (explainReqIdRef.current === reqId) {
+        setVocabErr(err instanceof Error ? err.message : "暂时无法获取语境释义，请稍后重试。");
+      }
     } finally {
-      setVocabLoading(false);
+      if (explainReqIdRef.current === reqId) {
+        setVocabLoading(false);
+      }
     }
   };
 
@@ -791,12 +841,19 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
         </h1>
 
         <div
+          ref={articleBodyRef}
           lang="en"
           className="mt-6 space-y-4 text-[18px] leading-[1.85] text-[#23334a]"
           style={{ fontFamily: 'Georgia, "Times New Roman", serif' }}
         >
           {paragraphs.map(([pNum, sents]) => (
-            <p key={pNum}>{sents.map((s) => renderSentence(s))}</p>
+            <p key={pNum}>
+              {sents.map((s) => (
+                <span key={s.id} data-sid={s.id}>
+                  {renderSentence(s)}
+                </span>
+              ))}
+            </p>
           ))}
         </div>
 

@@ -435,6 +435,7 @@ export interface PublicSettings {
     gemini: boolean;
     openai: boolean;
     azure: boolean;
+    elevenlabs?: boolean;
     groq: boolean;
     siyuan: boolean;
     llm_any: boolean;

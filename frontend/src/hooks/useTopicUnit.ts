@@ -33,20 +33,26 @@ export function useTopicUnit() {
   }, []);
 
   const applyServerUnit = useCallback((next: TopicUnit | null, force = false) => {
-    setConflictUnit(null);
     if (next === null) {
+      setConflictUnit(null);
       loadGenRef.current += 1;
       activeUnitIdRef.current = null;
       setUnit(null);
       return;
     }
+    // P0-03 fix: reject late async responses from an abandoned/previous unit unless explicitly navigating (`force=true`)!
+    if (!force && activeUnitIdRef.current !== null && next.id !== activeUnitIdRef.current) {
+      return;
+    }
+    if (!force && activeUnitIdRef.current === null) {
+      return;
+    }
+    setConflictUnit(null);
     setUnit((prev) => {
-      // Guard against stale/out-of-order responses for the same unit
       if (!force && prev && prev.id === next.id && next.revision < prev.revision) {
         return prev;
       }
-      // If switching to a different unit explicitly, invalidate pending older loads
-      if (!prev || prev.id !== next.id) {
+      if (force && (!prev || prev.id !== next.id)) {
         loadGenRef.current += 1;
         activeUnitIdRef.current = next.id;
       }
@@ -56,7 +62,8 @@ export function useTopicUnit() {
 
   const handleApiError = useCallback((err: unknown, fallback = "操作失败，请重试") => {
     if (err instanceof TopicApiError) {
-      if (err.status === 409 && err.detail.current) {
+      // P0-02 fix: ONLY show multi-window version conflict banner for genuine `VERSION_CONFLICT`!
+      if (err.status === 409 && err.detail.code === "VERSION_CONFLICT" && err.detail.current) {
         setConflictUnit(err.detail.current);
       }
       setError(err.message);

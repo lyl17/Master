@@ -329,13 +329,13 @@ def get_daily_picks(
                     "url": "",
                     "title": art["title_en"],
                     "title_zh": art["title_zh"],
-                    "published_on": local_day,
-                    "date_note": "离线预置精选",
+                    "published_on": None,
+                    "date_note": "离线内置短文",
                     "access": "full",
                     "snippet": art["text"][:220],
                     "word_count": wc,
                     "est_minutes": est,
-                    "target_level": level,
+                    "target_level": art.get("level") or "B1+",
                     "why_zh": "当前处于离线或网络受限状态，已展示内置精选短文。",
                     "source_type": "curated_fallback",
                 }
@@ -373,10 +373,13 @@ def get_daily_picks(
 
         cat_bonus = 0.8 if (cat == "all" and raw.get("category") == "investing") else 0.0
         full_bonus = 0.6 if not raw.get("lazy_fetch") else 0.0
+        # P1-06: gently deprioritize pure link-roundup posts (e.g. "Friday links", "Weekend reading")
+        t_low = str(raw.get("title") or "").lower()
+        roundup_penalty = -1.2 if any(k in t_low for k in ("links", "roundup", "weekend reading", "reading list", "digest")) else 0.0
         # Deterministic daily jitter so each day rotates fresh picks from the pool
         day_hash = int(hashlib.sha256(f"{local_day}|{cid}".encode("utf-8")).hexdigest()[:6], 16) / 16777215.0
         fresh_score = 1.0 if (raw.get("published_on") or "") >= local_day[:7] else 0.3
-        total_score = dur_score + cat_bonus + full_bonus + fresh_score + (day_hash * 0.45) - (abs(est_m - target_mid) * 0.05)
+        total_score = dur_score + cat_bonus + full_bonus + fresh_score + roundup_penalty + (day_hash * 0.45) - (abs(est_m - target_mid) * 0.05)
 
         out_item = {
             "candidate_id": cid,
@@ -387,7 +390,8 @@ def get_daily_picks(
             "title": raw.get("title", ""),
             "published_on": raw.get("published_on"),
             "date_note": raw.get("date_note") or (f"发布于 {raw['published_on']}" if raw.get("published_on") else "近期真实文章"),
-            "access": raw.get("access", "full"),
+            "access": "snippet_only" if raw.get("lazy_fetch") else raw.get("access", "full"),
+            "needs_fetch": bool(raw.get("lazy_fetch")),
             "snippet": (raw.get("snippet") or "")[:220],
             "word_count": wc,
             "est_minutes": est_m,

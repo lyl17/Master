@@ -67,6 +67,8 @@ export interface TopicCapabilities {
   tts_ready: boolean;
   asr_ready: boolean;
   azure_ready: boolean;
+  elevenlabs_ready?: boolean;
+  tts_provider?: string;
   default_voice: string;
   coach_auto_play: boolean;
   external_consent?: {
@@ -91,7 +93,8 @@ export interface DiscoveryCandidate {
   event_on: string | null;
   date_note?: string;
   title: string;
-  access: "full" | "snippet" | "unavailable";
+  access: "full" | "snippet" | "snippet_only" | "unavailable";
+  needs_fetch?: boolean;
   snippet: string;
   why_zh: string;
   est_minutes?: number;
@@ -127,7 +130,8 @@ export interface LinkPreviewResponse {
   title: string;
   publisher: string;
   published_on: string | null;
-  access: "full" | "snippet" | "unavailable";
+  access: "full" | "snippet" | "snippet_only" | "unavailable";
+  needs_fetch?: boolean;
   paragraphs: string[];
   text: string;
   snippet: string;
@@ -213,7 +217,8 @@ export interface DailyPickItem {
   title_zh?: string;
   published_on: string | null;
   date_note: string;
-  access: "full" | "snippet" | "unavailable";
+  access: "full" | "snippet" | "snippet_only" | "unavailable";
+  needs_fetch?: boolean;
   snippet: string;
   word_count: number;
   est_minutes: number;
@@ -331,6 +336,11 @@ export interface DailySummary {
   opening_scene_zh?: string;
   opening_line?: string;
   chat_locked?: boolean;
+  has_evening_script?: boolean;
+  evening_title_zh?: string;
+  evening_est_seconds?: number;
+  practice_targets_count?: number;
+  has_pending_transfer?: boolean;
 }
 
 export interface TurnScaffoldChunk {
@@ -673,6 +683,7 @@ export interface PracticeStage1Item {
   explanation_zh?: string;
   user_input?: string;
   passed?: boolean;
+  last_passed?: boolean;
   attempts?: number;
   feedback?: PracticeStage1Feedback | null;
 }
@@ -694,9 +705,21 @@ export interface PracticeStage2Item {
   helper_words?: { word: string; zh: string }[];
   model_example?: string;
   user_input?: string;
+  clean_sentence?: string;
   passed?: boolean;
+  last_passed?: boolean;
+  seen_hint?: boolean;
+  seen_model?: boolean;
   attempts?: number;
   feedback?: PracticeStage2Feedback | null;
+}
+
+export interface SpeechWordTiming {
+  word: string;
+  start_ms: number;
+  end_ms: number;
+  char_start: number;
+  char_end: number;
 }
 
 export interface EveningScriptSentence {
@@ -707,16 +730,24 @@ export interface EveningScriptSentence {
 }
 
 export interface EveningSpeakingScript {
+  schema_v?: number;
   title_zh: string;
   context_zh: string;
   used_phrases: string[];
   sentences: EveningScriptSentence[];
   full_text: string;
+  word_count?: number;
+  est_seconds?: number;
+  source_chat_turns?: number;
   generated_at?: string;
 }
 
 export interface TargetedPracticeData {
   schema_v: number;
+  pack_id?: string;
+  pack_version?: number;
+  no_mistakes?: boolean;
+  chat_turn_count?: number;
   generated_at?: string;
   targets: PracticeTarget[];
   stage1_items: PracticeStage1Item[];

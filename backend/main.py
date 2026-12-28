@@ -46,7 +46,7 @@ from backend.core.study_guide import (
     generate_ai_reading_guide,
 )
 from backend.db import storage
-from backend.plugins import article_search, azure_eval, azure_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
+from backend.plugins import article_search, azure_eval, azure_tts, elevenlabs_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
 from backend.topics import service as topic_service
 from backend.topics.router import router as topics_router
 
@@ -1781,6 +1781,23 @@ def test_connection(body: TestConnectionRequest) -> dict[str, Any]:
         )
     if p == "search":
         return article_search.test_search_connection(settings)
+    if p == "elevenlabs":
+        res = elevenlabs_tts.synthesize_speech(
+            text="Earlier today I read an interesting story, and I wanted to share my quick take with you.",
+            api_key=settings.get("elevenlabs_api_key", ""),
+            output_dir=storage.AUDIO_DIR,
+            voice_id=settings.get("elevenlabs_voice_id") or elevenlabs_tts.DEFAULT_VOICE_ID,
+            model_id=settings.get("elevenlabs_model_id") or elevenlabs_tts.DEFAULT_MODEL_ID,
+            rate=1.0,
+        )
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "message": f"ElevenLabs 美音试听合成成功（{res['model_id']}，{res['duration_sec']}s，词级时间戳 {len(res.get('word_timings') or [])} 词）",
+                "audio_url": f"/api/audio/{res['filename']}",
+                "voice": res["voice"],
+            }
+        return {"ok": False, "message": res.get("message", "ElevenLabs 合成失败")}
     if p == "tts_sentence":
         voice = settings.get("tts_voice") or azure_tts.DEFAULT_VOICE
         res = azure_tts.synthesize_sentence(

@@ -108,16 +108,18 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     if (view === "chat") setDailySubTab("chat");
   }, [view]);
 
-  // Unified Daily Workspace resolver: NEVER dumps user onto obsolete V2.1 TopicSummaryView ("done")!
+  // Unified Daily Workspace resolver: explicit nav always wins; supports transfer & evening script return!
   const resolveDailyTarget = (
     loaded: TopicUnit,
-    preferred?: TopicStage | null
+    preferred?: TopicStage | null,
+    focusId?: string | null
   ): { view: TopicStage | "home"; subTab: "chat" | "practice" | "evening" } => {
     const hasReading = Boolean(loaded.snapshot.reading);
     const learnerCount = (loaded.snapshot.chat.turns || []).filter(
       (t) => t.role === "learner" && !t.excluded
     ).length;
     const hasEvening = Boolean(loaded.snapshot.practice?.evening_script?.sentences?.length);
+    const hasPendingTransfer = (loaded.snapshot.transfers || []).some((tr) => Boolean(tr.question) && !tr.feedback);
     const h = new Date().getHours();
     const isNight = h >= 18 || h < 6;
 
@@ -127,14 +129,20 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     if (preferred === "chat") {
       return { view: "chat", subTab: "chat" };
     }
-    if (preferred === "review" || preferred === "transfer" || preferred === "drill") {
-      if (learnerCount > 0) {
+    if (preferred === "transfer") {
+      return { view: "review", subTab: "evening" };
+    }
+    if (preferred === "review" || preferred === "drill") {
+      if (focusId === "evening_full" || focusId?.startsWith("es_") || hasPendingTransfer) {
+        return { view: "review", subTab: "evening" };
+      }
+      if (learnerCount > 0 || hasEvening) {
         return { view: "review", subTab: isNight && hasEvening ? "evening" : "practice" };
       }
       return { view: hasReading ? "reading" : "chat", subTab: "chat" };
     }
     // Opening an existing/finished unit (from 记录 or cold refresh): always land cleanly inside the 4-tab workspace!
-    if (hasEvening && isNight) {
+    if (hasPendingTransfer || (hasEvening && isNight)) {
       return { view: "review", subTab: "evening" };
     }
     if (learnerCount > 0 && (loaded.stage === "done" || Boolean(loaded.snapshot.practice?.targets?.length))) {
@@ -219,6 +227,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     if (homeResetTick !== prevHomeTickRef.current) {
       prevHomeTickRef.current = homeResetTick;
       audioFocus.stopPlayback();
+      applyServerUnit(null);
       setView("home");
       void refreshRecent();
     }
@@ -270,7 +279,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
       setError(null);
       try {
         const readyUnit = await ensureUnitForSpeakTarget(target);
-        applyServerUnit(readyUnit);
+        applyServerUnit(readyUnit, true);
         setView("chat");
         void refreshRecent();
 
@@ -369,7 +378,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
       const loaded = await loadUnit(initialUnitId);
       if (loaded) {
         if (!fullMode) {
-          const resolved = resolveDailyTarget(loaded, initialView || undefined);
+          const resolved = resolveDailyTarget(loaded, initialView || undefined, initialFocusId);
           setView(resolved.view);
           setDailySubTab(resolved.subTab);
         } else {
@@ -559,7 +568,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
   const handleUnitReady = (u: TopicUnit) => {
     audioFocus.stopPlayback();
     setDoneNotice(null);
-    applyServerUnit(u);
+    applyServerUnit(u, true);
     setView(u.stage === "draft" ? "reading" : u.stage);
     void refreshRecent();
     window.scrollTo(0, 0);
@@ -655,27 +664,50 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     setError(null);
     try {
       const readyUnit = await ensureUnitForSpeakTarget(target);
-      applyServerUnit(readyUnit);
+      applyServerUnit(readyUnit, true);
+      setDailySubTab("chat");
       setView("chat");
 
-      const firstCoachId =
-        (readyUnit.snapshot.chat.turns || []).find((t) => t.role === "coach")?.id || "";
+      const allTurns = readyUnit.snapshot.chat.turns || [];
+      const lastTurn = allTurns[allTurns.length - 1];
+      // P0-02 fix: NEVER send to the FIRST coach turn! Always target the LATEST unanswered coach turn!
+      let targetUnit = readyUnit;
+      if (lastTurn && lastTurn.role === "learner" && !lastTurn.excluded) {
+        // Recover cleanly if previous session left an unanswered learner turn
+        targetUnit = await topicsApi.createQuestion(
+          readyUnit.id,
+          lastTurn.id,
+          readyUnit.revision,
+          `daily-recover-q-${readyUnit.id}-${lastTurn.id}`,
+          "mixed",
+          false,
+          { dailyMode: true }
+        );
+        applyServerUnit(targetUnit);
+      }
+      const latestCoachId =
+        [...(targetUnit.snapshot.chat.turns || [])].reverse().find((t) => t.role === "coach")?.id || "";
       const turnRes = await topicsApi.createTurn(
-        readyUnit.id,
-        { question_id: firstCoachId, text: firstText.trim() },
-        readyUnit.revision,
-        `daily-first-text-${readyUnit.id}-${Date.now()}`
+        targetUnit.id,
+        { question_id: latestCoachId, text: firstText.trim() },
+        targetUnit.revision,
+        `daily-first-text-${targetUnit.id}-${Date.now()}`
       );
       const afterTurn = turnRes.unit;
       applyServerUnit(afterTurn);
       const latestLearnerId =
         [...(afterTurn.snapshot.chat.turns || [])].reverse().find((t) => t.role === "learner")?.id || null;
 
+      // Also kick off background micro-polish on this turn just like regular chat!
+      if (latestLearnerId) {
+        topicsApi.polishTurn(afterTurn.id, latestLearnerId).catch(() => {});
+      }
+
       const nextUnit = await topicsApi.createQuestion(
         afterTurn.id,
         latestLearnerId,
         afterTurn.revision,
-        `daily-first-q-${afterTurn.id}`,
+        `daily-first-q-${afterTurn.id}-${latestLearnerId || "0"}`,
         "mixed",
         false,
         { dailyMode: true }
@@ -901,6 +933,10 @@ export const TopicPage: React.FC<TopicPageProps> = ({
             setView("reading");
           }}
           onOpenArticleUnit={(id) => void openUnit(id, "reading")}
+          onOpenEveningUnit={(id) => {
+            setReviewFocusId("evening_full");
+            void openUnit(id, "review");
+          }}
           onStartCuratedArticle={(art) => void handleStartCuratedArticle(art)}
           onResumeUnit={(id, v) => void openUnit(id, v)}
           onStartSpeakGesture={handleHomeStartSpeakGesture}
@@ -943,10 +979,11 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                 type="button"
                 onClick={() => {
                   audioFocus.stopPlayback();
+                  applyServerUnit(null);
                   setView("home");
                   void refreshRecent();
                 }}
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-sky-700"
+                className="hidden min-h-[34px] shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-sky-700 sm:inline-flex"
               >
                 <ChevronLeft className="h-4 w-4" />
                 今天
@@ -961,27 +998,29 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                 <button
                   type="button"
                   onClick={() => goTab("reading")}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
                     activeTab === "reading"
                       ? "bg-sky-600 text-white shadow-xs"
                       : "text-slate-600 hover:bg-slate-100"
                   }`}
                 >
                   <BookOpen className="h-3.5 w-3.5" />
-                  1. 阅读
+                  <span className="sm:hidden">阅读</span>
+                  <span className="hidden sm:inline">1. 阅读</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => goTab("chat")}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
                   activeTab === "chat"
                     ? "bg-sky-600 text-white shadow-xs"
                     : "text-slate-600 hover:bg-slate-100"
                 }`}
               >
                 <MessageSquare className="h-3.5 w-3.5" />
-                {hasReading ? "2. 对话" : "1. 对话"}
+                <span className="sm:hidden">对话</span>
+                <span className="hidden sm:inline">{hasReading ? "2. 对话" : "1. 对话"}</span>
                 {lCount > 0 && (
                   <span
                     className={`rounded-md px-1.5 py-0 text-[10px] ${
@@ -997,28 +1036,30 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                 disabled={lCount === 0}
                 onClick={() => goTab("practice")}
                 title={lCount === 0 ? "先在对话里发至少 1 句话，再做针对性错点巩固" : "基于刚才对话的错点做阶梯巩固"}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 sm:px-3 ${
                   activeTab === "practice"
                     ? "bg-sky-600 text-white shadow-xs"
                     : "text-slate-600 hover:bg-slate-100"
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                {hasReading ? "3. 错点巩固" : "2. 错点巩固"}
+                <span className="sm:hidden">巩固</span>
+                <span className="hidden sm:inline">{hasReading ? "3. 错点巩固" : "2. 错点巩固"}</span>
               </button>
               <button
                 type="button"
                 disabled={lCount === 0}
                 onClick={() => goTab("evening")}
                 title={lCount === 0 ? "先聊几句，再把高频搭配串成晚间口语短文" : "把今天练熟的搭配串成 4 句大白话，晚上开口练"}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 sm:px-3 ${
                   activeTab === "evening"
                     ? "bg-sky-600 text-white shadow-xs"
                     : "text-slate-600 hover:bg-slate-100"
                 }`}
               >
                 <Moon className="h-3.5 w-3.5" />
-                {hasReading ? "4. 晚间短文" : "3. 晚间短文"}
+                <span className="sm:hidden">晚练</span>
+                <span className="hidden sm:inline">{hasReading ? "4. 晚间短文" : "3. 晚间短文"}</span>
               </button>
             </nav>
           </div>

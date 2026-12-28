@@ -18,6 +18,7 @@ import type {
   PracticeStage1Item,
   PracticeStage2Feedback,
   PracticeStage2Item,
+  SpeechWordTiming,
   TargetedPracticeData,
   TopicPreferences,
   TopicSkill,
@@ -485,19 +486,19 @@ export const topicsApi = {
       { method: "POST" }
     ),
 
-  startPractice: (unitId: string, force = false) =>
+  startPractice: (unitId: string, force = false, reset = false) =>
     topicReq<{ ok: boolean; cached: boolean; practice: TargetedPracticeData; unit: TopicUnit }>(
       `/api/topics/${encodeURIComponent(unitId)}/practice/start`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ force, timezone: getLocalTimezone() }),
+        body: JSON.stringify({ force, reset, timezone: getLocalTimezone() }),
       }
     ),
 
   generateMorePractice: (
     unitId: string,
-    body: { stage: "stage1" | "stage2"; target_id?: string; count?: number }
+    body: { stage: "stage1" | "stage2"; target_id?: string; count?: number; pack_id?: string; pack_version?: number }
   ) =>
     topicReq<{
       ok: boolean;
@@ -512,7 +513,16 @@ export const topicsApi = {
 
   checkPracticeItem: (
     unitId: string,
-    body: { stage: "stage1" | "stage2"; item_id: string; answer: string }
+    body: {
+      stage: "stage1" | "stage2";
+      item_id: string;
+      answer: string;
+      pack_id?: string;
+      pack_version?: number;
+      attempt_id?: string;
+      seen_hint?: boolean;
+      seen_model?: boolean;
+    }
   ) =>
     topicReq<{
       ok: boolean;
@@ -527,7 +537,7 @@ export const topicsApi = {
       body: JSON.stringify({ ...body, timezone: getLocalTimezone() }),
     }),
 
-  generateEveningScript: (unitId: string, force = false) =>
+  generateEveningScript: (unitId: string, force = false, packId?: string) =>
     topicReq<{
       ok: boolean;
       cached: boolean;
@@ -537,7 +547,7 @@ export const topicsApi = {
     }>(`/api/topics/${encodeURIComponent(unitId)}/practice/evening-script`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ force, timezone: getLocalTimezone() }),
+      body: JSON.stringify({ force, ...(packId ? { pack_id: packId } : {}), timezone: getLocalTimezone() }),
     }),
 
   patchTurn: (
@@ -611,6 +621,7 @@ export const topicsApi = {
   ) =>
     topicReq<{
       ok: boolean;
+      provider?: string;
       audio_id: string;
       audio_url: string;
       voice: string;
@@ -618,6 +629,7 @@ export const topicsApi = {
       cached: boolean;
       duration_sec: number;
       text: string;
+      word_timings?: SpeechWordTiming[];
     }>(`/api/topics/${encodeURIComponent(unitId)}/speech`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

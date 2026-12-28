@@ -7,9 +7,11 @@ import {
   Keyboard,
   Loader2,
   Mic,
+  Moon,
   Newspaper,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
   X,
@@ -50,6 +52,7 @@ interface TodayCardProps {
   busy: boolean;
   onUnitReady: (unit: TopicUnit) => void;
   onOpenArticleUnit: (unitId: string) => void;
+  onOpenEveningUnit?: (unitId: string) => void;
   onStartCuratedArticle: (article: DailyCuratedArticle) => void;
   onResumeUnit: (unitId: string, preferredView?: "chat" | "review" | "reading") => void;
   onStartSpeakGesture: (target: FrozenSpeakTarget) => void;
@@ -133,6 +136,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
   busy,
   onUnitReady,
   onOpenArticleUnit,
+  onOpenEveningUnit,
   onStartCuratedArticle,
   onResumeUnit,
   onStartSpeakGesture,
@@ -270,9 +274,11 @@ export const TodayCard: React.FC<TodayCardProps> = ({
   const [busuuPhrase, setBusuuPhrase] = useState("");
   const [customBusuuTarget, setCustomBusuuTarget] = useState<FrozenSpeakTarget | null>(null);
 
-  // Fallback text input for evening speaking
+  // Fallback text input for evening speaking + IME guard + collapsible filter panel
   const [typingOpen, setTypingOpen] = useState(false);
   const [firstText, setFirstText] = useState("");
+  const [composing, setComposing] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
 
   // Priority resume items from server summaries
   const pendingDraftUnit = useMemo(
@@ -324,6 +330,17 @@ export const TodayCard: React.FC<TodayCardProps> = ({
       null,
     [todayArticleUnit, recentUnits]
   );
+
+  // P1-01: Surface ready 30s evening speaking script directly on the evening homepage!
+  const eveningScriptUnit = useMemo(
+    () =>
+      recentUnits.find(
+        (u) => !u.archived_at && u.daily_summary?.has_evening_script
+      ) || null,
+    [recentUnits]
+  );
+
+  const rangeLabel = minMinutes === maxMinutes ? `${minMinutes} 分钟` : `${minMinutes}–${maxMinutes} 分钟`;
 
   const currentOpening = openings[openingIdx % Math.max(1, openings.length)] || {
     opening_id: "open_dentist_v1",
@@ -379,7 +396,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
     setDiscoverErr(null);
     setDiscoverLabel(
       kind === "topic"
-        ? `正在按 ${level} / ${minMinutes}–${maxMinutes} 分钟写文…`
+        ? `正在按 ${level} / ${rangeLabel} 写文…`
         : kind === "search"
         ? `正在抓取并整理…`
         : "正在整理正文…"
@@ -695,8 +712,10 @@ export const TodayCard: React.FC<TodayCardProps> = ({
               rows={2}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onCompositionStart={() => setComposing(true)}
+              onCompositionEnd={() => setComposing(false)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && query.trim() && !anyBusy) {
+                if (e.key === "Enter" && !e.shiftKey && !composing && query.trim() && !anyBusy) {
                   e.preventDefault();
                   void handleSmartDiscover("auto");
                 }
@@ -705,100 +724,119 @@ export const TodayCard: React.FC<TodayCardProps> = ({
               className="studio-input mt-4 w-full px-4 py-3 text-sm leading-relaxed"
             />
 
-            {/* Reading Time Range (Quick Presets + Draggable Dual-Thumb Slider) + CEFR Level */}
-            <div className="mt-4 space-y-3 rounded-xl bg-slate-50/85 p-3.5 ring-1 ring-slate-200/70">
+            {/* P2-01: Collapsible Reading Time & CEFR Level chip (keeps first article visible above the fold) */}
+            <div className="mt-3 rounded-xl bg-slate-50/85 px-3.5 py-2.5 ring-1 ring-slate-200/70">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-medium text-slate-600">阅读时长</span>
-                  {QUICK_DURATION_PRESETS.map((p) => {
-                    const active = minMinutes === p.min && maxMinutes === p.max;
-                    return (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-md bg-slate-900 px-2 py-0.5 text-[11px] font-semibold text-white">
+                    {level}
+                  </span>
+                  <span className="font-mono text-xs font-semibold text-sky-700 tabular-nums">
+                    {rangeLabel} · 约 {estWordsLo}–{estWordsHi} 词
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={anyBusy}
+                  onClick={() => setFilterOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200 hover:text-sky-700"
+                >
+                  <SlidersHorizontal className="h-3 w-3" />
+                  {filterOpen ? "收起筛选" : "调整难度与时长"}
+                </button>
+              </div>
+
+              {filterOpen && (
+                <div className="mt-3 space-y-3 border-t border-slate-200/70 pt-3">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="font-medium text-slate-600">阅读时长</span>
+                    {QUICK_DURATION_PRESETS.map((p) => {
+                      const active = minMinutes === p.min && maxMinutes === p.max;
+                      return (
+                        <button
+                          key={p.label}
+                          type="button"
+                          disabled={anyBusy}
+                          onClick={() => handleSetRange(p.min, p.max)}
+                          className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                            active
+                              ? "bg-sky-600 text-white shadow-xs"
+                              : "bg-white text-slate-600 ring-1 ring-slate-200 hover:text-slate-900"
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Dual-thumb draggable range slider (1–15 min) */}
+                  <div className="relative flex h-6 items-center px-1">
+                    <div className="relative h-1.5 w-full rounded-full bg-slate-200">
+                      <div
+                        className="absolute h-full rounded-full bg-sky-500"
+                        style={{ left: `${leftPct}%`, width: `${Math.max(2, rightPct - leftPct)}%` }}
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="最短阅读分钟数"
+                      min={SLIDER_MIN}
+                      max={SLIDER_MAX}
+                      step={1}
+                      value={minMinutes}
+                      disabled={anyBusy}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        handleSetRange(Math.min(val, maxMinutes), maxMinutes);
+                      }}
+                      className="dual-range-input absolute inset-x-0 w-full"
+                      style={{ zIndex: minMinutes > SLIDER_MAX - 2 ? 4 : 3 }}
+                    />
+                    <input
+                      type="range"
+                      aria-label="最长阅读分钟数"
+                      min={SLIDER_MIN}
+                      max={SLIDER_MAX}
+                      step={1}
+                      value={maxMinutes}
+                      disabled={anyBusy}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        handleSetRange(minMinutes, Math.max(val, minMinutes));
+                      }}
+                      className="dual-range-input absolute inset-x-0 w-full"
+                      style={{ zIndex: 4 }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between px-1 text-[10px] text-slate-400">
+                    <span>1 分钟</span>
+                    <span>5 分钟</span>
+                    <span>10 分钟</span>
+                    <span>15 分钟</span>
+                  </div>
+
+                  {/* CEFR Level selector (A1–C2) */}
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2.5 text-xs">
+                    <span className="mr-1 font-medium text-slate-600">阅读难度</span>
+                    {CEFR_LEVELS.map((lv) => (
                       <button
-                        key={p.label}
+                        key={lv}
                         type="button"
                         disabled={anyBusy}
-                        onClick={() => handleSetRange(p.min, p.max)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                          active
-                            ? "bg-sky-600 text-white shadow-xs"
+                        onClick={() => handleSetLevel(lv)}
+                        className={`min-w-[36px] rounded-lg px-2 py-1 text-xs font-semibold transition ${
+                          level === lv
+                            ? "bg-slate-900 text-white"
                             : "bg-white text-slate-600 ring-1 ring-slate-200 hover:text-slate-900"
                         }`}
                       >
-                        {p.label}
+                        {lv}
                       </button>
-                    );
-                  })}
+                    ))}
+                  </div>
                 </div>
-                <span className="font-mono text-xs font-semibold text-sky-700 tabular-nums">
-                  {minMinutes === maxMinutes ? `${minMinutes} 分钟` : `${minMinutes}–${maxMinutes} 分钟`} · 约 {estWordsLo}–{estWordsHi} 词
-                </span>
-              </div>
-
-              {/* Dual-thumb draggable range slider (1–15 min) */}
-              <div className="relative flex h-6 items-center px-1">
-                <div className="relative h-1.5 w-full rounded-full bg-slate-200">
-                  <div
-                    className="absolute h-full rounded-full bg-sky-500"
-                    style={{ left: `${leftPct}%`, width: `${Math.max(2, rightPct - leftPct)}%` }}
-                  />
-                </div>
-                <input
-                  type="range"
-                  aria-label="最短阅读分钟数"
-                  min={SLIDER_MIN}
-                  max={SLIDER_MAX}
-                  step={1}
-                  value={minMinutes}
-                  disabled={anyBusy}
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    handleSetRange(Math.min(val, maxMinutes), maxMinutes);
-                  }}
-                  className="dual-range-input absolute inset-x-0 w-full"
-                  style={{ zIndex: minMinutes > SLIDER_MAX - 2 ? 4 : 3 }}
-                />
-                <input
-                  type="range"
-                  aria-label="最长阅读分钟数"
-                  min={SLIDER_MIN}
-                  max={SLIDER_MAX}
-                  step={1}
-                  value={maxMinutes}
-                  disabled={anyBusy}
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    handleSetRange(minMinutes, Math.max(val, minMinutes));
-                  }}
-                  className="dual-range-input absolute inset-x-0 w-full"
-                  style={{ zIndex: 4 }}
-                />
-              </div>
-              <div className="flex items-center justify-between px-1 text-[10px] text-slate-400">
-                <span>1 分钟</span>
-                <span>5 分钟</span>
-                <span>10 分钟</span>
-                <span>15 分钟</span>
-              </div>
-
-              {/* CEFR Level selector (A1–C2) */}
-              <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2.5 text-xs">
-                <span className="mr-1 font-medium text-slate-600">阅读难度</span>
-                {CEFR_LEVELS.map((lv) => (
-                  <button
-                    key={lv}
-                    type="button"
-                    disabled={anyBusy}
-                    onClick={() => handleSetLevel(lv)}
-                    className={`min-w-[36px] rounded-lg px-2 py-1 text-xs font-semibold transition ${
-                      level === lv
-                        ? "bg-slate-900 text-white"
-                        : "bg-white text-slate-600 ring-1 ring-slate-200 hover:text-slate-900"
-                    }`}
-                  >
-                    {lv}
-                  </button>
-                ))}
-              </div>
+              )}
             </div>
 
             {discoverErr && (
@@ -1026,10 +1064,14 @@ export const TodayCard: React.FC<TodayCardProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
                 <div>
                   <h2 className="text-sm font-bold text-slate-900">
-                    今日真实精选 · {dailyPicks?.local_day || todayIso}
+                    {dailyPicks?.offline_fallback
+                      ? "内置精选短文（离线模式）"
+                      : `今日真实精选 · ${dailyPicks?.local_day || todayIso}`}
                   </h2>
                   <p className="mt-0.5 text-[11px] text-slate-500">
-                    按当天日期从价值投资、商业宏观与科技专栏自动更新，点击后按 {level} 与 {minMinutes}–{maxMinutes} 分钟整理
+                    {dailyPicks?.offline_fallback
+                      ? "当前未拉取到外部 RSS，先用内置短文练习；点击后按你的难度整理"
+                      : `按当天日期从价值投资、商业宏观与科技专栏自动更新，点击后按 ${level} 与 ${rangeLabel} 整理`}
                   </p>
                 </div>
                 <button
@@ -1093,7 +1135,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                           </span>
                           <span className="font-medium text-slate-600">{item.publisher}</span>
                           <span className="ml-auto font-mono text-slate-400">
-                            约 {item.est_minutes} 分钟
+                            {item.needs_fetch ? "待读取正文" : `约 ${item.est_minutes} 分钟`}
                           </span>
                         </div>
 
@@ -1153,7 +1195,37 @@ export const TodayCard: React.FC<TodayCardProps> = ({
 
       {/* ==================== MODE B & C: EVENING INSTANT SPEAKING ==================== */}
       {periodTab === "evening" && (
-        <article className="studio-card mx-auto max-w-[560px] p-6 sm:p-9">
+        <div className="mx-auto max-w-[560px] space-y-4">
+          {/* P1-01: Direct entry to today's 30s evening speaking script */}
+          {eveningScriptUnit && onOpenEveningUnit && !recordingOrReq && (
+            <div className="studio-card flex flex-wrap items-center justify-between gap-3 border-sky-200 bg-sky-50/55 px-5 py-4">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-700">
+                  <Moon className="h-3.5 w-3.5" />
+                  已准备好今日专属 30 秒口语短文
+                  {eveningScriptUnit.daily_summary?.evening_est_seconds ? (
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-sky-700 ring-1 ring-sky-200">
+                      约 {eveningScriptUnit.daily_summary.evening_est_seconds} 秒
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-1 truncate text-sm font-bold text-slate-900">
+                  {eveningScriptUnit.daily_summary?.evening_title_zh || eveningScriptUnit.title}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={anyBusy}
+                onClick={() => onOpenEveningUnit(eveningScriptUnit.id)}
+                className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white shadow-xs hover:bg-sky-700"
+              >
+                练今天的 30 秒短文
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          <article className="studio-card p-6 sm:p-9">
           {busuuOpen ? (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
@@ -1233,8 +1305,10 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                     rows={2}
                     value={firstText}
                     onChange={(e) => setFirstText(e.target.value)}
+                    onCompositionStart={() => setComposing(true)}
+                    onCompositionEnd={() => setComposing(false)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey && firstText.trim()) {
+                      if (e.key === "Enter" && !e.shiftKey && !composing && firstText.trim()) {
                         e.preventDefault();
                         onStartSpeakWithText(activeSpeakTarget, firstText.trim());
                       }
@@ -1344,6 +1418,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
             </div>
           )}
         </article>
+        </div>
       )}
     </section>
   );

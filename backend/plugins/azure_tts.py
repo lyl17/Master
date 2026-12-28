@@ -58,6 +58,7 @@ def synthesize_sentence(
     output_dir: Path,
     voice: str = DEFAULT_VOICE,
     rate: float = 1.0,
+    max_chars: int = MAX_SENTENCE_CHARS,
 ) -> dict[str, Any]:
     """
     Synthesize a complete General American English sentence (up to 300 chars, NO truncation,
@@ -79,12 +80,12 @@ def synthesize_sentence(
             "retryable": False,
             "message": "待合成的英文句子不能为空。",
         }
-    if len(clean) > MAX_SENTENCE_CHARS:
+    if len(clean) > max_chars:
         return {
             "ok": False,
             "code": "TEXT_TOO_LONG",
             "retryable": False,
-            "message": f"单句合成上限为 {MAX_SENTENCE_CHARS} 字符（当前 {len(clean)} 字符），请先分句后再合成。",
+            "message": f"单句合成上限为 {max_chars} 字符（当前 {len(clean)} 字符），请先分句后再合成。",
         }
 
     req_voice = (voice or DEFAULT_VOICE).strip()

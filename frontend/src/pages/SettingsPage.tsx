@@ -75,7 +75,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
     }
   };
 
-  const handleTest = async (provider: "gemini" | "openai" | "azure" | "groq" | "siyuan" | "search" | "tts_sentence") => {
+  const handleTest = async (
+    provider: "gemini" | "openai" | "azure" | "elevenlabs" | "groq" | "siyuan" | "search" | "tts_sentence"
+  ) => {
     setTesting(provider);
     setSaveError(null);
     try {
@@ -86,7 +88,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       if (provider === "siyuan" && res.notebooks) {
         setNotebooks(res.notebooks);
       }
-      if (provider === "tts_sentence" && res.ok && res.audio_url) {
+      if ((provider === "tts_sentence" || provider === "elevenlabs") && res.ok && res.audio_url) {
         const audio = new Audio(res.audio_url);
         audio.play().catch(() => {});
       }
@@ -549,34 +551,129 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
         {renderTestMsg("search")}
       </div>
 
-      {/* Master V2: General American Sentence TTS & Conversation Playback */}
+      {/* Master V2: ElevenLabs & Azure General American TTS */}
       <div className="studio-card p-4 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-start gap-2.5">
-            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
               <Volume2 className="h-4 w-4" />
             </div>
             <div>
-              <h3 className="text-sm font-semibold text-slate-900">主题对话与美音整句示范</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">美音合成引擎（ElevenLabs / Azure）</h3>
+                {renderBadge(settings?.configured.elevenlabs)}
+              </div>
               <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                复用 Azure Speech 合成 16kHz 标准 WAV 整句示范（支持完整句不截断），可先试听再选用音色。
+                配置 ElevenLabs 后，晚间 30 秒口语短文与聊天示范将自动用真人感美音合成，并自带逐词时间戳同步高亮（支持填入你自己的克隆音色 Voice ID）。未配置或超时时自动回退 Azure Speech。
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            disabled={testing === "tts_sentence"}
-            onClick={() => handleTest("tts_sentence")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-700"
-          >
-            {testing === "tts_sentence" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
-            试听当前音色
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={testing === "elevenlabs"}
+              onClick={() => handleTest("elevenlabs")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50"
+            >
+              {testing === "elevenlabs" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
+              试听 ElevenLabs
+            </button>
+            <button
+              type="button"
+              disabled={testing === "tts_sentence"}
+              onClick={() => handleTest("tts_sentence")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-700 disabled:opacity-50"
+            >
+              {testing === "tts_sentence" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
+              试听 Azure
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs text-slate-600">General American 示范音色</label>
+            <label className="mb-1 block text-xs text-slate-600">美音合成优先策略</label>
+            <select
+              value={form.tts_provider ?? "auto"}
+              onChange={(e) => setField("tts_provider", e.target.value)}
+              className="studio-input w-full px-3 py-2 text-xs"
+            >
+              <option value="auto">自动（晚间短文/口语示范优先 ElevenLabs，短句可用 Azure）</option>
+              <option value="elevenlabs">全部优先使用 ElevenLabs</option>
+              <option value="azure">仅使用 Azure Speech</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs text-slate-600">ElevenLabs API Key</label>
+            <input
+              type="password"
+              value={form.elevenlabs_api_key ?? ""}
+              onChange={(e) => setField("elevenlabs_api_key", e.target.value)}
+              placeholder="sk_..."
+              className="studio-input w-full px-3 py-2 font-mono text-xs"
+              autoComplete="off"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs text-slate-600">ElevenLabs 模型</label>
+            <select
+              value={form.elevenlabs_model_id ?? "eleven_flash_v2_5"}
+              onChange={(e) => setField("elevenlabs_model_id", e.target.value)}
+              className="studio-input w-full px-3 py-2 text-xs"
+            >
+              <option value="eleven_flash_v2_5">eleven_flash_v2_5（极速省额度 · 0.5x 消耗，推荐日常）</option>
+              <option value="eleven_multilingual_v2">eleven_multilingual_v2（语调最自然丰富 · 1x 消耗）</option>
+              <option value="eleven_turbo_v2_5">eleven_turbo_v2_5（平衡低延迟 · 0.5x 消耗）</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs text-slate-600">ElevenLabs 精选美语音色（或下方填自定义 Voice ID）</label>
+            <select
+              value={
+                [
+                  "21m00Tcm4TlvDq8ikWAM",
+                  "EXAVITQu4vr4xnSDxMaL",
+                  "pNInz6obpgDQGcFmaJgB",
+                  "ErXwobaYiN019PkySvjV",
+                  "TxGEqnHWrfWFTfGW9XjX",
+                  "2EiwWnXFnvU5JabPnv8n",
+                ].includes(form.elevenlabs_voice_id ?? "")
+                  ? form.elevenlabs_voice_id
+                  : "__custom__"
+              }
+              onChange={(e) => {
+                if (e.target.value !== "__custom__") setField("elevenlabs_voice_id", e.target.value);
+              }}
+              className="studio-input w-full px-3 py-2 text-xs"
+            >
+              <option value="21m00Tcm4TlvDq8ikWAM">Rachel（自然亲切美音女声 · 默认）</option>
+              <option value="EXAVITQu4vr4xnSDxMaL">Sarah（柔和清晰美音女声）</option>
+              <option value="pNInz6obpgDQGcFmaJgB">Adam（沉稳播客美音男声）</option>
+              <option value="ErXwobaYiN019PkySvjV">Antoni（轻松日常美音男声）</option>
+              <option value="TxGEqnHWrfWFTfGW9XjX">Josh（活力聊天美音男声）</option>
+              <option value="2EiwWnXFnvU5JabPnv8n">Clyde（成熟低沉美音男声）</option>
+              <option value="__custom__">自定义 Voice ID（如个人克隆音色）</option>
+            </select>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="mb-1 block text-xs text-slate-600">
+              ElevenLabs Voice ID（可直接粘贴 ElevenLabs 语音库或你克隆的个人 Voice ID）
+            </label>
+            <input
+              type="text"
+              value={form.elevenlabs_voice_id ?? "21m00Tcm4TlvDq8ikWAM"}
+              onChange={(e) => setField("elevenlabs_voice_id", e.target.value)}
+              placeholder="21m00Tcm4TlvDq8ikWAM"
+              className="studio-input w-full px-3 py-2 font-mono text-xs"
+            />
+          </div>
+
+          <div className="border-t border-slate-100 pt-3">
+            <label className="mb-1 block text-xs text-slate-600">Azure 备用美语音色</label>
             <select
               value={form.tts_voice ?? "en-US-AriaNeural"}
               onChange={(e) => setField("tts_voice", e.target.value)}
@@ -591,17 +688,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
               <option value="en-US-AvaMultilingualNeural">en-US-AvaMultilingualNeural（多语候选 · 请试听）</option>
             </select>
           </div>
-          <div className="flex items-end pb-1">
+          <div className="flex items-end border-t border-slate-100 pb-1 pt-3">
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
               <input
                 type="checkbox"
                 checked={form.coach_auto_play === "1"}
                 onChange={(e) => setField("coach_auto_play", e.target.checked ? "1" : "0")}
               />
-              对话中收到教练追问时自动播报语音（关闭则点击「重播」按需听）
+              完整模式对话收到教练追问时自动播报语音（日常轻量模式默认按需点击「重播」）
             </label>
           </div>
         </div>
+        {renderTestMsg("elevenlabs")}
         {renderTestMsg("tts_sentence")}
       </div>
 
