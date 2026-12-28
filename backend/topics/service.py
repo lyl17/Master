@@ -5050,12 +5050,27 @@ def check_practice_item(unit_id: str, body: PracticeCheckRequest) -> dict[str, A
     finally:
         conn.close()
 
+    settings = storage.get_all_settings()
     if body.stage == "stage1":
-        result = coach.check_stage1_fill_locally(target_item, ans)
-        feedback_payload = result
-        passed = bool(result["passed"])
+        if settings.get("gemini_api_key") or settings.get("openai_api_key"):
+            require_external_consent(settings, "llm", unit_id=unit_id)
+            res = coach.check_stage1_drill_answer(
+                item=target_item,
+                target_form=str(t_obj.get("correct_form") or ""),
+                target_rule_zh=str(t_obj.get("rule_zh") or ""),
+                learner_answer=ans,
+                level=level,
+                settings=settings,
+            )
+            if not res.get("ok"):
+                raise_topic_error(502, "LLM_INVALID_OUTPUT", "AI 分析回答失败，请重试。", retryable=True, unit_id=unit_id)
+            feedback_payload = res["data"]
+            passed = bool(feedback_payload.get("passed"))
+        else:
+            result = coach.check_stage1_fill_locally(target_item, ans)
+            feedback_payload = result
+            passed = bool(result["passed"])
     else:
-        settings = storage.get_all_settings()
         if not (settings.get("gemini_api_key") or settings.get("openai_api_key")):
             raise_topic_error(503, "LLM_UNCONFIGURED", "尚未配置文本模型，无法评判造句。", unit_id=unit_id)
         require_external_consent(settings, "llm", unit_id=unit_id)

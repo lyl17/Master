@@ -14,6 +14,7 @@ import type {
   ReadingVocabItem,
   TopicApiErrorDetail,
   EveningSpeakingScript,
+  PracticeStage1Feedback,
   PracticeStage1Item,
   PracticeStage2Feedback,
   PracticeStage2Item,
@@ -517,7 +518,7 @@ export const topicsApi = {
       ok: boolean;
       passed: boolean;
       item: PracticeStage1Item | PracticeStage2Item;
-      feedback: { passed: boolean; feedback_zh: string } | PracticeStage2Feedback;
+      feedback: PracticeStage1Feedback | PracticeStage2Feedback;
       practice: TargetedPracticeData;
       unit: TopicUnit;
     }>(`/api/topics/${encodeURIComponent(unitId)}/practice/check`, {

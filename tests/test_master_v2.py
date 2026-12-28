@@ -3130,14 +3130,26 @@ class MasterV2TestSuite(unittest.TestCase):
                     {
                         "target_id": "t_2",
                         "kind": "spot",
-                        "scene_zh": "我想把美元换成加元。",
-                        "prompt_en": "Where can I exchange US dollars [to] Canadian dollars?",
+                        "scene_zh": "我想把这张卡换成现金。",
+                        "prompt_en": "I want to exchange this card [to] cash.",
                         "wrong_word": "to",
                         "hint_zh": "注意介词搭配",
                         "answer": "for",
                         "acceptable_answers": ["for"],
-                        "full_sentence": "Where can I exchange US dollars for Canadian dollars?",
+                        "full_sentence": "I want to exchange this card for cash.",
                         "explanation_zh": "exchange A for B 固定用 for。",
+                    },
+                    {
+                        "target_id": "t_2",
+                        "kind": "spot",
+                        "scene_zh": "你知道怎么处理旧手机吗？",
+                        "prompt_en": "Do you know old phones how to deal?",
+                        "wrong_word": "old phones how to deal",
+                        "hint_zh": "问怎么处理",
+                        "answer": "how to deal with old phones",
+                        "acceptable_answers": ["how to deal with old phones"],
+                        "full_sentence": "Do you know how to deal with old phones?",
+                        "explanation_zh": "宾语从句疑问词放前面，deal 后加 with。",
                     },
                 ],
                 "stage2_items": [
@@ -3158,38 +3170,80 @@ class MasterV2TestSuite(unittest.TestCase):
             prac = r_st.json()["practice"]
             self.assertEqual(prac["schema_v"], 2)
             self.assertEqual(len(prac["targets"]), 2)
-            self.assertEqual(len(prac["stage1_items"]), 2)
+            self.assertEqual(len(prac["stage1_items"]), 3)
             self.assertEqual(len(prac["stage2_items"]), 1)
-            # 'spot' strips accidental [brackets] so hidden error is NEVER spoiled!
+            # 'spot' strips accidental [brackets] & computes exact prompt_diff marking ONLY the 2nd 'to'!
             spot_item = next(x for x in prac["stage1_items"] if x["kind"] == "spot")
             self.assertNotIn("[to]", spot_item["prompt_en"])
             self.assertEqual(spot_item["wrong_word"], "to")
+            self.assertEqual(spot_item["prompt_diff"][0]["op"], "eq")
+            self.assertIn("I want to exchange this card", spot_item["prompt_diff"][0]["text"])
+            self.assertEqual(spot_item["prompt_diff"][1], {"op": "del", "text": "to"})
+            # Multi-word garbled spot ('old phones how to deal') is auto-converted to clean 'fill' blank!
+            converted_fill = [x for x in prac["stage1_items"] if "Do you know" in x["prompt_en"]][0]
+            self.assertEqual(converted_fill["kind"], "fill")
+            self.assertIn("______", converted_fill["prompt_en"])
 
             # Cached on 2nd call
             r_st2 = self.client.post(f"/api/topics/{uid}/practice/start", json={})
             self.assertTrue(r_st2.json()["cached"])
             self.assertEqual(m_start.call_count, 1)
 
-        # 2) Stage-1 deterministic instant check (wrong -> false, right -> true, arrow notation 'to -> for' -> true!)
+        # 2) Stage-1 LLM-powered check analyzes the learner's ACTUAL input (with diff & tailored feedback)
         s1_id = prac["stage1_items"][0]["id"]
-        r_bad = self.client.post(
-            f"/api/topics/{uid}/practice/check",
-            json={"stage": "stage1", "item_id": s1_id, "answer": "for sell"},
-        )
+        llm_s1_bad = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "passed": False,
+                "corrected_sentence": "Excuse me, is this camera for sale?",
+                "feedback_zh": "你写了 for sell：for 后接名词 sale，不能接动词 sell。",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=llm_s1_bad):
+            r_bad = self.client.post(
+                f"/api/topics/{uid}/practice/check",
+                json={"stage": "stage1", "item_id": s1_id, "answer": "for sell"},
+            )
         self.assertEqual(r_bad.status_code, 200)
         self.assertFalse(r_bad.json()["passed"])
+        self.assertIn("for sell", r_bad.json()["feedback"]["feedback_zh"])
+        self.assertTrue(r_bad.json()["feedback"]["diff"])
 
-        r_ok = self.client.post(
-            f"/api/topics/{uid}/practice/check",
-            json={"stage": "stage1", "item_id": s1_id, "answer": "for sale"},
-        )
+        llm_s1_ok = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "passed": True,
+                "corrected_sentence": "Excuse me, is this camera for sale?",
+                "feedback_zh": "for sale 用得很准确！",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=llm_s1_ok):
+            r_ok = self.client.post(
+                f"/api/topics/{uid}/practice/check",
+                json={"stage": "stage1", "item_id": s1_id, "answer": "for sale"},
+            )
         self.assertEqual(r_ok.status_code, 200)
         self.assertTrue(r_ok.json()["passed"])
 
-        r_spot = self.client.post(
-            f"/api/topics/{uid}/practice/check",
-            json={"stage": "stage1", "item_id": spot_item["id"], "answer": "to -> for"},
-        )
+        llm_spot_ok = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "passed": True,
+                "corrected_sentence": "I want to exchange this card for cash.",
+                "feedback_zh": "把 to 改成 for 完全正确！",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=llm_spot_ok):
+            r_spot = self.client.post(
+                f"/api/topics/{uid}/practice/check",
+                json={"stage": "stage1", "item_id": spot_item["id"], "answer": "to -> for"},
+            )
         self.assertEqual(r_spot.status_code, 200)
         self.assertTrue(r_spot.json()["passed"])
 
@@ -3221,26 +3275,26 @@ class MasterV2TestSuite(unittest.TestCase):
                 json={"stage": "stage1", "target_id": "t_1", "count": 1},
             )
         self.assertEqual(r_more.status_code, 200, r_more.text)
-        self.assertEqual(len(r_more.json()["practice"]["stage1_items"]), 3)
+        self.assertEqual(len(r_more.json()["practice"]["stage1_items"]), 4)
 
-        # 4) Stage-2 scene sentence check
+        # 4) Stage-2 blind translation check: NEVER fails a clean valid translation just for used_target=False!
         s2_id = prac["stage2_items"][0]["id"]
         s2_check_llm = {
             "ok": True,
             "provider": "gemini",
             "model": "gemini-3.8-flash",
             "text": json.dumps({
-                "used_target": True,
+                "used_target": False,
                 "grammar_clean": True,
                 "passed": True,
-                "minimal_fix": "Excuse me, are those mugs for sale?",
-                "feedback_zh": "for sale 和复数疑问语序都用对了！",
+                "minimal_fix": "Excuse me, are you selling those mugs?",
+                "feedback_zh": "这句语法自然且意思完全准确；顺便也可以用 for sale 表达。",
             }),
         }
         with mock.patch("backend.plugins.llm_client.generate_text", return_value=s2_check_llm):
             r_s2 = self.client.post(
                 f"/api/topics/{uid}/practice/check",
-                json={"stage": "stage2", "item_id": s2_id, "answer": "Excuse me, are those mugs for sale?"},
+                json={"stage": "stage2", "item_id": s2_id, "answer": "Excuse me, are you selling those mugs?"},
             )
         self.assertEqual(r_s2.status_code, 200, r_s2.text)
         self.assertTrue(r_s2.json()["passed"])

@@ -651,6 +651,13 @@ export interface PracticeTarget {
   source_fix: string;
 }
 
+export interface PracticeStage1Feedback {
+  passed: boolean;
+  feedback_zh: string;
+  corrected_sentence?: string;
+  diff?: WordDiffOp[];
+}
+
 export interface PracticeStage1Item {
   id: string;
   target_id: string;
@@ -658,6 +665,7 @@ export interface PracticeStage1Item {
   scene_zh: string;
   prompt_en: string;
   wrong_word?: string;
+  prompt_diff?: WordDiffOp[];
   hint_zh?: string;
   answer: string;
   acceptable_answers?: string[];
@@ -666,7 +674,7 @@ export interface PracticeStage1Item {
   user_input?: string;
   passed?: boolean;
   attempts?: number;
-  feedback?: { passed: boolean; feedback_zh: string } | null;
+  feedback?: PracticeStage1Feedback | null;
 }
 
 export interface PracticeStage2Feedback {

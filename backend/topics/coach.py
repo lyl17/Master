@@ -3204,7 +3204,92 @@ def check_stage1_fill_locally(item: dict[str, Any], user_answer: str) -> dict[st
     return {
         "passed": False,
         "feedback_zh": f"还差一点，这里应填「{ans_display}」。{exp}".strip(),
+        "corrected_sentence": full_s or ans_display,
+        "diff": compute_word_diff(raw_u, full_s if len(raw_u.split()) >= 4 and full_s else ans_display),
     }
+
+
+def check_stage1_drill_answer(
+    *,
+    item: dict[str, Any],
+    target_form: str,
+    target_rule_zh: str,
+    learner_answer: str,
+    level: str,
+    settings: dict[str, str],
+) -> dict[str, Any]:
+    """
+    Use the LLM to genuinely analyze EVERY Stage-1 answer (fill or spot) instead of rigid string matching:
+    - Accepts natural, grammatically accurate equivalent answers (e.g. 'does it take' vs 'will it take')
+    - Specifically diagnoses WHAT the learner actually wrote (e.g. why 'it takes' is wrong)
+    - Returns a surgical word diff between the learner's input/sentence and the clean corrected version.
+    """
+    kind = str(item.get("kind") or "fill")
+    prompt_en = str(item.get("prompt_en") or "")
+    scene_zh = str(item.get("scene_zh") or "")
+    ref_ans = str(item.get("answer") or "")
+    full_sent = str(item.get("full_sentence") or "")
+    wrong_w = str(item.get("wrong_word") or "")
+    raw_u = (learner_answer or "").strip()
+
+    # Build the learner's effective sentence for clean diffing if they filled a blank with a short fragment
+    if kind == "fill" and "___" in prompt_en and len(raw_u.split()) <= 5:
+        learner_effective = re.sub(r"_{2,}", raw_u, prompt_en, count=1)
+    else:
+        learner_effective = raw_u
+
+    sys_inst = (
+        "You are a sharp, patient American English private tutor checking ONE short drill answer.\n"
+        "CRITICAL RULES:\n"
+        "1. NEVER grade blindly against only one fixed string! Judge whether the learner's ACTUAL answer makes the sentence natural, grammatically accurate, and matches the Chinese meaning (`scene_zh`).\n"
+        "   - For example, if the prompt asks '修这辆车要花多长时间？' and the reference says 'will it take', then 'does it take' (or full sentence 'How long does it take to fix this car?') is ALSO 100% valid -> `passed: true`!\n"
+        "   - Accept BOTH short replacement/fill answers (like 'for sale', 'for', 'to -> for') AND complete rewritten sentences.\n"
+        "2. If `passed` is false, DIAGNOSE THE EXACT MISTAKE THE LEARNER ACTUALLY WROTE in `feedback_zh` (1-2 crisp, direct Chinese sentences, zero generic canned boilerplate!).\n"
+        "   - Example: if the learner wrote 'it takes' instead of 'will it take' / 'does it take', directly explain: '你写成了 it takes：疑问句主语 it 前面缺助动词 does/will，而且助动词后动词要用原形 take，不能加 s。'\n"
+        "3. In `corrected_sentence`, give ONE clean, complete natural English sentence preserving the learner's valid phrasing where possible.\n"
+        "4. If `passed` is true, confirm briefly in `feedback_zh` (1 short Chinese sentence) what they got right.\n"
+        "5. Output ONLY a valid JSON object."
+    )
+    prompt = f"""Task: check_stage1_drill_answer (schema_version=1)
+Drill type: {kind} ({'fill in the blank' if kind == 'fill' else 'fix the hidden error in the sentence'})
+Chinese meaning: {json.dumps(scene_zh, ensure_ascii=False)}
+Prompt shown to learner: {json.dumps(prompt_en, ensure_ascii=False)}
+Hidden wrong word (if spot/fix): {json.dumps(wrong_w, ensure_ascii=False)}
+Reference short answer: {json.dumps(ref_ans, ensure_ascii=False)}
+Reference full sentence: {json.dumps(full_sent, ensure_ascii=False)}
+Underlying target point: {json.dumps(target_form, ensure_ascii=False)} ({json.dumps(target_rule_zh, ensure_ascii=False)})
+Learner's ACTUAL input: {json.dumps(raw_u, ensure_ascii=False)}
+Learner's filled sentence (if fragment): {json.dumps(learner_effective, ensure_ascii=False)}
+Learner level: {level}
+
+Return ONLY this JSON object:
+{{
+  "passed": true,
+  "corrected_sentence": "Clean complete natural English sentence (preserving learner's valid choice if passed)",
+  "feedback_zh": "针对用户刚才实际写的内容给出的精准中文分析（不客套、不套话）"
+}}"""
+
+    def _validate(d: dict[str, Any] | None) -> tuple[bool, str]:
+        if not d:
+            return False, "空对象"
+        ps = strict_bool(d.get("passed"))
+        if ps is None:
+            return False, "缺少布尔值 passed"
+        corr = str(d.get("corrected_sentence") or full_sent or raw_u).strip()[:260]
+        fb = str(d.get("feedback_zh") or ("答对了！" if ps else "再检查一下这句话的搭配或语序。")).strip()[:260]
+        d["passed"] = bool(ps)
+        d["corrected_sentence"] = corr
+        d["feedback_zh"] = fb
+        if ps:
+            d["diff"] = []
+        else:
+            # Diff against learner's actual sentence (or raw input if they typed a short replacement for spot)
+            compare_left = learner_effective if (kind == "fill" or len(raw_u.split()) >= 4) else raw_u
+            compare_right = corr if (kind == "fill" or len(raw_u.split()) >= 4) else (ref_ans or corr)
+            d["diff"] = compute_word_diff(compare_left, compare_right)
+        return True, ""
+
+    return _call_json_task(prompt, sys_inst, settings, _validate)
 
 
 def _interleave_by_target(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3255,11 +3340,21 @@ def _sanitize_stage1_items(
                 if not wrong_word:
                     wrong_word = m_br.group(1).strip()[:40]
                 prompt_en = re.sub(r"\[([^\]]+)\]", r"\1", prompt_en)
+            # NEVER allow garbled multi-word word-order monsters like "old phones how to deal" in spot!
+            # Auto-convert to crystal-clear 'fill' blank so the learner doesn't have to guess broken Chinglish!
+            if len(wrong_word.split()) > 2 or len(answer.split()) > 3:
+                kind = "fill"
+                if full_sentence and answer.lower() in full_sentence.lower():
+                    prompt_en = re.sub(re.escape(answer), "______", full_sentence, count=1, flags=re.I)
+                elif wrong_word and wrong_word.lower() in prompt_en.lower():
+                    prompt_en = re.sub(re.escape(wrong_word), "______", prompt_en, count=1, flags=re.I)
+                wrong_word = ""
         acc = [str(x).strip() for x in (raw.get("acceptable_answers") or []) if str(x).strip()]
         if answer not in acc:
             acc.insert(0, answer)
         if not full_sentence:
             full_sentence = re.sub(r"_{2,}", answer, prompt_en)
+        prompt_diff = compute_word_diff(prompt_en, full_sentence) if kind in ("spot", "fix") and full_sentence else []
         out.append(
             {
                 "id": f"s1_{start_idx + len(out)}_{uuid.uuid4().hex[:4]}",
@@ -3268,6 +3363,7 @@ def _sanitize_stage1_items(
                 "scene_zh": scene_zh[:120],
                 "prompt_en": prompt_en[:220],
                 "wrong_word": wrong_word,
+                "prompt_diff": prompt_diff,
                 "hint_zh": str(raw.get("hint_zh") or "").strip()[:80],
                 "answer": answer[:60],
                 "acceptable_answers": acc[:6],
@@ -3375,16 +3471,18 @@ def generate_targeted_practice_pack(
         "cover wrong collocations like 'for sell' -> 'for sale', wrong prepositions like 'exchange X to Y' -> 'exchange X for Y', "
         "pattern slot errors like 'instead of keep' -> 'instead of keeping', missing articles, singular/plural, and awkward question word order).\n"
         f"2. `stage1_items` (generate ~{s1_desired} interleaved micro-drills: AT LEAST 2 items per target for the top targets, "
-        "mixing `kind='fill'` AND `kind='spot'` roughly 50/50!):\n"
-        "   - `kind='fill'` (盲填语块): ultra-simple 6-11 word everyday A1-A2 English sentence with ONE `______` blank for the 1-3 word target phrase; "
-        "`scene_zh` is the direct, plain Chinese translation of that exact sentence (e.g. '请问，这辆旧车卖吗？').\n"
-        "   - `kind='spot'` (不标线找茬改错): ultra-simple 6-11 word everyday A1-A2 English sentence containing ONE hidden mistake of the exact same type "
-        "(e.g. 'I want to exchange this gift card to cash.'). DO NOT put [brackets] around the wrong word! Put the exact wrong word/phrase in `wrong_word` and the exact 1-3 word fix in `answer`.\n"
+        "mostly crystal-clear `kind='fill'` (~75-80%) plus a few crisp 1-word `kind='spot'` (~20-25%)!):\n"
+        "   - `kind='fill'` (精准语块填空 — PRIMARY format, ZERO guessing!): ultra-simple 6-11 word everyday A1-A2 English sentence with ONE `______` blank for the 1-4 word target phrase/structure; "
+        "`scene_zh` is the direct, plain Chinese translation of that exact sentence (e.g. '请问，这辆旧车卖吗？' -> 'Excuse me, is this old car ______?'; '你知道怎么处理旧手机吗？' -> 'Do you know ______ old phones?').\n"
+        "   - `kind='spot'` (单点找茬 — ONLY for 1-2 word slips!): ONLY use `spot` for a clean 1-2 word wrong preposition/collocation/form (like 'for sell' -> 'for sale', 'exchange this card to cash' -> 'for', 'instead of wait' -> 'waiting'). "
+        "STRICTLY BAN `spot` for multi-word word-order or clause-structure targets (NEVER generate garbled broken sentences like 'Do you know old phones how to deal?' — use `kind='fill'` for those!). "
+        "DO NOT put [brackets] around `wrong_word` in `prompt_en`.\n"
         "   - CRITICAL VOCAB RULE: Surrounding words MUST be basic A1-A2 everyday words (car, bike, phone, book, coffee, bus, store, shirt, ticket, friend, cash, time, room). "
         "STRICTLY BAN distracting side-nouns like 'neighbor', 'yard', 'gazebo', 'pavilion', 'municipality', 'compliance'!\n"
         f"3. `stage2_items` (generate 1 direct sentence prompt per target, up to {s2_desired} items total):\n"
-        "   - `scene_zh` MUST be ONE direct, crystal-clear spoken Chinese sentence (6-16 Chinese characters) for the learner to express directly in simple English "
-        "(e.g. '请问，这辆旧车卖吗？', '我可以把这张礼品卡换成现金吗？', '与其等公交，我们不如走过去。').\n"
+        "   - `scene_zh` MUST be ONE direct, crystal-clear spoken Chinese sentence (6-16 Chinese characters) whose literal meaning DIRECTLY matches `target_phrase` "
+        "(e.g. for 'their info' say '我们需要先记下他们的信息。', NEVER say '名字和地址' when testing 'info'!; "
+        "for 'for sale' say '请问，这辆旧车卖吗？'; for 'exchange ... for ...' say '我可以把这张礼品卡换成现金吗？').\n"
         "   - NEVER write vague story setups like '你在邻居院子前看到停着一辆不错的旧车，上前询问……'!\n"
         "   - `helper_words`: ONLY include 0-2 ultra-basic nouns if genuinely helpful (often empty list `[]` is best when all words are A1-A2!).\n"
         "   - `model_example`: ONE crisp, natural 6-12 word spoken American English sentence.\n"
@@ -3511,14 +3609,14 @@ def generate_more_practice_items(
 
     if stage == "stage1":
         sys_inst = (
-            "You are an American English tutor writing MORE interleaved, zero-spoiler micro-drills "
-            "(mixing `kind='fill'` blind-fill AND `kind='spot'` unhighlighted hidden-error spot-fix) "
+            "You are an American English tutor writing MORE clear, zero-guessing micro-drills "
+            "(mostly `kind='fill'` precise blank-filling ~80%, plus at most 1-2 crisp 1-word `kind='spot'` for preposition/collocation slips ONLY) "
             "using ONLY basic A1-A2 everyday words.\n"
             "RULES:\n"
             f"1. Generate EXACTLY {count} brand-new micro-drills across the given `targets`.\n"
             "2. EVERY sentence MUST be completely different from `already_used_prompts`.\n"
             "3. Keep every sentence 6-11 words of basic A1-A2 everyday English (ZERO obscure nouns like neighbor/yard/gazebo!).\n"
-            "4. For `kind='spot'`, NEVER put [brackets] around the wrong word; put the exact wrong word in `wrong_word`.\n"
+            "4. NEVER use `kind='spot'` for multi-word word-order errors (use `kind='fill'` for those!). For `spot`, `wrong_word` MUST be 1-2 words and NEVER put [brackets] in `prompt_en`.\n"
             "5. Output ONLY a valid JSON object."
         )
         prompt = f"""Task: generate_more_stage1_drills (schema_version=2)
@@ -3564,9 +3662,10 @@ Return ONLY this JSON object:
         "expression prompts targeting the learner's exact mistakes.\n"
         "RULES:\n"
         f"1. Generate EXACTLY {count} brand-new direct spoken Chinese sentences (6-16 Chinese characters each) across `targets`.\n"
-        "2. NEVER write rambling story scenarios or obscure nouns (like neighbor/yard/gazebo)! Only basic A1-A2 words.\n"
-        "3. Do NOT repeat any sentence from `already_used_prompts`.\n"
-        "4. Output ONLY a valid JSON object."
+        "2. Each `scene_zh` MUST literally match its `target_phrase` (e.g. if testing 'their info', write '他们的信息', NOT '名字和地址'!).\n"
+        "3. NEVER write rambling story scenarios or obscure nouns (like neighbor/yard/gazebo)! Only basic A1-A2 words.\n"
+        "4. Do NOT repeat any sentence from `already_used_prompts`.\n"
+        "5. Output ONLY a valid JSON object."
     )
     prompt = f"""Task: generate_more_stage2_scenes (schema_version=2)
 Targets to practice: {json.dumps(focus_targets, ensure_ascii=False)}
@@ -3612,34 +3711,37 @@ def check_stage2_drill_sentence(
     settings: dict[str, str],
 ) -> dict[str, Any]:
     """
-    Focused, encouraging-yet-honest check for ONE Stage-2 scene sentence:
-    Checks (1) Did they use `target_phrase` accurately? (2) Is basic grammar clean?
-    Always preserves the learner's own sentence skeleton for surgical micro-fix!
+    Fair, intelligent LLM check for ONE blind Stage-2 Chinese->English sentence:
+    - The learner was ONLY shown `scene_zh` (NOT `target_phrase`!).
+    - NEVER penalize the learner or overwrite their valid words just for using a natural synonym instead of the hidden `target_phrase`!
+    - Judges strictly on: (1) accurately conveys `scene_zh`, and (2) natural, accurate spoken American English grammar & collocations.
     """
     sys_inst = (
-        "You are a direct, practical American English tutor checking ONE short sentence the learner wrote for a targeted drill.\n"
-        "RULES:\n"
-        "1. Check `used_target`: did the learner genuinely and accurately use the `target_phrase` / pattern for this scene?\n"
-        "2. Check `grammar_clean`: are articles, prepositions, collocations, verb forms, and word order clean?\n"
-        "3. `passed` is true ONLY when BOTH `used_target` AND `grammar_clean` are true (meaning fits the scene and sounds natural).\n"
-        "4. ALWAYS preserve the learner's own sentence skeleton in `minimal_fix` (surgical 1-3 word tweak only; if passed, return their sentence unchanged).\n"
-        "5. Give ONE crisp, direct Chinese sentence in `feedback_zh` (if passed, confirm what they nailed; if not, point straight to the 1-2 tweaks so they can immediately retry and pass).\n"
+        "You are a fair, sharp American English private tutor grading ONE short sentence the learner translated from a Chinese prompt.\n"
+        "CRITICAL FAIRNESS RULES:\n"
+        "1. The learner was ONLY shown the Chinese sentence (`scene_zh`) — `target_phrase` was HIDDEN from them!\n"
+        "2. NEVER fail the learner or say '本题要求使用目标短语...' just because they used another valid English word/synonym! "
+        "For example, if `scene_zh` says '名字和地址' and the learner writes 'names and addresses', DO NOT cross out 'names and addresses' and force 'info'!\n"
+        "3. Judge `passed` strictly on TWO real-world criteria:\n"
+        "   (a) Does the learner's English accurately convey the meaning of `scene_zh` (without dropping key meanings like '先 / first')?\n"
+        "   (b) `grammar_clean`: Is it grammatically accurate and natural everyday American English (articles, prepositions, collocations like 'write down', singular/plural like 'their names and addresses', tense, word order)?\n"
+        "4. If BOTH (a) and (b) are met -> `passed: true`! (If they didn't happen to use `target_phrase`, STILL pass them and optionally add a brief 1-clause bonus note in `feedback_zh` like '顺便一提，也可以更简洁地说 ...').\n"
+        "5. If there ARE real grammar/collocation/meaning issues -> `passed: false`, preserve the learner's own valid words and skeleton in `minimal_fix` (fix ONLY the real mistakes, NEVER force unrelated hidden target words!), and explain those exact 1-2 tweaks clearly in `feedback_zh`.\n"
         "6. Output ONLY a valid JSON object."
     )
-    prompt = f"""Task: check_stage2_drill_sentence (schema_version=1)
-Scene: {json.dumps(scene_zh, ensure_ascii=False)}
-Target expression / pattern: {json.dumps(target_phrase, ensure_ascii=False)}
-Key rule: {json.dumps(target_rule_zh, ensure_ascii=False)}
-Learner's sentence: {json.dumps(learner_answer[:400], ensure_ascii=False)}
+    prompt = f"""Task: check_stage2_drill_sentence (schema_version=2)
+Chinese prompt shown to learner: {json.dumps(scene_zh, ensure_ascii=False)}
+Learner's English answer: {json.dumps(learner_answer[:400], ensure_ascii=False)}
+Hidden background reference (DO NOT punish if learner used a valid synonym instead!): {json.dumps(target_phrase, ensure_ascii=False)} ({json.dumps(target_rule_zh, ensure_ascii=False)})
 Level: {level}
 
 Return ONLY this JSON object:
 {{
-  "used_target": true,
+  "used_target": false,
   "grammar_clean": true,
   "passed": true,
-  "minimal_fix": "Surgically corrected version preserving learner's sentence (or unchanged if passed)",
-  "feedback_zh": "一句话直击要点的中文反馈（不客套，指出哪里用对了或差哪一处）"
+  "minimal_fix": "Surgically corrected version preserving learner's own valid words (or unchanged if passed)",
+  "feedback_zh": "一句话直击要点的中文反馈（不客套；严禁以‘未猜中隐藏目标短语’为由判错！）"
 }}"""
 
     def _validate(d: dict[str, Any] | None) -> tuple[bool, str]:
@@ -3648,17 +3750,18 @@ Return ONLY this JSON object:
         ut = strict_bool(d.get("used_target"))
         gc = strict_bool(d.get("grammar_clean"))
         ps = strict_bool(d.get("passed"))
-        if ut is None:
-            ut = bool(ps)
         if gc is None:
             gc = bool(ps)
-        passed_val = bool(ut and gc)
+        if ut is None:
+            ut = False
+        # NEVER force `used_target` to fail a clean, accurate blind translation!
+        passed_val = bool(gc and (ps if ps is not None else True))
         fix = str(d.get("minimal_fix") or learner_answer).strip()[:400]
         d["used_target"] = bool(ut)
         d["grammar_clean"] = bool(gc)
         d["passed"] = passed_val
         d["minimal_fix"] = fix
-        d["feedback_zh"] = str(d.get("feedback_zh") or ("用对了！" if passed_val else "再微调一下即可过关。")).strip()[:200]
+        d["feedback_zh"] = str(d.get("feedback_zh") or ("这句表达准确自然！" if passed_val else "再微调一下即可过关。")).strip()[:240]
         d["diff"] = [] if passed_val else compute_word_diff(learner_answer.strip(), fix)
         return True, ""
 
