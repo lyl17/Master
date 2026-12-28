@@ -40,10 +40,10 @@ export const WEAKNESS_CATEGORY_LABELS: Record<WeaknessCategory, string> = {
   other: "基础准确度",
 };
 
-export type ReadingLevel = "B1" | "B1+" | "B2";
+export type ReadingLevel = "A1" | "A2" | "B1" | "B1+" | "B2" | "C1" | "C2";
 export type TopicStage = "draft" | "reading" | "rehearsal" | "chat" | "review" | "drill" | "transfer" | "done";
 export type SourceKind = "topic" | "search" | "paste" | "material" | "link";
-export type DrillVariant = "original" | "minimal" | "natural" | "confirmed_alt" | "example";
+export type DrillVariant = "original" | "minimal" | "natural" | "confirmed_alt" | "example" | "evening_script";
 
 export interface TopicApiErrorDetail {
   code: string;
@@ -180,6 +180,189 @@ export interface ReadingVersion {
   created_at: string;
 }
 
+export interface DailyCatalogOpening {
+  opening_id: string;
+  topic_key: string;
+  category: string;
+  title_zh: string;
+  role_zh: string;
+  scene_zh: string;
+  line: string;
+  keywords: string[];
+}
+
+export interface DailyCuratedArticle {
+  article_id: string;
+  topic_key: string;
+  category: string;
+  title_zh: string;
+  title_en: string;
+  source_label: string;
+  est_minutes: number;
+  excerpt: string;
+}
+
+export interface DailyPickItem {
+  candidate_id: string;
+  curated_article_id?: string;
+  publisher: string;
+  category: "investing" | "business" | "tech" | string;
+  category_zh: string;
+  url: string;
+  title: string;
+  title_zh?: string;
+  published_on: string | null;
+  date_note: string;
+  access: "full" | "snippet" | "unavailable";
+  snippet: string;
+  word_count: number;
+  est_minutes: number;
+  target_level: ReadingLevel;
+  why_zh: string;
+  source_type: "real_feed" | "curated_fallback";
+}
+
+export interface DailyPicksResponse {
+  local_day: string;
+  category: string;
+  level: ReadingLevel;
+  min_minutes: number;
+  max_minutes: number;
+  offline_fallback: boolean;
+  total_pool: number;
+  remaining_in_pool?: number;
+  items: DailyPickItem[];
+}
+
+export interface DayPackWriting {
+  sid: string;
+  quote: string;
+  meaning_zh: string;
+  intent_zh: string;
+}
+
+export interface DayPackSpokenSentence {
+  role: "change" | "impact" | "take" | "ask";
+  text: string;
+  refs: string[];
+  action?: string;
+}
+
+export interface DayPackVocabItem {
+  sid: string;
+  word: string;
+  ipa?: string;
+  pos?: string;
+  simple_en: string;
+  example_en?: string;
+  zh?: string;
+}
+
+export interface ReadingVocabItem {
+  id: string;
+  word: string;
+  word_key: string;
+  ipa: string;
+  pos: string;
+  simple_en: string;
+  example_en: string;
+  zh: string;
+  sid: string;
+  context_sentence: string;
+  unit_id: string;
+  source_title: string;
+  source_publisher: string;
+  source_url: string;
+  added_day: string;
+  status: "to_learn" | "mastered";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DayPack {
+  id: string;
+  status?: "ok" | "insufficient";
+  reading_version: number;
+  source_hash: string;
+  writing?: DayPackWriting | null;
+  vocab?: DayPackVocabItem[];
+  spoken?: DayPackSpokenSentence[];
+  frame?: string;
+  opening?: {
+    refs: string[];
+    scene_zh: string;
+    line: string;
+  };
+}
+
+export interface DayContact {
+  day: string;
+  last_at: string;
+  source_hash: string;
+  seen_sids: string[];
+  played: "none" | "started" | "ended";
+  transcript_seen: boolean;
+  writing_seen: boolean;
+}
+
+export interface DailySnapshotData {
+  v: number;
+  entry: "article" | "instant" | "busuu";
+  pack?: DayPack;
+  contact?: DayContact;
+  write_audit?: {
+    pack_id: string;
+    summary_zh: string;
+    items: (RehearsalWriteAuditItem & { minimal_written?: string })[];
+    submitted_at: string;
+  };
+}
+
+export interface DailySummary {
+  entry?: "article" | "instant" | "busuu" | null;
+  contact_day?: string | null;
+  contact_last_at?: string | null;
+  played?: "none" | "started" | "ended";
+  has_day_pack?: boolean;
+  has_reading?: boolean;
+  reading_excerpt?: string;
+  source_label?: string;
+  opening_id?: string;
+  opening_scene_zh?: string;
+  opening_line?: string;
+  chat_locked?: boolean;
+}
+
+export interface TurnScaffoldChunk {
+  id?: string;
+  tag_zh: string;
+  phrase: string;
+  speak?: string;
+  meaning_zh: string;
+  tip_zh?: string;
+  carry_over?: boolean;
+}
+
+export interface TurnScaffoldWord {
+  word: string;
+  zh: string;
+  from_article?: boolean;
+}
+
+export interface TurnScaffold {
+  schema_v?: number;
+  combo_tip_zh?: string;
+  chunks: TurnScaffoldChunk[];
+  words: TurnScaffoldWord[];
+}
+
+export interface TurnMicroPolish {
+  already_clean: boolean;
+  minimal_fix: string;
+  note_zh: string;
+  diff?: WordDiffOp[];
+}
+
 export interface ChatTurn {
   id: string;
   role: "coach" | "learner";
@@ -188,6 +371,9 @@ export interface ChatTurn {
   ask_mission_zh?: string;
   ask_mission_type?: string;
   is_closing_reply?: boolean;
+  scene_zh?: string;
+  role_zh?: string;
+  opening_id?: string;
   mode?: "voice" | "text";
   text?: string;
   purpose?: string;
@@ -200,6 +386,10 @@ export interface ChatTurn {
   edited?: string | null;
   edited_before_submit?: boolean;
   help_requested?: boolean;
+  scaffold_visible?: boolean;
+  used_vocab_words?: { id: string; word: string; zh: string }[];
+  scaffold?: TurnScaffold;
+  micro_polish?: TurnMicroPolish;
   asr_disputed?: boolean;
   excluded?: boolean;
   created_at?: string;
@@ -258,7 +448,9 @@ export interface ReviewData {
     missed_sentences: number;
   };
   cards: ReviewCard[];
-  praise_turns: { turn_id: string; quote: string; reason_zh: string }[];
+  praise_turns: { turn_id: string; sentence_id?: string; quote: string; reason_zh: string }[];
+  question_evidence?: { turn_id: string; span: string; follows_turn_id?: string; answered_by_turn_id?: string }[];
+  adaptation_evidence?: { turn_id: string; span: string; constraint_zh: string } | null;
   focus_feedback: {
     expression_id: string;
     pattern: string;
@@ -273,12 +465,22 @@ export interface ReviewData {
   created_at: string;
 }
 
+export interface RehearsalOralDrill {
+  id: string;
+  track: "telling" | "asking";
+  cue_zh: string;
+  skeleton_en: string;
+  example_en: string;
+}
+
 export interface RehearsalPromptItem {
   id: string;
   task_type: "telling" | "asking";
   situation_en: string;
   intent_zh: string;
   suggested_skeleton?: string;
+  key_words?: string[];
+  starter_en?: string;
   target_weakness_id?: string;
 }
 
@@ -319,6 +521,7 @@ export interface RehearsalRetellAudit {
 
 export interface RehearsalData {
   prompt_set_id?: string;
+  oral_drills?: RehearsalOralDrill[];
   prompts?: RehearsalPromptItem[];
   due_weaknesses?: {
     id: string;
@@ -438,6 +641,81 @@ export interface SettlementHit {
   };
 }
 
+export interface PracticeTarget {
+  id: string;
+  wrong_example: string;
+  correct_form: string;
+  category: string;
+  rule_zh: string;
+  source_quote: string;
+  source_fix: string;
+}
+
+export interface PracticeStage1Item {
+  id: string;
+  target_id: string;
+  kind: "fill" | "fix" | "spot";
+  scene_zh: string;
+  prompt_en: string;
+  wrong_word?: string;
+  hint_zh?: string;
+  answer: string;
+  acceptable_answers?: string[];
+  full_sentence: string;
+  explanation_zh?: string;
+  user_input?: string;
+  passed?: boolean;
+  attempts?: number;
+  feedback?: { passed: boolean; feedback_zh: string } | null;
+}
+
+export interface PracticeStage2Feedback {
+  used_target: boolean;
+  grammar_clean: boolean;
+  passed: boolean;
+  minimal_fix: string;
+  feedback_zh: string;
+  diff?: WordDiffOp[];
+}
+
+export interface PracticeStage2Item {
+  id: string;
+  target_id: string;
+  target_phrase: string;
+  scene_zh: string;
+  helper_words?: { word: string; zh: string }[];
+  model_example?: string;
+  user_input?: string;
+  passed?: boolean;
+  attempts?: number;
+  feedback?: PracticeStage2Feedback | null;
+}
+
+export interface EveningScriptSentence {
+  id: string;
+  en: string;
+  zh: string;
+  highlight?: string;
+}
+
+export interface EveningSpeakingScript {
+  title_zh: string;
+  context_zh: string;
+  used_phrases: string[];
+  sentences: EveningScriptSentence[];
+  full_text: string;
+  generated_at?: string;
+}
+
+export interface TargetedPracticeData {
+  schema_v: number;
+  generated_at?: string;
+  targets: PracticeTarget[];
+  stage1_items: PracticeStage1Item[];
+  stage2_items: PracticeStage2Item[];
+  evening_script?: EveningSpeakingScript | null;
+}
+
 export interface TopicSnapshot {
   schema_version: number;
   origin_id?: string | null;
@@ -490,6 +768,8 @@ export interface TopicSnapshot {
   };
   draft: AudioDraft | null;
   drafts_by_purpose?: Partial<Record<"chat" | "transfer" | "retell", AudioDraft>>;
+  daily?: DailySnapshotData;
+  practice?: TargetedPracticeData | null;
   hints_used: { question_id: string; type: string; starter: string; note_zh: string; created_at: string }[];
   review: ReviewData | null;
   drills: DrillItem[];
@@ -549,9 +829,11 @@ export interface TopicSummaryItem {
   chat_goal: number;
   last_question: string | null;
   has_draft: boolean;
+  draft_purpose?: string | null;
   resume: { view: TopicStage; item_id?: string | null; sentence_id?: string | null };
   drills_count: number;
   transfers_count: number;
+  daily_summary?: DailySummary;
 }
 
 export interface ExpressionEvidenceEvent {

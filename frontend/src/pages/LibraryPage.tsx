@@ -4,11 +4,12 @@ import { api } from "../api";
 import { topicsApi } from "../api/topics";
 import { MiniCropWaveform } from "../components/MiniCropWaveform";
 import { ExpressionBankView } from "../components/topic/ExpressionBankView";
+import { VocabNotebookView } from "../components/topic/VocabNotebookView";
 import { WeeklyReportView } from "../components/topic/WeeklyReportView";
 import type { HabitStatsResponse, Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
 import type { TopicSkill, TopicSummaryItem } from "../types/topics";
 
-export type LibrarySection = "topics" | "expressions" | "weekly" | "materials" | "history" | "habits";
+export type LibrarySection = "topics" | "vocab" | "expressions" | "weekly" | "materials" | "history" | "habits";
 
 interface LibraryPageProps {
   materials: Material[];
@@ -33,7 +34,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   onOpenTopic,
   onStartTopicWithSkill,
 }) => {
-  const [section, setSection] = useState<LibrarySection>(initialSection || "materials");
+  const [section, setSection] = useState<LibrarySection>(initialSection || "topics");
   const [topicItems, setTopicItems] = useState<TopicSummaryItem[]>([]);
   const [topicQuery, setTopicQuery] = useState("");
   const [showArchivedTopics, setShowArchivedTopics] = useState(false);
@@ -236,6 +237,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         <div className="studio-segments" aria-label="浏览内容">
           {([
             ["topics", "主题记录"],
+            ["vocab", "待学生词"],
             ["expressions", "表达库"],
             ["weekly", "每周周报"],
             ["materials", "材料库"],
@@ -300,7 +302,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-semibold text-slate-900">{u.title}</span>
                       <span className="rounded bg-white px-2 py-0.5 text-[11px] text-slate-600 ring-1 ring-slate-200">
-                        {u.stage} · {u.level}
+                        {u.stage === "done"
+                          ? "已完成"
+                          : u.stage === "chat"
+                          ? "对话中"
+                          : u.stage === "review" || u.stage === "transfer" || u.stage === "drill"
+                          ? "巩固中"
+                          : "阅读中"}{" "}
+                        · {u.level}
                       </span>
                       <span className="text-xs text-slate-500">
                         {u.learner_turn_count} 轮对话 · {u.drills_count} 句精修
@@ -354,6 +363,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           )}
         </div>
       )}
+
+      {/* Reading Unknown Vocabulary Notebook */}
+      {section === "vocab" && <VocabNotebookView onOpenUnit={(id) => onOpenTopic?.(id)} />}
 
       {/* Master V2 Expression Bank & Weakness Queue */}
       {section === "expressions" && (

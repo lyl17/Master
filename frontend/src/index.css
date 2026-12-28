@@ -262,3 +262,38 @@
   .practice-dock .recording-preview audio { width: 156px; }
   .practice-dock .dock-tools { gap: 6px; }
 }
+
+/* Dual-handle reading duration range slider */
+.dual-range-input {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  pointer-events: none;
+}
+.dual-range-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  pointer-events: auto;
+  height: 18px;
+  width: 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2.5px solid #0284c7;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.22);
+  cursor: grab;
+  transition: transform 0.12s ease;
+}
+.dual-range-input::-webkit-slider-thumb:active {
+  cursor: grabbing;
+  transform: scale(1.12);
+}
+.dual-range-input::-moz-range-thumb {
+  pointer-events: auto;
+  height: 18px;
+  width: 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2.5px solid #0284c7;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.22);
+  cursor: grab;
+}

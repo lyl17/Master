@@ -137,6 +137,30 @@ def init_topics_tables(conn: sqlite3.Connection) -> None:
             occurred_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_weakness_events_wid ON weakness_events(weakness_id, local_day);
+
+        CREATE TABLE IF NOT EXISTS reading_vocab (
+            id TEXT PRIMARY KEY,
+            word TEXT NOT NULL,
+            word_key TEXT NOT NULL,
+            ipa TEXT NOT NULL DEFAULT '',
+            pos TEXT NOT NULL DEFAULT '',
+            simple_en TEXT NOT NULL DEFAULT '',
+            example_en TEXT NOT NULL DEFAULT '',
+            zh TEXT NOT NULL DEFAULT '',
+            sid TEXT NOT NULL DEFAULT '',
+            context_sentence TEXT NOT NULL DEFAULT '',
+            unit_id TEXT NOT NULL DEFAULT '',
+            source_title TEXT NOT NULL DEFAULT '',
+            source_publisher TEXT NOT NULL DEFAULT '',
+            source_url TEXT NOT NULL DEFAULT '',
+            added_day TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'to_learn' CHECK(status IN ('to_learn','mastered')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(unit_id, word_key, sid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_reading_vocab_day ON reading_vocab(status, added_day DESC);
+        CREATE INDEX IF NOT EXISTS idx_reading_vocab_unit ON reading_vocab(unit_id);
         """
     )
     # Non-destructive incremental column migrations for existing V2 tables
@@ -418,7 +442,7 @@ def save_topic_preferences(
                     if str(x).strip()
                 ][:20]
             level = current["default_level"]
-            if "default_level" in updates and updates["default_level"] in ("B1", "B1+", "B2"):
+            if "default_level" in updates and updates["default_level"] in ("A1", "A2", "B1", "B1+", "B2", "C1", "C2"):
                 level = updates["default_level"]
             next_prefs = {
                 "interests": interests,
@@ -584,10 +608,33 @@ def list_units(
         items = []
         for r in page_rows:
             snap = json.loads(r["snapshot_json"])
-            turns = (snap.get("chat") or {}).get("turns") or []
+            chat_obj = snap.get("chat") or {}
+            turns = chat_obj.get("turns") or []
             learner_turns = [t for t in turns if t.get("role") == "learner" and not t.get("excluded")]
             coach_turns = [t for t in turns if t.get("role") == "coach"]
             last_question = coach_turns[-1]["text"] if coach_turns else None
+            daily = snap.get("daily") or {}
+            contact = daily.get("contact") or {}
+            pack = daily.get("pack") or {}
+            reading_obj = snap.get("reading") or {}
+            drafts_by_p = snap.get("drafts_by_purpose") or {}
+            chat_draft = drafts_by_p.get("chat") or (snap.get("draft") if (snap.get("draft") or {}).get("purpose") == "chat" else None)
+            transfer_draft = drafts_by_p.get("transfer") or (snap.get("draft") if (snap.get("draft") or {}).get("purpose") == "transfer" else None)
+            draft_purpose = "chat" if chat_draft else ("transfer" if transfer_draft else ((snap.get("draft") or {}).get("purpose") if snap.get("draft") else None))
+            opening_obj = pack.get("opening") or {}
+            # Only expose pack opening when user had real contact with cited refs (or finished playing)
+            seen_sids = set(contact.get("seen_sids") or [])
+            played_state = contact.get("played") or "none"
+            pack_refs = set(opening_obj.get("refs") or [])
+            can_use_pack_opening = bool(
+                opening_obj.get("line")
+                and (
+                    (pack_refs and pack_refs.issubset(seen_sids))
+                    or played_state == "ended"
+                    or bool(contact.get("transcript_seen"))
+                )
+            )
+            daily_ctx = chat_obj.get("daily_context") or {}
             items.append(
                 {
                     "id": r["id"],
@@ -600,14 +647,35 @@ def list_units(
                     "created_at": r["created_at"],
                     "updated_at": r["updated_at"],
                     "source_kind": (snap.get("source") or {}).get("kind", "topic"),
-                    "level": (snap.get("reading") or {}).get("level") or (snap.get("source") or {}).get("level", "B1+"),
+                    "level": reading_obj.get("level") or (snap.get("source") or {}).get("level", "B1+"),
                     "learner_turn_count": len(learner_turns),
-                    "chat_goal": (snap.get("chat") or {}).get("goal", 6),
+                    "chat_goal": chat_obj.get("goal", 4),
                     "last_question": last_question,
-                    "has_draft": bool(snap.get("draft")),
+                    "has_draft": bool(snap.get("draft") or drafts_by_p),
+                    "draft_purpose": draft_purpose,
                     "resume": snap.get("resume") or {"view": r["stage"]},
                     "drills_count": len(snap.get("drills") or []),
                     "transfers_count": len(snap.get("transfers") or []),
+                    "daily_summary": {
+                        "entry": daily.get("entry"),
+                        "contact_day": contact.get("day") or None,
+                        "contact_last_at": contact.get("last_at") or None,
+                        "played": played_state,
+                        "has_day_pack": bool(pack.get("id")),
+                        "has_reading": bool(reading_obj.get("text")),
+                        "reading_excerpt": (reading_obj.get("text") or "")[:160],
+                        "source_label": (snap.get("source") or {}).get("publisher") or (snap.get("source") or {}).get("source_label") or "",
+                        "opening_id": daily_ctx.get("opening_id") or (f"pack_{pack.get('id')}" if can_use_pack_opening else "open_article_generic_v1"),
+                        "opening_scene_zh": (
+                            (coach_turns[0].get("scene_zh") if coach_turns else None)
+                            or (opening_obj.get("scene_zh") if can_use_pack_opening else "")
+                        ),
+                        "opening_line": (
+                            last_question
+                            or (opening_obj.get("line") if can_use_pack_opening else "How would this change things for you?")
+                        ),
+                        "chat_locked": bool(chat_obj.get("locked")),
+                    },
                 }
             )
         next_cursor = page_rows[-1]["updated_at"] if has_more and page_rows else None

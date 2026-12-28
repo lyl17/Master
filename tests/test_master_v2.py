@@ -2405,6 +2405,877 @@ class MasterV2TestSuite(unittest.TestCase):
         wk_after_edit = next(w for w in self.client.get("/api/weaknesses").json()["items"] if w["id"] == wk_art["id"])
         self.assertEqual(wk_after_edit["occurrences"], 1)
 
+    # ---- V2.5 Batch 0: Consent revoke, blind-test contract, per-sentence coverage, verified question_evidence ----
+    def test_V25_batch0_consent_blindtest_coverage_and_question_evidence(self) -> None:
+        self._enable_mock_keys()
+
+        # 1) Create an instant chat unit first
+        u = self.client.post(
+            "/api/topics",
+            json={
+                "kind": "topic",
+                "input": "Dentist reschedule",
+                "opening_id": "open_dentist_v1",
+                "daily_entry": "instant",
+            },
+        ).json()
+        uid = u["id"]
+        q1_id = u["snapshot"]["chat"]["turns"][0]["id"]
+
+        # Add 3 turns: turn1 has 2 sentences, turn2 is declarative ("I like shopping."), turn3 is a real question
+        t1 = self.client.post(
+            f"/api/topics/{uid}/turns",
+            json={"question_id": q1_id, "text": "I took a train. I bought ticket."},
+        ).json()["turn"]
+        q_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({"reply": "Got it. What else happened?", "purpose": "followup", "opportunity_candidates": []}),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=q_llm):
+            u2 = self.client.post(f"/api/topics/{uid}/questions", json={"after_turn_id": t1["id"], "daily_mode": True}).json()
+        q2_id = u2["snapshot"]["chat"]["turns"][-1]["id"]
+        t2 = self.client.post(
+            f"/api/topics/{uid}/turns",
+            json={"question_id": q2_id, "text": "I like shopping."},
+        ).json()["turn"]
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=q_llm):
+            u3 = self.client.post(f"/api/topics/{uid}/questions", json={"after_turn_id": t2["id"], "daily_mode": True}).json()
+        q3_id = u3["snapshot"]["chat"]["turns"][-1]["id"]
+        t3 = self.client.post(
+            f"/api/topics/{uid}/turns",
+            json={"question_id": q3_id, "text": "What time do you have to leave?"},
+        ).json()["turn"]
+
+        # Review: turn1 has 2 sentences but LLM only praised s1; fake question_evidence for declarative t2 must be dropped!
+        rev_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "cards": [],
+                "praise_turns": [
+                    {"turn_id": t1["id"], "sentence_id": f"{t1['id']}_s1", "quote": "I took a train.", "reason_zh": "时态自然"},
+                ],
+                "question_evidence": [
+                    {"turn_id": t2["id"], "span": "I like shopping."},
+                    {"turn_id": t3["id"], "span": "What time do you have to leave?"},
+                ],
+                "focus_feedback": [],
+                "detected_weaknesses": [],
+                "clean_pass_evidence": [],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=rev_llm):
+            u_rev = self.client.post(f"/api/topics/{uid}/review", json={"strict_audit": True}).json()
+        cov = u_rev["snapshot"]["review"]["audit_coverage"]
+        # 4 total sentences across 3 turns, only 1 sentence praised -> missed_sentences MUST be >= 3 (never collapse turn1!)
+        self.assertEqual(cov["total_sentences"], 4)
+        self.assertEqual(cov["audited_sentences"], 1)
+        self.assertEqual(cov["missed_sentences"], 3)
+        q_ev = u_rev["snapshot"]["review"].get("question_evidence") or []
+        self.assertEqual(len(q_ev), 1)
+        self.assertEqual(q_ev[0]["turn_id"], t3["id"])
+
+        # 2) Blind test contract: {answer, used_voice: True} returns 200, never credits spoken voice streak
+        conn = storage.get_conn()
+        try:
+            wk = scheduler.record_weakness_error_in_conn(
+                conn, unit_id="wk_u", category="article", pattern_key="missing_a",
+                label_zh="单数可数名词漏用 a/an", quote="I booked appointment.", fix="I booked an appointment.",
+                local_day="2026-12-01", evidence_suffix="bt1",
+                now_utc=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        bt_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "clear": True,
+                "verdict_zh": "冠词使用正确。",
+                "evidence_span": "an appointment",
+                "concise_spoken": "I booked an appointment for Friday.",
+                "suggestion_zh": "继续保持。",
+                "detected_weaknesses": [],
+                "clean_pass_evidence": [
+                    {"weakness_id": wk["id"], "span": "an appointment", "reason_zh": "冠词 an 使用准确"}
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=bt_llm):
+            r_bt = self.client.post(
+                f"/api/weaknesses/{wk['id']}/blind-test",
+                json={"answer": "I booked an appointment for Friday.", "used_voice": True},
+            )
+        self.assertEqual(r_bt.status_code, 200, r_bt.text)
+        bt_data = r_bt.json()
+        self.assertFalse(bt_data["credited_voice_day"])
+        self.assertTrue(bt_data["passed"])
+        self.assertTrue(bt_data["feedback"]["clear"])
+        wk_after = next(w for w in self.client.get("/api/weaknesses").json()["items"] if w["id"] == wk["id"])
+        self.assertEqual(wk_after["clean_streak_days"], 0)
+
+        # 3) Revoke all external consent -> hints, transfers, and /api/coach/voice-demo make ZERO external LLM/TTS calls!
+        r_rev = self.client.patch(
+            "/api/topics/consent",
+            json={"scopes": ["llm", "asr", "tts", "search"], "revoke": True},
+        )
+        self.assertEqual(r_rev.status_code, 200)
+        with mock.patch("backend.plugins.llm_client.generate_text") as m_llm, \
+             mock.patch("backend.plugins.azure_tts.httpx.post") as m_tts:
+            r_hint = self.client.post(f"/api/topics/{uid}/hints", json={"question_id": q3_id, "type": "starter"})
+            self.assertEqual(r_hint.status_code, 200)
+            self.assertTrue(r_hint.json()["ok"])
+
+            r_tr = self.client.post(f"/api/topics/{uid}/transfers", json={})
+            self.assertEqual(r_tr.status_code, 200)
+            self.assertIn("transfer", r_tr.json())
+
+            r_vd = self.client.post("/api/coach/voice-demo", json={"text": "Hello there."})
+            self.assertEqual(r_vd.status_code, 403)
+            self.assertEqual(r_vd.json()["detail"]["code"], "CONSENT_REQUIRED")
+
+            self.assertEqual(m_llm.call_count, 0)
+            self.assertEqual(m_tts.call_count, 0)
+
+    # ---- V2.5 Batches 1-3: Day-Night dual difficulty, contact tracking, instant openings, unexposed due weakness ----
+    def test_V25_day_night_pack_contact_instant_opening_and_unexposed_weakness(self) -> None:
+        import copy
+        from backend.topics.coach import detect_possible_recitation, validate_day_pack
+
+        self._enable_mock_keys()
+
+        # 1) Deterministic validate_day_pack unit checks against §5.2 fixture & §5.3 rejection rules
+        src_sents = [
+            {"id": "s1", "text": "A mid-size software company moved its weekly team meetings from Friday mornings to Thursday afternoons to give employees an uninterrupted block of time for focused work."},
+            {"id": "s2", "text": "Employees can still answer urgent client calls on Friday, but internal check-ins are off the calendar."},
+            {"id": "s3", "text": "Several managers noticed that people stopped putting off tricky projects until the following week."},
+        ]
+        valid_pack = {
+            "status": "ok",
+            "writing": {
+                "sid": "s1",
+                "quote": "an uninterrupted block of time",
+                "meaning_zh": "一整段不被打断的时间",
+                "intent_zh": "用自己的话说说你需要一段不被打断的时间做什么。",
+            },
+            "spoken": [
+                {"role": "change", "text": "They moved their Friday morning meetings to Thursday afternoons.", "refs": ["s1"], "action": "moved"},
+                {"role": "impact", "text": "Now people can focus on work, but they can still take urgent calls from clients.", "refs": ["s1", "s2"], "action": "take"},
+                {"role": "take", "text": "I'd use that time to catch up on paperwork.", "refs": [], "action": "catch up on"},
+                {"role": "ask", "text": "What would you do with a quiet morning like that?", "refs": []},
+            ],
+            "frame": "catch up on",
+            "opening": {
+                "refs": ["s1", "s2"],
+                "scene_zh": "你负责排会，新同事想把例会改回周五上午。",
+                "line": "Can we move our team meeting back to Friday morning?",
+            },
+        }
+        ok, reason = validate_day_pack(valid_pack, src_sents)
+        self.assertTrue(ok, f"Expected valid pack, got rejected: {reason}")
+
+        # Stiff phrasing rejected
+        bad_stiff = copy.deepcopy(valid_pack)
+        bad_stiff["spoken"][0]["text"] = "While Friday defines quiet work, Thursday focuses on meetings."
+        self.assertFalse(validate_day_pack(bad_stiff, src_sents)[0])
+
+        # Bare "What do you think?" rejected
+        bad_ask = copy.deepcopy(valid_pack)
+        bad_ask["spoken"][3]["text"] = "What do you think?"
+        self.assertFalse(validate_day_pack(bad_ask, src_sents)[0])
+
+        # >300 chars rejected
+        bad_long = copy.deepcopy(valid_pack)
+        bad_long["spoken"][1]["text"] = "Now people can really focus on deep software engineering work while still taking very urgent customer phone calls all afternoon."
+        self.assertFalse(validate_day_pack(bad_long, src_sents)[0])
+
+        # Opening leaking `frame` rejected
+        bad_leak = copy.deepcopy(valid_pack)
+        bad_leak["opening"]["line"] = "Can I catch up on my meetings on Friday morning?"
+        self.assertFalse(validate_day_pack(bad_leak, src_sents)[0])
+
+        # Recitation detector: >=2 sentences with >=8 consecutive words -> True; short phrase reuse -> False
+        self.assertTrue(
+            detect_possible_recitation(
+                "They moved their Friday morning meetings to Thursday afternoons. Now people can focus on work, but they can still take urgent calls from clients.",
+                valid_pack["spoken"],
+            )
+        )
+        self.assertFalse(
+            detect_possible_recitation(
+                "Actually I would rather keep Friday free so I can catch up on paperwork and finish reports.",
+                valid_pack["spoken"],
+            )
+        )
+
+        # 2) Daily catalog & curated daytime article (zero LLM latency)
+        cat = self.client.get("/api/topics/daily-catalog").json()
+        self.assertGreaterEqual(len(cat["openings"]), 6)
+        self.assertGreaterEqual(len(cat["curated_articles"]), 3)
+        art_id = cat["curated_articles"][0]["article_id"]
+
+        u_day = self.client.post(
+            "/api/topics",
+            json={"kind": "topic", "curated_article_id": art_id, "daily_entry": "article"},
+        ).json()
+        uid_day = u_day["id"]
+        pack = u_day["snapshot"]["daily"]["pack"]
+        self.assertEqual(pack["status"], "ok")
+        self.assertEqual(len(pack["spoken"]), 4)
+
+        # Before daytime contact, list_units daily_summary has no contact_day
+        listed_before = next(x for x in self.client.get("/api/topics").json()["items"] if x["id"] == uid_day)
+        self.assertIsNone(listed_before["daily_summary"]["contact_day"])
+
+        # Record real daytime contact (read + played ended + transcript seen)
+        sids = [s["id"] for s in u_day["snapshot"]["reading"]["sentences"]]
+        r_exp = self.client.post(
+            f"/api/topics/{uid_day}/exposures",
+            json={
+                "view": "day_read",
+                "source_ids": sids,
+                "source_hash": pack["source_hash"],
+                "played": "ended",
+                "transcript_seen": True,
+            },
+        )
+        self.assertEqual(r_exp.status_code, 200)
+        listed_after = next(x for x in self.client.get("/api/topics").json()["items"] if x["id"] == uid_day)
+        self.assertTrue(listed_after["daily_summary"]["contact_day"])
+        self.assertEqual(listed_after["daily_summary"]["played"], "ended")
+        self.assertEqual(listed_after["daily_summary"]["opening_id"], f"pack_{pack['id']}")
+
+        # Synthesize day_demo full 4-sentence audio & single sentence s0
+        fake_tts_resp = mock.MagicMock(status_code=200, content=_make_wav_bytes(1.5))
+        with mock.patch("backend.plugins.azure_tts.httpx.post", return_value=fake_tts_resp):
+            r_sp_full = self.client.post(
+                f"/api/topics/{uid_day}/speech",
+                json={"source_id": f"day_{pack['id']}", "variant": "day_demo"},
+            )
+            self.assertEqual(r_sp_full.status_code, 200, r_sp_full.text)
+            self.assertIn(pack["spoken"][0]["text"], r_sp_full.json()["text"])
+
+            r_sp_s0 = self.client.post(
+                f"/api/topics/{uid_day}/speech",
+                json={"source_id": f"day_{pack['id']}_s0", "variant": "day_demo"},
+            )
+            self.assertEqual(r_sp_s0.status_code, 200, r_sp_s0.text)
+            self.assertEqual(r_sp_s0.json()["text"], pack["spoken"][0]["text"])
+
+        # Optional daytime 1-sentence writing (scope="day") does NOT touch rehearsal or spoken streaks!
+        day_write_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "summary_zh": "表达自然清晰。",
+                "items": [{
+                    "prompt_id": "w1",
+                    "passed": True,
+                    "error_tags": [],
+                    "issues_zh": [],
+                    "minimal_written": "I need an uninterrupted block of time to finish my report.",
+                    "concise_spoken": "I need an uninterrupted block of time to finish my report.",
+                }],
+                "detected_weaknesses": [],
+            }),
+        }
+        cur_day = self.client.get(f"/api/topics/{uid_day}").json()
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=day_write_llm):
+            u_dw = self.client.post(
+                f"/api/topics/{uid_day}/rehearsal/write",
+                json={
+                    "scope": "day",
+                    "prompt_set_id": pack["id"],
+                    "answers": [{"prompt_id": "w1", "answer": "I need an uninterrupted block of time to finish my report."}],
+                },
+                headers={"If-Match": f'"{cur_day["revision"]}"'},
+            ).json()
+        self.assertEqual(u_dw["snapshot"]["daily"]["write_audit"]["pack_id"], pack["id"])
+        self.assertNotIn("write_audit", u_dw["snapshot"].get("rehearsal") or {})
+
+        # Evening B: open same-article role-play with pack opening_id (zero LLM calls!)
+        with mock.patch("backend.plugins.llm_client.generate_text") as m_llm_open:
+            u_ev_b = self.client.post(
+                f"/api/topics/{uid_day}/questions",
+                json={"opening_id": f"pack_{pack['id']}", "daily_mode": True},
+                headers={"If-Match": f'"{u_dw["revision"]}"'},
+            ).json()
+            self.assertEqual(m_llm_open.call_count, 0)
+        self.assertEqual(u_ev_b["stage"], "chat")
+        self.assertEqual(u_ev_b["snapshot"]["chat"]["turns"][0]["text"], pack["opening"]["line"])
+
+        # 3) Evening C: unknown opening_id -> 422; valid Busuu instant opening hides target phrase & due_weakness_id!
+        r_bad_open = self.client.post(
+            "/api/topics",
+            json={"kind": "topic", "input": "test", "opening_id": "nonexistent_opening_999"},
+        )
+        self.assertEqual(r_bad_open.status_code, 422)
+
+        # Create 2 due weaknesses (preposition exposed today, article unexposed today) -> scheduler MUST pick article!
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        conn = storage.get_conn()
+        try:
+            wk_prep = scheduler.record_weakness_error_in_conn(
+                conn, unit_id="old_p", category="preposition", pattern_key="prep_in_on",
+                label_zh="时间介词 in/on 混用", quote="in Friday", fix="on Friday",
+                local_day="2026-12-01", evidence_suffix="p1",
+                now_utc=datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc),
+            )
+            # Mark preposition exposed today so daily chat avoids repeating same category!
+            scheduler.record_weakness_error_in_conn(
+                conn, unit_id="day_w", category="preposition", pattern_key="prep_in_on",
+                label_zh="时间介词 in/on 混用", quote="in Monday", fix="on Monday",
+                local_day=today_str, evidence_suffix="p2",
+                now_utc=datetime.now(timezone.utc),
+            )
+            wk_art = scheduler.record_weakness_error_in_conn(
+                conn, unit_id="old_a", category="article", pattern_key="missing_a",
+                label_zh="单数可数名词漏用 a/an", quote="I have meeting.", fix="I have a meeting.",
+                local_day="2026-12-01", evidence_suffix="a1",
+                now_utc=datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc),
+            )
+            conn.commit()
+            picked = scheduler.select_one_unexposed_due_weakness_in_conn(conn, local_day=today_str)
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked["id"], wk_art["id"])
+        finally:
+            conn.close()
+
+        u_busuu = self.client.post(
+            "/api/topics",
+            json={
+                "kind": "topic",
+                "input": "改牙医预约",
+                "opening_id": "open_dentist_v1",
+                "daily_entry": "busuu",
+                "busuu_target_phrase": "push back the appointment",
+            },
+        ).json()
+        self.assertEqual(u_busuu["stage"], "chat")
+        self.assertNotIn("push back", u_busuu["title"].lower())
+        # Client response MUST NOT leak hidden due_weakness_id while chat is active!
+        self.assertNotIn("due_weakness_id", (u_busuu["snapshot"]["chat"].get("daily_context") or {}))
+        # Verify it IS frozen server-side in DB
+        raw_u = topics_db.get_unit(u_busuu["id"])
+        self.assertEqual(raw_u["snapshot"]["chat"]["daily_context"]["due_weakness_id"], wk_art["id"])
+
+    # ---- V2.5+: Daily real RSS picks (investing/business/tech), CEFR A1-C2 levels, draggable duration range ----
+    def test_V25_daily_picks_cefr_levels_and_duration_range(self) -> None:
+        from backend.topics import coach, daily_feeds
+
+        # 1) CEFR A1..C2 word range scaling
+        lo_a1, hi_a1, _, _, _ = coach.target_word_range_for_duration("A1", "normal", 4, 6)
+        lo_c1, hi_c1, _, _, _ = coach.target_word_range_for_duration("C1", "normal", 4, 6)
+        self.assertLess(lo_a1, lo_c1)
+        self.assertLess(hi_a1, hi_c1)
+        self.assertGreater(coach.estimate_reading_minutes(500, "A2"), coach.estimate_reading_minutes(500, "C1"))
+
+        # 2) Daily picks with mocked RSS feed parses, caches by local_day, rotates via exclude_ids, and opens real unit
+        fake_rss = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+          <channel>
+            <title>Value Investing Feed</title>
+            <item>
+              <title>Why Economic Moats Compound Quietly Over Decades</title>
+              <link>https://example.com/moats-compound</link>
+              <pubDate>Sun, 27 Dec 2026 08:00:00 +0000</pubDate>
+              <description>Long-term investors focus on durable reinvestment runways and disciplined capital allocation.</description>
+              <content:encoded><![CDATA[<p>""" + ("Durable competitive advantages allow businesses to reinvest cash at high returns on capital for many years. " * 25) + """</p>]]></content:encoded>
+            </item>
+            <item>
+              <title>Capital Allocation Lessons From Berkshire Hathaway</title>
+              <link>https://example.com/berkshire-capital</link>
+              <pubDate>Sat, 26 Dec 2026 08:00:00 +0000</pubDate>
+              <description>How decentralized management and patient balance sheets create asymmetric returns.</description>
+              <content:encoded><![CDATA[<p>""" + ("Patient capital allocation separates great compounders from average companies across full market cycles. " * 20) + """</p>]]></content:encoded>
+            </item>
+          </channel>
+        </rss>"""
+
+        fake_resp = mock.MagicMock(status_code=200, text=fake_rss)
+        with mock.patch("backend.topics.daily_feeds.httpx.Client") as m_client:
+            m_client.return_value.__enter__.return_value.get.return_value = fake_resp
+            r1 = self.client.get(
+                "/api/topics/daily-picks?category=investing&level=C1&min_minutes=3&max_minutes=6"
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            d1 = r1.json()
+            self.assertFalse(d1["offline_fallback"])
+            self.assertEqual(d1["level"], "C1")
+            self.assertEqual(len(d1["items"]), 2)
+            cid0 = d1["items"][0]["candidate_id"]
+
+            # Second call same day hits SQLite cache without network!
+            r2 = self.client.get(
+                f"/api/topics/daily-picks?category=investing&level=B2&min_minutes=3&max_minutes=6&exclude_ids={cid0}"
+            )
+            self.assertEqual(r2.status_code, 200)
+            d2 = r2.json()
+            self.assertEqual(len(d2["items"]), 1)
+            self.assertNotEqual(d2["items"][0]["candidate_id"], cid0)
+
+        # Pick item into a real search unit at level C1 -> full text already populated!
+        r_create = self.client.post(
+            "/api/topics",
+            json={"kind": "search", "candidate_id": cid0, "level": "C1"},
+        )
+        self.assertEqual(r_create.status_code, 201, r_create.text)
+        u_real = r_create.json()
+        self.assertEqual(u_real["snapshot"]["source"]["access"], "full")
+        self.assertIn("Durable competitive advantages", u_real["snapshot"]["source"]["raw_text"])
+
+        # 3) Offline fallback returns curated stories gracefully when feeds fail
+        with mock.patch("backend.topics.daily_feeds._fetch_one_feed", return_value=[]):
+            r_off = self.client.get("/api/topics/daily-picks?category=tech&level=A2&refresh=true")
+            self.assertEqual(r_off.status_code, 200)
+            self.assertTrue(r_off.json()["offline_fallback"])
+            self.assertGreaterEqual(len(r_off.json()["items"]), 3)
+
+        # 4) Contextual unfamiliar vocab auto-highlight + POST /word-explain caching
+        self._enable_mock_keys()
+        u_cur = self.client.post(
+            "/api/topics",
+            json={"kind": "topic", "curated_article_id": "curated_fewer_choices_v1", "daily_entry": "article"},
+        ).json()
+        uid_c = u_cur["id"]
+        pre_vocab = u_cur["snapshot"]["daily"]["pack"].get("vocab") or []
+        self.assertGreaterEqual(len(pre_vocab), 4)
+
+        # Pre-annotated word returns immediately with 0 LLM calls!
+        with mock.patch("backend.plugins.llm_client.generate_text") as m_llm:
+            r_pre = self.client.post(
+                f"/api/topics/{uid_c}/word-explain",
+                json={"word": "negotiate", "sid": "s2", "level": "B1+"},
+            )
+            self.assertEqual(r_pre.status_code, 200, r_pre.text)
+            self.assertTrue(r_pre.json()["cached"])
+            self.assertEqual(m_llm.call_count, 0)
+
+        # Arbitrary non-pre-annotated word calls LLM once, then hits vocab_cache on 2nd tap!
+        explain_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "word": "pallets",
+                "ipa": "/ˈpælɪts/",
+                "pos": "noun",
+                "simple_en": "Flat wooden platforms used to move big stacks of boxes in a warehouse.",
+                "example_en": "Workers rolled two heavy pallets of water bottles onto the floor.",
+                "zh": "货盘、托盘",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=explain_llm) as m_llm2:
+            r_w1 = self.client.post(
+                f"/api/topics/{uid_c}/word-explain",
+                json={"word": "pallets", "sid": "s7", "level": "B1+"},
+            )
+            self.assertEqual(r_w1.status_code, 200, r_w1.text)
+            self.assertFalse(r_w1.json()["cached"])
+            self.assertIn("Flat wooden platforms", r_w1.json()["item"]["simple_en"])
+            self.assertEqual(m_llm2.call_count, 1)
+
+            r_w2 = self.client.post(
+                f"/api/topics/{uid_c}/word-explain",
+                json={"word": "pallets", "sid": "s7", "level": "B1+"},
+            )
+            self.assertEqual(r_w2.status_code, 200)
+            self.assertTrue(r_w2.json()["cached"])
+            self.assertEqual(m_llm2.call_count, 1)
+
+        # 5) Unknown vocabulary notebook: mark single + batch unknown, verify source/date, toggle mastered, delete
+        r_add = self.client.post(
+            f"/api/topics/{uid_c}/unknown-words",
+            json={
+                "items": [
+                    {
+                        "word": "pallets",
+                        "sid": "s7",
+                        "ipa": "/ˈpælɪts/",
+                        "simple_en": "Flat wooden platforms used to move stacks of boxes.",
+                        "zh": "货盘",
+                    },
+                    {
+                        "word": "negotiate",
+                        "sid": "s2",
+                        "simple_en": "Talk with a seller to get a better price.",
+                        "zh": "议价",
+                    },
+                ]
+            },
+        )
+        self.assertEqual(r_add.status_code, 200, r_add.text)
+        self.assertEqual(len(r_add.json()["unit_unknown_words"]), 2)
+        first_vid = r_add.json()["unit_unknown_words"][0]["id"]
+        self.assertTrue(r_add.json()["unit_unknown_words"][0]["added_day"])
+        self.assertTrue(r_add.json()["unit_unknown_words"][0]["source_title"])
+        self.assertTrue(r_add.json()["unit_unknown_words"][0]["context_sentence"])
+
+        v_list = self.client.get("/api/vocab?status=to_learn").json()
+        self.assertEqual(v_list["counts"]["to_learn"], 2)
+        self.assertEqual(len(v_list["items"]), 2)
+
+        # Mark first word mastered -> drops to 1 to_learn, 1 mastered
+        r_patch = self.client.patch(f"/api/vocab/{first_vid}", json={"status": "mastered"})
+        self.assertEqual(r_patch.status_code, 200)
+        v_after = self.client.get(f"/api/vocab?unit_id={uid_c}&status=to_learn").json()
+        self.assertEqual(len(v_after["items"]), 1)
+        self.assertEqual(v_after["counts"]["mastered"], 1)
+
+        # Delete second word
+        second_vid = v_after["items"][0]["id"]
+        r_del = self.client.delete(f"/api/vocab/{second_vid}")
+        self.assertEqual(r_del.status_code, 200)
+        self.assertEqual(self.client.get("/api/vocab?status=to_learn").json()["counts"]["to_learn"], 0)
+
+    # ---- V2.6: RPG 2-part pure-reference turn scaffold, surgical micro-polish, vocab reuse, free turns ----
+    def test_V26_rpg_scaffold_micro_polish_and_vocab_reuse(self) -> None:
+        self._enable_mock_keys()
+        u = self.client.post(
+            "/api/topics",
+            json={"kind": "topic", "curated_article_id": "curated_fewer_choices_v1", "daily_entry": "article"},
+        ).json()
+        uid = u["id"]
+        # Mark an article word as unknown so it flows into chat scaffold & reuse detection
+        r_unk = self.client.post(
+            f"/api/topics/{uid}/unknown-words",
+            json={"items": [{"word": "trade-off", "sid": "s4", "simple_en": "Giving up one thing to get another.", "zh": "权衡取舍"}]},
+        )
+        self.assertEqual(r_unk.status_code, 200)
+        unk_id = r_unk.json()["unit_unknown_words"][0]["id"]
+
+        # Open Turn 0
+        u_open = self.client.post(
+            f"/api/topics/{uid}/questions",
+            json={"opening_id": "open_article_generic_v1", "daily_mode": True},
+        ).json()
+        q0_id = u_open["snapshot"]["chat"]["turns"][0]["id"]
+
+        # 1) Turn 0 scaffold generation + caching
+        sc_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "chunks": [
+                    {"tag_zh": "提方案", "phrase": "What if we ...?", "meaning_zh": "要是我们……怎么样"},
+                    {"tag_zh": "转折", "phrase": "That makes sense, though ...", "meaning_zh": "有道理，不过……"},
+                    {"tag_zh": "加条件", "phrase": "as long as ...", "meaning_zh": "只要……"},
+                ],
+                "words": [
+                    {"word": "trade-off", "zh": "权衡取舍", "from_article": True},
+                    {"word": "gift card", "zh": "礼品卡", "from_article": False},
+                    {"word": "cash-only", "zh": "只收现金", "from_article": False},
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=sc_llm) as m_sc:
+            r_sc1 = self.client.post(f"/api/topics/{uid}/scaffold", json={"turn_id": q0_id})
+            self.assertEqual(r_sc1.status_code, 200, r_sc1.text)
+            self.assertFalse(r_sc1.json()["cached"])
+            self.assertEqual(len(r_sc1.json()["scaffold"]["chunks"]), 3)
+            self.assertTrue(r_sc1.json()["scaffold"]["words"][0]["from_article"])
+
+            r_sc2 = self.client.post(f"/api/topics/{uid}/scaffold", json={"turn_id": q0_id})
+            self.assertTrue(r_sc2.json()["cached"])
+            self.assertEqual(m_sc.call_count, 1)
+
+        # 2) Submit learner turn using the article unknown word ("trade-off") + scaffold_visible=True
+        r_turn = self.client.post(
+            f"/api/topics/{uid}/turns",
+            json={
+                "question_id": q0_id,
+                "text": "What if we accept that trade-off as long as customer save time?",
+                "scaffold_visible": True,
+            },
+        )
+        self.assertEqual(r_turn.status_code, 200, r_turn.text)
+        t_obj = r_turn.json()["turn"]
+        self.assertTrue(t_obj["scaffold_visible"])
+        self.assertEqual([w["id"] for w in t_obj["used_vocab_words"]], [unk_id])
+
+        # 3) Surgical micro-polish on that turn (preserves skeleton, cached on 2nd call)
+        pol_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "already_clean": False,
+                "minimal_fix": "What if we accept that trade-off as long as customers save time?",
+                "note_zh": "customer 泛指顾客，改为复数 customers 即可。",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=pol_llm) as m_pol:
+            r_p1 = self.client.post(f"/api/topics/{uid}/turns/{t_obj['id']}/polish")
+            self.assertEqual(r_p1.status_code, 200, r_p1.text)
+            self.assertFalse(r_p1.json()["cached"])
+            self.assertIn("customers", r_p1.json()["polish"]["minimal_fix"])
+            self.assertTrue(r_p1.json()["polish"]["diff"])
+
+            r_p2 = self.client.post(f"/api/topics/{uid}/turns/{t_obj['id']}/polish")
+            self.assertTrue(r_p2.json()["cached"])
+            self.assertEqual(m_pol.call_count, 1)
+
+        # 4) Follow-up daily question returns fresh refreshed scaffold in the SAME LLM call
+        next_q_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "reply": "Fair point, though some regulars might still miss their favorite brands.",
+                "purpose": "daily_info_gap",
+                "opportunity_candidates": [],
+                "scaffold": {
+                    "chunks": [
+                        {"tag_zh": "补充", "phrase": "In that case, ...", "meaning_zh": "那样的话……"},
+                        {"tag_zh": "追问", "phrase": "How many people actually ...?", "meaning_zh": "到底有多少人真的……"},
+                    ],
+                    "words": [
+                        {"word": "regulars", "zh": "老顾客", "from_article": False},
+                        {"word": "renewal rate", "zh": "续费率", "from_article": False},
+                    ],
+                },
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=next_q_llm):
+            u_next = self.client.post(
+                f"/api/topics/{uid}/questions",
+                json={"after_turn_id": t_obj["id"], "daily_mode": True},
+            ).json()
+        latest_c = u_next["snapshot"]["chat"]["turns"][-1]
+        self.assertEqual(len(latest_c["scaffold"]["chunks"]), 2)
+        self.assertEqual(latest_c["scaffold"]["words"][0]["word"], "regulars")
+
+        # 5) Universal plot-free spoken blocks (schema_v=2) + combo_tip_zh + force=True refresh + carry_over
+        v2_sc_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "combo_tip_zh": "可以先用「接话转折」回应对方，再接「加条件」或直接「追问后果」。",
+                "chunk_ids": ["makes_sense_but", "what_if_we", "as_long_as", "what_happens_if", "nonexistent_id"],
+                "words": [
+                    {"word": "backup plan", "zh": "备用方案", "from_article": False},
+                    {"word": "trade-off", "zh": "权衡取舍", "from_article": True},
+                    {"word": "run out of", "zh": "用完", "from_article": False},
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=v2_sc_llm):
+            r_v2 = self.client.post(f"/api/topics/{uid}/scaffold", json={"turn_id": q0_id, "force": True})
+        self.assertEqual(r_v2.status_code, 200, r_v2.text)
+        self.assertFalse(r_v2.json()["cached"])
+        sc_v2 = r_v2.json()["scaffold"]
+        self.assertEqual(sc_v2["schema_v"], 2)
+        self.assertIn("接话转折", sc_v2["combo_tip_zh"])
+        # Invalid id ignored + topped up to >= 5 curated universal blocks, each with tip_zh & speak
+        self.assertGreaterEqual(len(sc_v2["chunks"]), 5)
+        self.assertTrue(all(c.get("id") and c.get("tip_zh") and c.get("speak") for c in sc_v2["chunks"]))
+        # Article unknown word sorted first
+        self.assertTrue(sc_v2["words"][0]["from_article"])
+        self.assertEqual(sc_v2["words"][0]["word"], "trade-off")
+
+    def test_v26_progressive_targeted_practice_and_evening_script(self):
+        """V2.6: Chat mistake mining -> Stage-1 fill/fix + infinite more -> Stage-2 scene make-sentence -> Evening spoken script."""
+        self._enable_mock_keys()
+        u = self.client.post("/api/topics", json={"kind": "topic", "input": "Shop cash backup", "level": "B1+"}).json()
+        uid = u["id"]
+        u_open = self.client.post(
+            f"/api/topics/{uid}/questions",
+            json={"opening_id": "open_dentist_v1", "daily_mode": True},
+        ).json()
+        q0_id = u_open["snapshot"]["chat"]["turns"][-1]["id"]
+        self.client.post(
+            f"/api/topics/{uid}/turns",
+            json={"question_id": q0_id, "text": "Do we have coupons for sell? We can exchange coupon to cash."},
+        )
+
+        # 1) Start targeted practice -> mines real errors into targets + Stage 1 (5) + Stage 2 (3)
+        start_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "targets": [
+                    {
+                        "id": "t_1",
+                        "wrong_example": "for sell",
+                        "correct_form": "for sale",
+                        "category": "collocation",
+                        "rule_zh": "表示出售中固定用 for sale",
+                        "source_quote": "Do we have coupons for sell?",
+                        "source_fix": "Do we have coupons for sale?",
+                    },
+                    {
+                        "id": "t_2",
+                        "wrong_example": "exchange coupon to cash",
+                        "correct_form": "exchange ... for ...",
+                        "category": "prep",
+                        "rule_zh": "用 A 换 B 用介词 for",
+                        "source_quote": "We can exchange coupon to cash.",
+                        "source_fix": "We can exchange coupons for cash.",
+                    },
+                ],
+                "stage1_items": [
+                    {
+                        "target_id": "t_1",
+                        "kind": "fill",
+                        "scene_zh": "你在二手店看到一台相机，问卖不卖。",
+                        "prompt_en": "Excuse me, is this camera ______?",
+                        "wrong_word": "",
+                        "hint_zh": "出售中（2个词）",
+                        "answer": "for sale",
+                        "acceptable_answers": ["for sale"],
+                        "full_sentence": "Excuse me, is this camera for sale?",
+                        "explanation_zh": "表示在售用 for sale。",
+                    },
+                    {
+                        "target_id": "t_2",
+                        "kind": "spot",
+                        "scene_zh": "我想把美元换成加元。",
+                        "prompt_en": "Where can I exchange US dollars [to] Canadian dollars?",
+                        "wrong_word": "to",
+                        "hint_zh": "注意介词搭配",
+                        "answer": "for",
+                        "acceptable_answers": ["for"],
+                        "full_sentence": "Where can I exchange US dollars for Canadian dollars?",
+                        "explanation_zh": "exchange A for B 固定用 for。",
+                    },
+                ],
+                "stage2_items": [
+                    {
+                        "target_id": "t_1",
+                        "target_phrase": "for sale",
+                        "scene_zh": "在咖啡店看到架子上的杯子，问店员卖不卖。",
+                        "helper_words": [{"word": "mug", "zh": "马克杯"}],
+                        "model_example": "Are those mugs on the shelf for sale?",
+                    },
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=start_llm) as m_start:
+            r_st = self.client.post(f"/api/topics/{uid}/practice/start", json={})
+            self.assertEqual(r_st.status_code, 200, r_st.text)
+            self.assertFalse(r_st.json()["cached"])
+            prac = r_st.json()["practice"]
+            self.assertEqual(prac["schema_v"], 2)
+            self.assertEqual(len(prac["targets"]), 2)
+            self.assertEqual(len(prac["stage1_items"]), 2)
+            self.assertEqual(len(prac["stage2_items"]), 1)
+            # 'spot' strips accidental [brackets] so hidden error is NEVER spoiled!
+            spot_item = next(x for x in prac["stage1_items"] if x["kind"] == "spot")
+            self.assertNotIn("[to]", spot_item["prompt_en"])
+            self.assertEqual(spot_item["wrong_word"], "to")
+
+            # Cached on 2nd call
+            r_st2 = self.client.post(f"/api/topics/{uid}/practice/start", json={})
+            self.assertTrue(r_st2.json()["cached"])
+            self.assertEqual(m_start.call_count, 1)
+
+        # 2) Stage-1 deterministic instant check (wrong -> false, right -> true, arrow notation 'to -> for' -> true!)
+        s1_id = prac["stage1_items"][0]["id"]
+        r_bad = self.client.post(
+            f"/api/topics/{uid}/practice/check",
+            json={"stage": "stage1", "item_id": s1_id, "answer": "for sell"},
+        )
+        self.assertEqual(r_bad.status_code, 200)
+        self.assertFalse(r_bad.json()["passed"])
+
+        r_ok = self.client.post(
+            f"/api/topics/{uid}/practice/check",
+            json={"stage": "stage1", "item_id": s1_id, "answer": "for sale"},
+        )
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertTrue(r_ok.json()["passed"])
+
+        r_spot = self.client.post(
+            f"/api/topics/{uid}/practice/check",
+            json={"stage": "stage1", "item_id": spot_item["id"], "answer": "to -> for"},
+        )
+        self.assertEqual(r_spot.status_code, 200)
+        self.assertTrue(r_spot.json()["passed"])
+
+        # 3) Infinite more Stage-1 items on demand
+        more_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "items": [
+                    {
+                        "target_id": "t_1",
+                        "kind": "fill",
+                        "scene_zh": "路过邻居门口看到一辆自行车。",
+                        "prompt_en": "Is that old bike ______?",
+                        "wrong_word": "",
+                        "hint_zh": "出售中",
+                        "answer": "for sale",
+                        "acceptable_answers": ["for sale"],
+                        "full_sentence": "Is that old bike for sale?",
+                        "explanation_zh": "固定搭配 for sale。",
+                    }
+                ]
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=more_llm):
+            r_more = self.client.post(
+                f"/api/topics/{uid}/practice/more",
+                json={"stage": "stage1", "target_id": "t_1", "count": 1},
+            )
+        self.assertEqual(r_more.status_code, 200, r_more.text)
+        self.assertEqual(len(r_more.json()["practice"]["stage1_items"]), 3)
+
+        # 4) Stage-2 scene sentence check
+        s2_id = prac["stage2_items"][0]["id"]
+        s2_check_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "used_target": True,
+                "grammar_clean": True,
+                "passed": True,
+                "minimal_fix": "Excuse me, are those mugs for sale?",
+                "feedback_zh": "for sale 和复数疑问语序都用对了！",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=s2_check_llm):
+            r_s2 = self.client.post(
+                f"/api/topics/{uid}/practice/check",
+                json={"stage": "stage2", "item_id": s2_id, "answer": "Excuse me, are those mugs for sale?"},
+            )
+        self.assertEqual(r_s2.status_code, 200, r_s2.text)
+        self.assertTrue(r_s2.json()["passed"])
+
+        # 5) Evening spoken script weaves practiced collocations into <= 300-char natural monologue + TTS-resolvable!
+        ev_llm = {
+            "ok": True,
+            "provider": "gemini",
+            "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "title_zh": "今晚开口练：二手店换东西",
+                "context_zh": "把 for sale 和 exchange...for... 串成 3 句轻松大白话。",
+                "used_phrases": ["for sale", "exchange ... for ..."],
+                "sentences": [
+                    {"en": "I saw a nice mug for sale near my office.", "zh": "我在公司附近看到一个不错的杯子在卖。", "highlight": "for sale"},
+                    {"en": "I bought the wrong color by mistake.", "zh": "我不小心买错了颜色。", "highlight": ""},
+                    {"en": "Luckily, the shop let me exchange it for a blue one.", "zh": "幸好店里让我换了一个蓝色的。", "highlight": "exchange it for"},
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ev_llm):
+            r_ev = self.client.post(f"/api/topics/{uid}/practice/evening-script", json={})
+        self.assertEqual(r_ev.status_code, 200, r_ev.text)
+        es = r_ev.json()["evening_script"]
+        self.assertEqual(len(es["sentences"]), 3)
+        self.assertLessEqual(len(es["full_text"]), 300)
+
+        # Verify _resolve_speakable_text resolves both full evening script & individual sentence!
+        snap_latest = self.client.get(f"/api/topics/{uid}").json()["snapshot"]
+        from backend.topics import service as topic_service
+        full_txt, _ = topic_service._resolve_speakable_text(snap_latest, "evening_full", "evening_script")
+        self.assertIn("for sale", full_txt)
+        s1_txt, _ = topic_service._resolve_speakable_text(snap_latest, "es_1", "evening_script")
+        self.assertIn("nice mug for sale", s1_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

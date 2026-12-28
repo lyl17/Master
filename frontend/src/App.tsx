@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AudioWaveform, BookOpenText, Library, Settings, SlidersHorizontal } from "lucide-react";
+import { AudioWaveform, BookOpenText, FolderPlus, Library, MoreHorizontal, Settings, SlidersHorizontal } from "lucide-react";
 import { api } from "./api";
 import { topicsApi } from "./api/topics";
 import type { Material, PracticeSession, PublicSettings } from "./types";
@@ -13,11 +13,16 @@ type Page = "topics" | "studio" | "library" | "settings";
 
 export default function App() {
   const [page, setPage] = useState<Page>("topics");
+  const [topicFullMode, setTopicFullMode] = useState(false);
+  const [homeResetTick, setHomeResetTick] = useState(0);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
   const [materials, setMaterials] = useState<Material[]>([]);
   const [sessions, setSessions] = useState<PracticeSession[]>([]);
   const [activeSession, setActiveSession] = useState<PracticeSession | null>(null);
   const [settings, setSettings] = useState<PublicSettings | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [v1Loaded, setV1Loaded] = useState(false);
+  const [loadingV1, setLoadingV1] = useState(false);
   const [backendOk, setBackendOk] = useState<boolean | null>(null);
 
   // Explicit Master V2 navigation contexts (prevent global activeSession hijacking!)
@@ -33,11 +38,46 @@ export default function App() {
   const [libraryExpressionSubTab, setLibraryExpressionSubTab] = useState<"expressions" | "weaknesses">("expressions");
   const [navNotice, setNavNotice] = useState<string | null>(null);
   const topicDrillCtxRef = useRef<TopicDrillContext | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     topicDrillCtxRef.current = topicDrillContext;
   }, [topicDrillContext]);
 
+  // Close "⋯" dropdown on outside click or Escape
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [moreMenuOpen]);
+
+  // Lightweight boot: check backend & settings only so "今天" paints immediately without loading V1 assets
+  useEffect(() => {
+    api
+      .getSettings()
+      .then((cfg) => {
+        setBackendOk(true);
+        setSettings(cfg);
+      })
+      .catch(() => {
+        setBackendOk(false);
+      });
+  }, []);
+
   const loadAll = useCallback(async () => {
+    setLoadingV1(true);
     try {
       const [mats, sess, cfg] = await Promise.all([
         api.listMaterials(),
@@ -48,6 +88,7 @@ export default function App() {
       setMaterials(mats);
       setSessions(sess);
       setSettings(cfg);
+      setV1Loaded(true);
       setActiveSession((prev) => {
         // NEVER let async loadAll overwrite/hijack an active Topic Drill target material (A03)!
         const drillCtx = topicDrillCtxRef.current;
@@ -55,8 +96,7 @@ export default function App() {
           if (prev && prev.material_id === drillCtx.materialId) {
             return sess.find((s) => s.id === prev.id) ?? prev;
           }
-          const matching = sess.find((s) => s.material_id === drillCtx.materialId) ?? null;
-          return matching;
+          return sess.find((s) => s.material_id === drillCtx.materialId) ?? null;
         }
         if (prev && sess.some((s) => s.id === prev.id)) {
           return sess.find((s) => s.id === prev.id) ?? prev;
@@ -66,13 +106,16 @@ export default function App() {
     } catch {
       setBackendOk(false);
     } finally {
-      setLoading(false);
+      setLoadingV1(false);
     }
   }, []);
 
+  // Lazy-load V1 materials/sessions only when user enters Studio, Library, or Full Mode
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    if (!v1Loaded && (page === "studio" || page === "library" || (page === "topics" && topicFullMode))) {
+      void loadAll();
+    }
+  }, [page, topicFullMode, v1Loaded, loadAll]);
 
   const handleActivateSession = (s: PracticeSession) => {
     setActiveSession(s);
@@ -82,7 +125,6 @@ export default function App() {
     });
   };
 
-  // Update cached session metadata (e.g., debounced auto-save or verdict) WITHOUT switching activeSession
   const handleUpdateSessionCache = (s: PracticeSession) => {
     setSessions((prev) => {
       const exists = prev.some((item) => item.id === s.id);
@@ -99,20 +141,27 @@ export default function App() {
   };
 
   const navigate = (next: Page) => {
+    setMoreMenuOpen(false);
     if (next === "studio") {
-      // Direct click on Studio nav tab opens standalone V1 Studio without topic return bar
       setTopicDrillContext(null);
     }
     setPage(next);
     window.scrollTo(0, 0);
   };
 
-  // Enter existing Studio from a Topic drill with strict isolation against stale activeSession (A03)
+  const handleGoToday = () => {
+    setMoreMenuOpen(false);
+    setTopicDrillContext(null);
+    setTopicFullMode(false);
+    setPage("topics");
+    setHomeResetTick((t) => t + 1);
+    window.scrollTo(0, 0);
+  };
+
   const handleEnterStudioDrill = (ctx: TopicDrillContext) => {
     if (ctx.material) {
       handleMaterialCreated(ctx.material);
     }
-    // Clear any unrelated activeSession so material B never hijacks material A!
     const existingForDrill = sessions.find((s) => s.material_id === ctx.materialId) ?? null;
     setActiveSession(existingForDrill);
     setTopicDrillContext(ctx);
@@ -164,7 +213,6 @@ export default function App() {
         drillIndex: nextIdx,
       });
     } catch (err) {
-      // F04 fix: surface error clearly instead of silently kicking back to review
       setNavNotice(err instanceof Error ? err.message : "下一句合成失败，请稍后重试。");
       window.setTimeout(() => setNavNotice(null), 4000);
     }
@@ -182,63 +230,122 @@ export default function App() {
     }
   };
 
-  const navItems: { id: Page; label: string; icon: React.ReactNode }[] = [
-    { id: "topics", label: "主题学习", icon: <BookOpenText className="h-3.5 w-3.5" /> },
-    { id: "studio", label: "对比工作台", icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
-    { id: "library", label: "材料与记录", icon: <Library className="h-3.5 w-3.5" /> },
-    { id: "settings", label: "插件设置", icon: <Settings className="h-3.5 w-3.5" /> },
-  ];
-
-  const enabled = [
-    settings?.configured.azure && "Azure",
-    settings?.configured.llm_any && "AI",
-    settings?.configured.search_ready && "检索",
-  ].filter(Boolean);
+  const isMoreActive = page === "studio" || page === "settings" || (page === "topics" && topicFullMode);
 
   return (
     <div className="min-h-screen">
+      {/* V2.5 streamlined top nav: 今天 | 记录 | ⋯ */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xl">
-        <div className="mx-auto flex h-14 max-w-[1360px] items-center justify-between gap-2 px-3 sm:px-6">
-          <div className="flex items-center gap-2.5 md:flex-1">
+        <div className="mx-auto flex h-14 max-w-[1160px] items-center justify-between gap-2 px-4 sm:px-6">
+          <button
+            type="button"
+            onClick={handleGoToday}
+            className="flex items-center gap-2.5 text-left"
+          >
             <div className="grid size-8 place-items-center rounded-[10px] bg-sky-600 text-white">
               <AudioWaveform className="size-5" />
             </div>
-            <span className="hidden text-[15px] font-semibold tracking-tight sm:block">English Mimic Studio</span>
-          </div>
-          <nav aria-label="主导航" className="flex h-full items-stretch gap-1 overflow-x-auto sm:gap-4">
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={page === item.id ? "page" : undefined}
-                onClick={() => navigate(item.id)}
-                className={`inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1.5 pt-0.5 text-xs font-medium transition sm:gap-1.5 sm:px-2 sm:text-[13px] ${
-                  page === item.id ? "border-sky-600 text-sky-700" : "border-transparent text-slate-500 hover:text-slate-900"
-                }`}
-              >
-                {item.icon}
-                {item.label}
-              </button>
-            ))}
-          </nav>
-          <div className="hidden flex-1 justify-end md:flex">
+            <span className="text-[15px] font-semibold tracking-tight text-slate-900">Master</span>
+          </button>
+
+          <nav aria-label="主导航" className="flex h-full items-center gap-1 sm:gap-3">
             <button
               type="button"
-              onClick={() => navigate("settings")}
-              title="查看插件设置"
-              className="inline-flex items-center gap-2 text-xs text-slate-500 hover:text-sky-700"
+              aria-current={page === "topics" && !topicFullMode ? "page" : undefined}
+              onClick={handleGoToday}
+              className={`inline-flex h-full items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition ${
+                page === "topics" && !topicFullMode
+                  ? "border-sky-600 text-sky-700"
+                  : "border-transparent text-slate-500 hover:text-slate-900"
+              }`}
             >
-              <span
-                className={`size-2 rounded-full ${
-                  backendOk === false ? "bg-rose-500" : backendOk ? "bg-emerald-500" : "bg-slate-400"
-                }`}
-              />
-              {backendOk === false ? "后端离线" : backendOk ? "本地引擎在线" : "连接中"}
-              {backendOk && enabled.length > 0 && (
-                <span className="hidden border-l border-slate-200 pl-2 lg:inline">{enabled.join(" · ")} 已配置</span>
-              )}
+              <BookOpenText className="h-4 w-4" />
+              今天
             </button>
-          </div>
+
+            <button
+              type="button"
+              aria-current={page === "library" ? "page" : undefined}
+              onClick={() => navigate("library")}
+              className={`inline-flex h-full items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition ${
+                page === "library"
+                  ? "border-sky-600 text-sky-700"
+                  : "border-transparent text-slate-500 hover:text-slate-900"
+              }`}
+            >
+              <Library className="h-4 w-4" />
+              记录
+            </button>
+
+            <div className="relative" ref={moreMenuRef}>
+              <button
+                type="button"
+                aria-label="更多功能"
+                aria-expanded={moreMenuOpen}
+                onClick={() => setMoreMenuOpen((v) => !v)}
+                className={`inline-flex h-9 w-9 items-center justify-center rounded-xl transition ${
+                  isMoreActive
+                    ? "bg-sky-50 text-sky-700"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                }`}
+              >
+                <MoreHorizontal className="h-5 w-5" />
+              </button>
+
+              {moreMenuOpen && (
+                <div className="absolute right-0 top-11 z-40 w-56 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setTopicDrillContext(null);
+                      setTopicFullMode(true);
+                      setPage("topics");
+                      window.scrollTo(0, 0);
+                    }}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
+                      page === "topics" && topicFullMode
+                        ? "bg-sky-50 text-sky-800"
+                        : "text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    <FolderPlus className="h-4 w-4 text-sky-600" />
+                    <div>
+                      <div>用自己的材料 / 完整练习</div>
+                      <div className="text-[11px] font-normal text-slate-400">粘贴文章、播客或专项训练</div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => navigate("studio")}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
+                      page === "studio" ? "bg-sky-50 text-sky-800" : "text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-4 w-4 text-slate-600" />
+                    <div>
+                      <div>美音精修工作台</div>
+                      <div className="text-[11px] font-normal text-slate-400">双轨对比、唇舌指导与切片</div>
+                    </div>
+                  </button>
+
+                  <div className="my-1 border-t border-slate-100" />
+
+                  <button
+                    type="button"
+                    onClick={() => navigate("settings")}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
+                      page === "settings" ? "bg-sky-50 text-sky-800" : "text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    <Settings className="h-4 w-4 text-slate-600" />
+                    <div>设置与隐私</div>
+                  </button>
+                </div>
+              )}
+            </div>
+          </nav>
         </div>
       </header>
 
@@ -262,11 +369,14 @@ export default function App() {
           <TopicPage
             materials={materials}
             settings={settings}
+            fullMode={topicFullMode}
+            homeResetTick={homeResetTick}
             initialUnitId={topicNavTarget?.unitId}
             initialView={topicNavTarget?.view}
             initialFocusId={topicNavTarget?.focusId}
             initialSkill={topicInitialSkill}
             initialMaterialId={topicInitialMaterialId}
+            onSetFullMode={setTopicFullMode}
             onConsumeInitialTarget={() => setTopicNavTarget(null)}
             onConsumeInitialMaterial={() => setTopicInitialMaterialId(null)}
             onEnterStudioDrill={handleEnterStudioDrill}
@@ -286,7 +396,7 @@ export default function App() {
 
         {page === "studio" && (
           <StudioPage
-            loading={loading}
+            loading={loadingV1 && !v1Loaded}
             materials={materials}
             activeSession={activeSession}
             settings={settings}
@@ -298,6 +408,7 @@ export default function App() {
             onStartDailyPackFromMaterial={(mat) => {
               setTopicDrillContext(null);
               setTopicNavTarget(null);
+              setTopicFullMode(true);
               setTopicInitialMaterialId(mat.id);
               navigate("topics");
             }}
@@ -322,7 +433,6 @@ export default function App() {
               navigate("studio");
             }}
             onOpenSessionById={async (sid) => {
-              // F23 fix: if session is older than latest 50, fetch via api.getSession(sid)!
               let found = sessions.find((s) => s.id === sid) || null;
               if (!found) {
                 try {
@@ -342,9 +452,9 @@ export default function App() {
               navigate("topics");
             }}
             onStartTopicWithSkill={(sk) => {
-              // F23 fix: pass chosen skill from Weekly Report into TopicHome!
               setTopicInitialSkill(sk);
               setTopicNavTarget(null);
+              setTopicFullMode(true);
               navigate("topics");
             }}
           />

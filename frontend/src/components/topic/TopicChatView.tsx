@@ -44,8 +44,6 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
   const chat = unit.snapshot.chat;
   const turns = chat.turns || [];
   const learnerTurns = turns.filter((t) => t.role === "learner" && !t.excluded);
-  const askTurnCount = learnerTurns.filter((t) => t.turn_mode === "ask").length;
-  const answerTurnCount = learnerTurns.length - askTurnCount;
   const coachTurns = turns.filter((t) => t.role === "coach");
   const latestCoach = coachTurns[coachTurns.length - 1] || null;
   const lastTurn = turns[turns.length - 1] || null;
@@ -417,8 +415,7 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
         </div>
         <div className="flex items-center gap-2">
           <span>
-            已答 <strong className="text-slate-800">{answerTurnCount}</strong> · 已问{" "}
-            <strong className="text-indigo-700">{askTurnCount}</strong>（{learnerTurns.length} / {chat.goal} 轮）
+            已说 <strong className="text-slate-800">{learnerTurns.length}</strong> / {chat.goal} 轮
           </span>
           {!chat.locked && (
             <select
@@ -605,7 +602,7 @@ export const TopicChatView: React.FC<TopicChatViewProps> = ({
 
             {canAskExtraRound && !fetchingCoach && lastTurn && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3.5 text-xs text-sky-900">
-                <span>已完成目标 {chat.goal} 轮（答 {answerTurnCount} · 问 {askTurnCount}）！可直接复盘，或再多聊一轮。</span>
+                <span>已完成 {chat.goal} 轮对话！可直接复盘，或再多聊一轮。</span>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"

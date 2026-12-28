@@ -2400,8 +2400,11 @@ class VoiceCoachDemoRequest(BaseModel):
 @app.post("/api/coach/voice-demo")
 def api_coach_voice_demo(body: VoiceCoachDemoRequest) -> dict[str, Any]:
     from backend.core.gemini_coach import generate_voice_coach_demo
+    from backend.topics.service import require_external_consent
 
     settings = storage.get_all_settings()
+    require_external_consent(settings, "llm")
+    require_external_consent(settings, "tts")
     res = generate_voice_coach_demo(
         mode=body.mode,
         target_kind=body.target_kind,

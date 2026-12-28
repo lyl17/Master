@@ -84,39 +84,42 @@ export const TopicRehearsalView: React.FC<TopicRehearsalViewProps> = ({
   const [showExtraPrompts, setShowExtraPrompts] = useState(false);
   const [revealedSkeletons, setRevealedSkeletons] = useState<Record<string, boolean>>({});
 
-  // Upgrade #1: 3-minute quick oral skeleton substitution (4 zero-latency prompts from today's 1 telling + 1 asking)
+  // Upgrade #1 (zero-friction): concrete everyday oral warm-up drills (NEVER abstract dictionary `when_zh`!)
   const [oralDone, setOralDone] = useState<Record<string, boolean>>({});
   const [oralRevealed, setOralRevealed] = useState<Record<string, boolean>>({});
   const [showOralDrill, setShowOralDrill] = useState(true);
 
   const oralItems = useMemo(() => {
+    if (rehearsal?.oral_drills && rehearsal.oral_drills.length > 0) {
+      return rehearsal.oral_drills.slice(0, 3).map((d) => ({
+        id: d.id,
+        track: d.track,
+        cueZh: d.cue_zh,
+        skeletonEn: d.skeleton_en,
+        exampleEn: d.example_en,
+      }));
+    }
+    // Clean fallback for older units: show concrete spoken examples from today's 1 telling + 1 asking skeleton
     const pinnedTelling =
       chunks.find((c) => focusIds.includes(c.id) && c.track !== "asking") ||
       chunks.find((c) => c.track !== "asking");
     const pinnedAsking =
       chunks.find((c) => focusIds.includes(c.id) && c.track === "asking") ||
       chunks.find((c) => c.track === "asking");
-    const list: { id: string; track: "telling" | "asking"; cueZh: string; domainZh: string; starterEn: string }[] = [];
+    const list: { id: string; track: "telling" | "asking"; cueZh: string; skeletonEn: string; exampleEn: string }[] = [];
     const pushFromChunk = (ch: ReadingChunk, track: "telling" | "asking") => {
       list.push({
-        id: `${ch.id}_a`,
+        id: `${ch.id}_ex`,
         track,
-        cueZh: ch.intent_zh || ch.meaning_zh || (track === "asking" ? "用这个骨架直接发问" : "用这个骨架讲述观点"),
-        domainZh: "结合刚才读到的内容",
-        starterEn: ch.pattern,
-      });
-      list.push({
-        id: `${ch.id}_b`,
-        track,
-        cueZh: ch.when_zh || ch.meaning_zh || "换到你的工作或生活里说一遍",
-        domainZh: ch.transfer_domain_zh || "工作 / 日常生活",
-        starterEn: ch.transfer_example || ch.pattern,
+        cueZh: `先听一遍下面这句示范，再按自己的话换个词说出来（${ch.meaning_zh || (track === "asking" ? "发问" : "讲述")}）`,
+        skeletonEn: ch.pattern,
+        exampleEn: ch.transfer_example || ch.example,
       });
     };
     if (pinnedTelling) pushFromChunk(pinnedTelling, "telling");
     if (pinnedAsking) pushFromChunk(pinnedAsking, "asking");
-    return list.slice(0, 4);
-  }, [chunks, focusIds]);
+    return list;
+  }, [rehearsal?.oral_drills, chunks, focusIds]);
 
   // Upgrade #3: 2-pass blind retell (Round 1: 60s with cues -> fix 1 point -> Round 2: 40s compressed blind without cues/old transcript!)
   const [retellRound, setRetellRound] = useState<1 | 2>(attempt1 && !attempt2 ? 1 : attempt2 ? 2 : 1);
@@ -362,53 +365,102 @@ export const TopicRehearsalView: React.FC<TopicRehearsalViewProps> = ({
       ? attempt2
       : attempt1;
 
+  const appendWordBrick = (pid: string, word: string) => {
+    const cur = (answers[pid] || "").trimEnd();
+    const next = cur ? `${cur} ${word}` : word;
+    updateAnswer(pid, next);
+  };
+
   const renderPromptCard = (p: (typeof prompts)[number], idx: number) => {
     const auditItem = writeAudit?.items.find((x) => x.prompt_id === p.id);
     const isAsk = p.task_type === "asking";
-    const skeletonShown = Boolean(revealedSkeletons[p.id]);
+    const starterShown = Boolean(revealedSkeletons[p.id]);
+    const keyWords = p.key_words || [];
     return (
       <div key={p.id} className="studio-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span
               className={`rounded-md px-2 py-0.5 font-semibold ${
-                isAsk ? "bg-indigo-100 text-indigo-800" : "bg-sky-100 text-sky-800"
+                isAsk ? "bg-indigo-50 text-indigo-700" : "bg-sky-50 text-sky-700"
               }`}
             >
-              {idx + 1}. {isAsk ? "主动发问" : "基础讲述"}
+              {idx + 1}. {isAsk ? "随便问一句" : "随便说一句"}
             </span>
             {p.target_weakness_id && (
-              <span className="rounded-md bg-amber-100 px-2 py-0.5 font-medium text-amber-800">
-                含卡壳点回炉
+              <span className="rounded-md bg-amber-50 px-2 py-0.5 font-medium text-amber-800">
+                顺便练个旧卡壳点
               </span>
             )}
           </div>
-          {p.suggested_skeleton && (
+          {p.starter_en && (
             <button
               type="button"
               onClick={() => setRevealedSkeletons((prev) => ({ ...prev, [p.id]: !prev[p.id] }))}
               className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline"
             >
-              {skeletonShown ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-              {skeletonShown ? "隐藏参考骨架" : "卡住了？看参考骨架"}
+              {starterShown ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+              {starterShown ? "收起开头词" : "卡住了？看开头词"}
             </button>
           )}
         </div>
-        {skeletonShown && p.suggested_skeleton && (
-          <div className="mt-2 rounded-lg bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] text-slate-700">
-            参考骨架：{p.suggested_skeleton}
+
+        {/* Friendly plain-Chinese chat intent FIRST so learner grasps it in 2 seconds */}
+        <p className="mt-2.5 text-[15px] font-semibold leading-snug text-slate-900">
+          {p.intent_zh || p.situation_en}
+        </p>
+        {p.intent_zh && p.situation_en && (
+          <p lang="en" className="mt-1 text-xs leading-relaxed text-slate-500">
+            {p.situation_en}
+          </p>
+        )}
+
+        {/* Controlled practice scaffolding ON: show skeleton & clickable word bricks directly! */}
+        {(p.suggested_skeleton || keyWords.length > 0 || (starterShown && p.starter_en)) && (
+          <div className="mt-3 space-y-2 rounded-xl bg-slate-50/90 px-3 py-2.5 text-xs">
+            {p.suggested_skeleton && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-500">可直接套用骨架：</span>
+                <span lang="en" className="rounded-md bg-white px-2 py-0.5 font-medium text-sky-800 ring-1 ring-sky-200/80">
+                  {p.suggested_skeleton}
+                </span>
+              </div>
+            )}
+            {keyWords.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-500">可用词砖（点一下填入）：</span>
+                {keyWords.map((kw, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => appendWordBrick(p.id, kw)}
+                    className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200 transition hover:bg-sky-50 hover:text-sky-800 hover:ring-sky-300"
+                  >
+                    + {kw}
+                  </button>
+                ))}
+              </div>
+            )}
+            {starterShown && p.starter_en && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-500">起手词：</span>
+                <button
+                  type="button"
+                  onClick={() => appendWordBrick(p.id, p.starter_en!)}
+                  className="rounded-md bg-sky-50 px-2 py-0.5 font-medium text-sky-800 hover:bg-sky-100"
+                >
+                  {p.starter_en}（点击填入）
+                </button>
+              </div>
+            )}
           </div>
         )}
-        <p lang="en" className="mt-2.5 text-sm font-semibold text-slate-900">
-          {p.situation_en}
-        </p>
-        <p className="mt-1 text-xs text-slate-500">意图：{p.intent_zh}</p>
 
         <textarea
           rows={2}
           value={answers[p.id] ?? ""}
           onChange={(e) => updateAnswer(p.id, e.target.value)}
-          placeholder={isAsk ? "先不看提示，直接写出你要问的英文问句…" : "先不看提示，直接写出 1–2 句简洁自然的英文…"}
+          placeholder={isAsk ? "像跟朋友聊天一样，写出 1 句简单英文问句即可…" : "像跟朋友聊天一样，写出 1 句大白话英文即可，不用追求高级词…"}
           className="studio-input mt-3 w-full px-3.5 py-2.5 text-sm"
         />
 
@@ -520,67 +572,84 @@ export const TopicRehearsalView: React.FC<TopicRehearsalViewProps> = ({
             </div>
           )}
 
-      {/* Step 2A: Quick Oral Substitution + Focused Short Writing */}
+      {/* Step 2A: Effortless Oral Warm-up + 1 Casual Short Sentence */}
       {subStep === "write" && (
         <div className="space-y-4">
-          {/* Upgrade #1: 3-minute Oral Skeleton Substitution */}
+          {/* Zero-friction Oral Skeleton Warm-up: concrete facts given + skeleton visible + 1-tap audio! */}
           {oralItems.length > 0 && (
-            <div className="studio-card border-indigo-100 bg-indigo-50/30 p-4">
+            <div className="studio-card p-4 sm:p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <span className="text-xs font-semibold text-indigo-800">
-                    热身（2–3 分钟）· 口头骨架快换（已完成 {Object.values(oralDone).filter(Boolean).length}/{oralItems.length}）
+                  <span className="text-xs font-semibold text-sky-700">
+                    热身（1–2 分钟）· 照着骨架开口套用（已完成 {Object.values(oralDone).filter(Boolean).length}/{oralItems.length}）
                   </span>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    先不看英文，看到中文意图后 4 秒内直接开口造一句，卡住再点「看骨架」。
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    现成意思已备好，不用自己编内容——顺着骨架张嘴说一遍，拿不准就点「听示范」跟着念。
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setShowOralDrill((v) => !v)}
-                  className="text-xs font-medium text-indigo-700 hover:underline"
+                  className="text-xs font-medium text-slate-500 hover:text-sky-700"
                 >
                   {showOralDrill ? "收起热身" : "展开热身"}
                 </button>
               </div>
               {showOralDrill && (
-                <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="mt-3 space-y-2.5">
                   {oralItems.map((it) => {
                     const done = Boolean(oralDone[it.id]);
                     const shown = Boolean(oralRevealed[it.id]);
                     return (
                       <div
                         key={it.id}
-                        className={`rounded-xl border p-3 text-xs transition ${
-                          done ? "border-emerald-200 bg-emerald-50/60" : "border-slate-200 bg-white"
+                        className={`rounded-xl border p-3.5 text-xs transition ${
+                          done ? "border-emerald-200 bg-emerald-50/50" : "border-slate-200/90 bg-slate-50/50"
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                              it.track === "asking"
-                                ? "bg-indigo-100 text-indigo-800"
-                                : "bg-sky-100 text-sky-800"
-                            }`}
-                          >
-                            {it.track === "asking" ? "口头提问" : "口头讲述"} · {it.domainZh}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setOralDone((p) => ({ ...p, [it.id]: !p[it.id] }))}
-                            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
-                              done ? "bg-emerald-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                            }`}
-                          >
-                            <Check className="h-3 w-3" />
-                            {done ? "已说出" : "说出打卡"}
-                          </button>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                it.track === "asking"
+                                  ? "bg-indigo-50 text-indigo-700"
+                                  : "bg-sky-50 text-sky-700"
+                              }`}
+                            >
+                              {it.track === "asking" ? "口头提问" : "口头讲述"}
+                            </span>
+                            {it.skeletonEn && (
+                              <span lang="en" className="rounded bg-white px-2 py-0.5 font-medium text-sky-800 ring-1 ring-slate-200">
+                                {it.skeletonEn}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void speakSentence(`oral_${it.id}`, it.exampleEn)}
+                              className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-1 text-[11px] font-medium text-sky-700 ring-1 ring-slate-200 hover:bg-sky-50"
+                            >
+                              <Volume2 className="h-3 w-3" />
+                              听示范
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setOralDone((p) => ({ ...p, [it.id]: !p[it.id] }))}
+                              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${
+                                done ? "bg-emerald-600 text-white" : "bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100"
+                              }`}
+                            >
+                              <Check className="h-3 w-3" />
+                              {done ? "已说出" : "说出打卡"}
+                            </button>
+                          </div>
                         </div>
-                        <p className="mt-2 font-medium text-slate-800">{it.cueZh}</p>
+                        <p className="mt-2 text-[13px] font-medium text-slate-900">{it.cueZh}</p>
                         <div className="mt-2">
                           {shown ? (
-                            <p lang="en" className="rounded bg-slate-50 px-2 py-1 font-mono text-[11px] text-sky-900">
-                              {it.starterEn}
+                            <p lang="en" className="rounded-lg bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 ring-1 ring-slate-200">
+                              参考说法：{it.exampleEn}
                             </p>
                           ) : (
                             <button
@@ -588,7 +657,7 @@ export const TopicRehearsalView: React.FC<TopicRehearsalViewProps> = ({
                               onClick={() => setOralRevealed((p) => ({ ...p, [it.id]: true }))}
                               className="text-[11px] font-medium text-sky-700 hover:underline"
                             >
-                              4秒想不出？点此看参考骨架
+                              想不出来？看一句参考说法
                             </button>
                           )}
                         </div>
@@ -600,8 +669,20 @@ export const TopicRehearsalView: React.FC<TopicRehearsalViewProps> = ({
             </div>
           )}
 
-          <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
-            <strong>短写规则：</strong>每天先重点写好最卡的 <strong>1 题</strong>（另 2 题选做，已答 {answeredCount}/{prompts.length}）。不查词典，直接写 1–2 句口语暴露冠词、介词、时态和提问语序硬错。
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
+            <span>
+              <strong>轻松造 1 句：</strong>先写下面展开的 <strong>1 题</strong> 就够了（已写 {answeredCount}/{prompts.length}），用最简单的大白话写，提交看看哪几个小词容易错。
+            </span>
+            {prompts.length > 0 && !rehearsal?.oral_drills?.length && (
+              <button
+                type="button"
+                disabled={loadingPrompts}
+                onClick={() => void handleRefreshPrompts()}
+                className="shrink-0 font-semibold text-sky-700 hover:underline"
+              >
+                刷新为新版大白话题 →
+              </button>
+            )}
           </div>
 
           {loadingPrompts ? (

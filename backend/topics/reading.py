@@ -35,10 +35,11 @@ def detect_query_intent(
     default_level: str = "B1+",
 ) -> dict[str, Any]:
     q = (query or "").strip()
-    level = default_level if default_level in ("B1", "B1+", "B2") else "B1+"
-    if EASY_RE.search(q):
+    valid_levels = ("A1", "A2", "B1", "B1+", "B2", "C1", "C2")
+    level = default_level if default_level in valid_levels else "B1+"
+    if EASY_RE.search(q) and level not in ("A1", "A2"):
         level = "B1"
-    elif HARD_RE.search(q):
+    elif HARD_RE.search(q) and level not in ("C1", "C2"):
         level = "B2"
 
     # Detect pasted URL
@@ -166,6 +167,8 @@ def discover_articles(
     time_filter: str = "any",
     tz_name: str = "Asia/Shanghai",
     level: str = "B1+",
+    min_minutes: int | None = None,
+    max_minutes: int | None = None,
     exclude_ids: list[str] | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
@@ -322,14 +325,28 @@ def discover_articles(
         c["query_hash"] = query_hash
         c["expires_day"] = window["local_day"]
         wc = coach.count_english_words(c.get("content") or c.get("snippet") or "")
-        c["est_minutes"] = max(2, min(8, round(max(180, wc) / 150)))
+        c["word_count"] = wc
+        c["est_minutes"] = coach.estimate_reading_minutes(max(180, wc), intent["level"])
         c["recommended_level"] = intent["level"]
         c["query"] = query
         if not c.get("why_zh"):
             if c["access"] == "full":
-                c["why_zh"] = f"来自 {c['publisher']} 的公开英文报道，可生成 {intent['level']} 适读版并保留出处。"
+                c["why_zh"] = f"来自 {c['publisher']} 的公开英文报道，可按 {intent['level']} 适读并保留出处。"
             else:
                 c["why_zh"] = f"来自 {c['publisher']}（当前仅拿到摘要，可直接打开原文阅读）。"
+
+    # When caller specifies a target reading duration window, prefer articles whose length fits or supports it
+    if min_minutes is not None or max_minutes is not None:
+        lo_m = max(1, int(min_minutes or max_minutes or 3))
+        hi_m = max(lo_m, int(max_minutes or max(lo_m + 1, 6)))
+        deduped.sort(
+            key=lambda x: (
+                1 if x["access"] == "full" else 0,
+                2 if lo_m <= x["est_minutes"] <= hi_m else (1 if x["est_minutes"] >= lo_m else 0),
+                x["published_on"] or "",
+            ),
+            reverse=True,
+        )
 
     conn = storage.get_conn()
     try:

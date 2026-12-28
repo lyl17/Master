@@ -51,7 +51,20 @@ def canonicalize_url(raw_url: str) -> str:
     return urlunparse((scheme, netloc, path, "", query, ""))
 
 
-def _is_public_ip(ip_str: str) -> bool:
+_FAKE_IP_TUN_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_fake_ip_tun(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_TUN_NET
+
+
+def _is_public_ip(ip_str: str, *, allow_fake_ip_tun: bool = False) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
@@ -59,6 +72,8 @@ def _is_public_ip(ip_str: str) -> bool:
     # F15 fix: unwrap IPv4-mapped IPv6 addresses (e.g., ::ffff:127.0.0.1) and require is_global
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    if allow_fake_ip_tun and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_TUN_NET:
+        return True
     return bool(ip.is_global) and not (
         ip.is_private
         or ip.is_loopback
@@ -73,6 +88,8 @@ def validate_public_http_url(url: str) -> tuple[bool, str]:
     """
     Strictly allow only public http:// or https:// URLs.
     Resolves DNS and rejects loopback, RFC1918 private, link-local, metadata, and reserved IPs.
+    Allows DNS-resolved 198.18.0.0/15 (Fake-IP TUN mode used by local Clash/Surge proxies)
+    ONLY for public domain names (never for literal IP URLs or local hostnames).
     """
     clean = (url or "").strip()
     if not clean:
@@ -83,13 +100,13 @@ def validate_public_http_url(url: str) -> tuple[bool, str]:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return False, "链接缺少有效域名。"
-    if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal") or "." not in host:
         return False, "不允许访问本地或内网地址。"
 
-    # If hostname is a literal IP
+    # If hostname is a literal IP (strictly block 198.18.x.x too!)
     try:
         ipaddress.ip_address(host)
-        if not _is_public_ip(host):
+        if not _is_public_ip(host, allow_fake_ip_tun=False):
             return False, "不允许访问私有或回环 IP 地址。"
         return True, clean
     except ValueError:
@@ -104,7 +121,7 @@ def validate_public_http_url(url: str) -> tuple[bool, str]:
     if not ips:
         return False, f"域名未返回有效地址：{host}"
     for ip_str in ips:
-        if not _is_public_ip(ip_str):
+        if not _is_public_ip(ip_str, allow_fake_ip_tun=True):
             return False, "目标地址解析到非公开网络，已拒绝访问。"
     return True, clean
 
@@ -354,6 +371,18 @@ def fetch_public_article(url: str, proxy: str = "") -> dict[str, Any]:
         parser = _ArticleHTMLParser()
         parser.feed(raw_text)
         blocks = parser.article_blocks if len(parser.article_blocks) >= 3 else parser.all_blocks
+        # Fallback for legacy HTML essays (e.g., paulgraham.com) that use <br><br> inside <font>/<td> instead of <p>
+        if len(blocks) < 2:
+            cleaned_html = re.sub(r"<(script|style|noscript|nav|header|footer)[^>]*>[\s\S]*?</\1>", " ", raw_text, flags=re.I)
+            br_parts = re.split(r"(?:<br\s*/?>\s*){2,}|</(?:p|div|td|tr)\s*>", cleaned_html, flags=re.I)
+            legacy_blocks = []
+            for part in br_parts:
+                txt_p = html.unescape(re.sub(r"<[^>]+>", " ", part))
+                txt_p = " ".join(txt_p.split()).strip()
+                if len(txt_p) >= 60 and len(txt_p.split()) >= 10:
+                    legacy_blocks.append(txt_p)
+            if len(legacy_blocks) >= 2:
+                blocks = legacy_blocks
         # Deduplicate consecutive identical blocks
         deduped: list[str] = []
         seen_b: set[str] = set()

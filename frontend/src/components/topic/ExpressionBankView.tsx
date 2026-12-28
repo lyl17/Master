@@ -59,17 +59,24 @@ export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ initialS
     if (initialSubTab) setSubTab(initialSubTab);
   }, [initialSubTab]);
 
+  const [blindError, setBlindError] = useState<string | null>(null);
+
   const handleSubmitBlindTest = async (wk: WeaknessPatternItem) => {
     if (!blindInput.trim() || blindSubmitting) return;
     setBlindSubmitting(true);
+    setBlindError(null);
     try {
-      const res = await topicsApi.blindTestWeakness(wk.id, { text: blindInput.trim(), mode: "text" });
+      const res = await topicsApi.blindTestWeakness(wk.id, { answer: blindInput.trim(), used_voice: false });
+      const verdict = res.feedback?.verdict_zh || res.verdict_zh || (res.passed ? "这次造句准确自然。" : "还有可修正处。");
+      const concise = res.feedback?.concise_spoken || res.concise_spoken || "";
       setBlindResultById((prev) => ({
         ...prev,
-        [wk.id]: { passed: res.passed, verdict_zh: res.verdict_zh, concise_spoken: res.concise_spoken },
+        [wk.id]: { passed: res.passed, verdict_zh: verdict, concise_spoken: concise },
       }));
       setBlindInput("");
       await load();
+    } catch (err) {
+      setBlindError(err instanceof Error ? err.message : "提交试写失败，请重试");
     } finally {
       setBlindSubmitting(false);
     }
@@ -271,8 +278,9 @@ export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ initialS
                       <div className="mt-2 space-y-2 rounded-xl border border-sky-200 bg-sky-50/50 p-3">
                         <div className="flex items-center gap-1.5 font-semibold text-sky-900">
                           <EyeOff className="h-3.5 w-3.5" />
-                          旧例句已隐藏 · 请直接用英语造一句（避开「{wk.label_zh}」）
+                          试写一句练习（避开「{wk.label_zh}」，仅作练习不计跨日口语天数）
                         </div>
+                        {blindError && <p className="text-rose-700">{blindError}</p>}
                         <div className="flex flex-wrap gap-2">
                           <input
                             value={blindInput}
@@ -297,7 +305,7 @@ export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ initialS
                             className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                           >
                             {blindSubmitting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
-                            提交盲测
+                            提交试写
                           </button>
                         </div>
                       </div>
@@ -363,7 +371,7 @@ export const ExpressionBankView: React.FC<ExpressionBankViewProps> = ({ initialS
                         className="studio-action text-xs text-sky-700"
                       >
                         <EyeOff className="h-3 w-3" />
-                        {blindTestingId === wk.id ? "取消盲测" : "先盲测"}
+                        {blindTestingId === wk.id ? "收起试写" : "试一句"}
                       </button>
                     )}
                     {wk.state === "active" && (

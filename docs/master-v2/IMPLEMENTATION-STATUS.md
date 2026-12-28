@@ -132,3 +132,26 @@
 3. **60s → 改 1 处 → 40s 无提示压缩盲讲**：2B 支持双遍复述，第 2 遍强制隐藏关键词与第 1 遍原稿/批改，支持双遍对比回看。
 4. **全量逐句严改 + 优先重说前 2 句 + 卡内遮字录音重说**：严格模式收敛为单一最简洁口语版，默认优先展示前 2 句（其余折叠可展开），并支持零成本本地遮字重说回听。
 5. **次日回炉盲测入口**：首页「查看回炉库」直达弱点子页，新增 `POST /api/weaknesses/{wid}/blind-test` 与「先盲测」盲答面板（作答前隐藏旧改写），并区分「解除暂停」与「从零重测」。
+
+---
+
+## 六、Master V2.5（日夜双节奏与极简主流程）实施记录
+
+按照 `docs/master-v2/V2.5-DAY-NIGHT-SPEC.md` 完成第 0 批至第 3 批全部前后端改造与回归验证：
+
+### 第 0 批：四项底层问题修复
+1. **外发授权撤销防泄漏**：`request_hint`、`create_transfer` 在调用 LLM 前校验 `has_external_consent(settings, "llm")`（撤销后直接走本地兜底，零外部调用）；`/api/coach/voice-demo` 补齐 `llm` 与 `tts` 授权门禁（未授权返回 403 `CONSENT_REQUIRED`）。
+2. **回炉盲测契约与语音信任修复**：前后端统一 `{ answer, used_voice }` 请求体，后端不再信任客户端 `used_voice` 字段去计入跨日语音连胜（`credited_voice_day=False`），按钮文案改为「试一句」。
+3. **评分证据与逐句覆盖修复**：`evaluate_transfer_answer` 提示词统一要求 `clean_pass_evidence`；`generate_review_report` 的 `praise_turns` 按 `sentence_id` 独立对齐，多句回合不再被单条夸奖误标为全部已审。
+4. **真实发问证据**：移除对话页失真的 `已答/已问` 计数，在复盘结果中新增后端校验的 `question_evidence`（过滤陈述句误判）与 `adaptation_evidence`。
+
+### 第 1–3 批：日夜分工、双难度示范与极简交互
+1. **内置目录与零等待开聊**：新增 `backend/topics/daily_catalog.py`（10 个日常/职场/科技高频冲突开场白 + 4 篇内置双难度成人短文）与 `GET /api/topics/daily-catalog`；`POST /api/topics` 支持 `opening_id` 直达对话、`curated_article_id` 零延迟开始静读，并校验未知 `opening_id` 返回 422；Busuu 场景目标短语不写入标题。
+2. **白天双难度阅读包与真实接触追踪**：新增 `POST /api/topics/{unit_id}/day-pack` 与 `validate_day_pack`（按 §5.3 硬规则校验 4 句 36–52 词、≤300 字符、防书面八股、防整句照搬、至少 2 个不同动作动词、真实听者问题、晚间开场不泄露词块）；`POST /speech` 支持 `variant="day_demo"`（整段与单句）；`POST /rehearsal/write` 支持 `scope="day"`（独立写入 `daily.write_audit`，不污染口头连胜）；`POST /exposures` 单调记录真实阅读/收听/看稿接触，列表预览不写接触。
+3. **隐式跨日复测与防背稿**：新增 `select_one_unexposed_due_weakness_in_conn`（每次晚间对话最多冻结 1 个当日未暴露的到期错因，且前端脱敏隐藏 `due_weakness_id`）与 `detect_possible_recitation`；`POST /questions` 支持 `daily_mode=True` 与 `opening_id` 承接白天阅读。
+4. **前端极简日夜工作台与导航收缩**：
+   - 新增 `TodayCard.tsx`（A 白天读一篇 / B 晚间聊白天读过 / C 晚间直接聊与 Busuu 一行接入，父组件 `TopicPage` 持有单一稳定 `useVoiceCapture` 保证首页点击即录不中断）；
+   - 新增 `DayReadingMinimalView.tsx`（单栏静读、1 处原文好句、互斥单浮层与 ≤64px 底部「听人怎么聊」播放条，离开即停播）；
+   - 新增 `DailyChatAndFixView.tsx`（晚间两步：聊一件事 → 改一句并同页遮字换条件重说，按需单句跳入 V1 美音精修并返回原卡，收工统一静默结算）；
+   - `App.tsx` 顶部导航收缩为 **今天 ｜ 记录 ｜ ⋯**，完整模式与 V1 工作台保留在 `⋯` 下拉菜单且按需懒加载，`LibraryPage.tsx` 默认展示时间线记录。
+5. **回归测试与构建验证**：`tests/test_master_v2.py` 扩展至 **26/26 全部通过**，前端 `npm run build`（`tsc -b && vite build`）零报错，`data/studio.db` 保持零改动。

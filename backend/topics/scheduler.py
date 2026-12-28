@@ -1090,3 +1090,64 @@ def summarize_weaknesses_in_conn(
         "stabilized_count": len(stabilized),
         "top_active": ordered_active[:4],
     }
+
+
+def select_one_unexposed_due_weakness_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    local_day: str,
+    exclude_unit_id: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """
+    V2.5 §6.2: Freeze at most ONE due weakness per daily chat session, prioritizing recurring
+    patterns (occurrences >= 2) and excluding any weakness already exposed today in daytime
+    writing/demo/hints across units so blind recall is never spoiled.
+    """
+    candidates = select_due_weaknesses_in_conn(conn, limit=10, now_utc=now_utc, include_active_fallback=False)
+    if not candidates:
+        return None
+
+    exposed_wids: set[str] = set()
+    exposed_cats: set[str] = set()
+    rows_ev = conn.execute(
+        "SELECT DISTINCT weakness_id FROM weakness_events WHERE local_day = ? AND invalidated_at IS NULL",
+        (local_day,),
+    ).fetchall()
+    for r in rows_ev:
+        exposed_wids.add(r["weakness_id"])
+
+    rows_u = conn.execute(
+        "SELECT id, snapshot_json FROM topic_units WHERE archived_at IS NULL ORDER BY updated_at DESC LIMIT 30"
+    ).fetchall()
+    for r in rows_u:
+        if exclude_unit_id and r["id"] == exclude_unit_id:
+            continue
+        try:
+            snap = json.loads(r["snapshot_json"])
+        except Exception:
+            continue
+        daily = snap.get("daily") or {}
+        contact = daily.get("contact") or {}
+        if contact.get("day") != local_day:
+            continue
+        wa = daily.get("write_audit") or {}
+        for it in wa.get("items") or []:
+            for tag in it.get("error_tags") or []:
+                exposed_cats.add(str(tag))
+
+    ranked = sorted(
+        candidates,
+        key=lambda w: (
+            0 if int(w.get("occurrences", 1)) >= 2 else 1,
+            -int(w.get("occurrences", 1)),
+            w.get("next_due_at") or "",
+        ),
+    )
+    for w in ranked:
+        if w["id"] in exposed_wids:
+            continue
+        if w.get("category") in exposed_cats:
+            continue
+        return w
+    return None

@@ -9,12 +9,14 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from backend.db import storage, topics as topics_db
-from backend.topics import reading, scheduler, service
+from backend.topics import daily_catalog, daily_feeds, reading, scheduler, service
 from backend.topics.schemas import (
+    AddUnknownWordsRequest,
     CreateDrillRequest,
     CreateTopicRequest,
     CreateTransferRequest,
     CreateTurnRequest,
+    DayPackRequest,
     DiscoverRequest,
     DismissEventRequest,
     ExposureRequest,
@@ -25,7 +27,12 @@ from backend.topics.schemas import (
     PatchReadingRequest,
     PatchTopicRequest,
     PatchTurnRequest,
+    PatchVocabRequest,
     PatchWeaknessRequest,
+    PracticeCheckRequest,
+    PracticeEveningScriptRequest,
+    PracticeMoreRequest,
+    PracticeStartRequest,
     PreferencesPatchRequest,
     PrepareReadingRequest,
     QuestionRequest,
@@ -34,12 +41,14 @@ from backend.topics.schemas import (
     RehearsalWriteSubmitRequest,
     ReviewRequest,
     SaveExpressionRequest,
+    ScaffoldRequest,
     SettleTopicRequest,
     SpeechRequest,
     TranscribeDraftRequest,
     TransferAnswerRequest,
     TransferRevealHintRequest,
     WeaknessBlindTestRequest,
+    WordExplainRequest,
     raise_topic_error,
 )
 
@@ -56,8 +65,52 @@ def api_topics_discover(body: DiscoverRequest) -> dict[str, Any]:
         time_filter=body.time_filter,
         tz_name=body.timezone,
         level=body.level,
+        min_minutes=body.min_minutes,
+        max_minutes=body.max_minutes,
         exclude_ids=body.exclude_ids,
     )
+
+
+@router.get("/api/topics/daily-picks")
+def api_get_daily_picks(
+    category: str = Query(default="all"),
+    level: str = Query(default="B1+"),
+    min_minutes: int = Query(default=3, ge=1, le=20),
+    max_minutes: int = Query(default=6, ge=1, le=25),
+    exclude_ids: str = Query(default=""),
+    refresh: bool = Query(default=False),
+    timezone: str = Query(default="Asia/Shanghai"),
+) -> dict[str, Any]:
+    excl = [x.strip() for x in (exclude_ids or "").split(",") if x.strip()]
+    return daily_feeds.get_daily_picks(
+        category=category,
+        level=level,
+        min_minutes=min_minutes,
+        max_minutes=max_minutes,
+        exclude_ids=excl,
+        refresh=refresh,
+        tz_name=timezone,
+    )
+
+
+@router.get("/api/topics/daily-catalog")
+def api_get_daily_catalog() -> dict[str, Any]:
+    return {
+        "openings": daily_catalog.list_builtin_openings(),
+        "curated_articles": [
+            {
+                "article_id": a["article_id"],
+                "topic_key": a["topic_key"],
+                "category": a["category"],
+                "title_zh": a["title_zh"],
+                "title_en": a["title_en"],
+                "source_label": a["source_label"],
+                "est_minutes": a["est_minutes"],
+                "excerpt": a["text"][:160],
+            }
+            for a in daily_catalog.list_curated_articles()
+        ],
+    }
 
 
 @router.get("/api/topics/preferences")
@@ -156,6 +209,16 @@ def api_prepare_reading(
     return service.prepare_reading(unit_id, body, if_match=if_match, idem_key=idempotency_key)
 
 
+@router.post("/api/topics/{unit_id}/day-pack")
+def api_generate_day_pack(
+    unit_id: str,
+    body: DayPackRequest,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    idempotency_key: str = Header(default="", alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    return service.generate_unit_day_pack(unit_id, body, if_match=if_match, idem_key=idempotency_key)
+
+
 @router.patch("/api/topics/{unit_id}/reading")
 def api_patch_reading(
     unit_id: str,
@@ -163,6 +226,36 @@ def api_patch_reading(
     if_match: str | None = Header(default=None, alias="If-Match"),
 ) -> dict[str, Any]:
     return service.patch_reading(unit_id, body, if_match=if_match)
+
+
+@router.post("/api/topics/{unit_id}/word-explain")
+def api_explain_topic_word(unit_id: str, body: WordExplainRequest) -> dict[str, Any]:
+    return service.explain_topic_word(unit_id, body)
+
+
+@router.post("/api/topics/{unit_id}/unknown-words")
+def api_add_unknown_words(unit_id: str, body: AddUnknownWordsRequest) -> dict[str, Any]:
+    return service.add_unknown_words(unit_id, body)
+
+
+@router.get("/api/vocab")
+def api_list_vocab(
+    status: str = Query(default="to_learn"),
+    q: str = Query(default=""),
+    unit_id: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=500),
+) -> dict[str, Any]:
+    return service.list_reading_vocab(status=status, q=q, unit_id=unit_id, limit=limit)
+
+
+@router.patch("/api/vocab/{vocab_id}")
+def api_patch_vocab(vocab_id: str, body: PatchVocabRequest) -> dict[str, Any]:
+    return service.patch_reading_vocab(vocab_id, body)
+
+
+@router.delete("/api/vocab/{vocab_id}")
+def api_delete_vocab(vocab_id: str) -> dict[str, Any]:
+    return service.delete_reading_vocab(vocab_id)
 
 
 @router.post("/api/topics/{unit_id}/questions")
@@ -173,6 +266,36 @@ def api_create_question(
     idempotency_key: str = Header(default="", alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     return service.create_question(unit_id, body, if_match=if_match, idem_key=idempotency_key)
+
+
+@router.post("/api/topics/{unit_id}/scaffold")
+def api_generate_turn_scaffold(unit_id: str, body: ScaffoldRequest) -> dict[str, Any]:
+    return service.generate_unit_turn_scaffold(unit_id, body)
+
+
+@router.post("/api/topics/{unit_id}/turns/{turn_id}/polish")
+def api_polish_turn(unit_id: str, turn_id: str) -> dict[str, Any]:
+    return service.polish_unit_turn(unit_id, turn_id)
+
+
+@router.post("/api/topics/{unit_id}/practice/start")
+def api_practice_start(unit_id: str, body: PracticeStartRequest) -> dict[str, Any]:
+    return service.start_targeted_practice(unit_id, body)
+
+
+@router.post("/api/topics/{unit_id}/practice/more")
+def api_practice_more(unit_id: str, body: PracticeMoreRequest) -> dict[str, Any]:
+    return service.generate_more_practice(unit_id, body)
+
+
+@router.post("/api/topics/{unit_id}/practice/check")
+def api_practice_check(unit_id: str, body: PracticeCheckRequest) -> dict[str, Any]:
+    return service.check_practice_item(unit_id, body)
+
+
+@router.post("/api/topics/{unit_id}/practice/evening-script")
+def api_practice_evening_script(unit_id: str, body: PracticeEveningScriptRequest) -> dict[str, Any]:
+    return service.generate_practice_evening_script(unit_id, body)
 
 
 @router.post("/api/topics/{unit_id}/drafts")

@@ -1,13 +1,23 @@
 import type { Material } from "../types";
 import type {
   AudioDraft,
+  DailyCatalogOpening,
+  DailyCuratedArticle,
+  DailyPicksResponse,
+  DayPackVocabItem,
   DiscoverResponse,
   DrillVariant,
   ExpressionDetail,
   ExpressionItem,
   LinkPreviewResponse,
   ReadingLevel,
+  ReadingVocabItem,
   TopicApiErrorDetail,
+  EveningSpeakingScript,
+  PracticeStage1Item,
+  PracticeStage2Feedback,
+  PracticeStage2Item,
+  TargetedPracticeData,
   TopicPreferences,
   TopicSkill,
   TopicStage,
@@ -15,6 +25,8 @@ import type {
   TopicUnit,
   TransferAttempt,
   TransferItem,
+  TurnMicroPolish,
+  TurnScaffold,
   WeaknessPatternItem,
   WeeklyReport,
 } from "../types/topics";
@@ -89,6 +101,8 @@ export const topicsApi = {
     mode?: "auto" | "create" | "discover";
     time_filter?: "today_event" | "today_published" | "last_24h" | "last_7d" | "any";
     level?: ReadingLevel;
+    min_minutes?: number;
+    max_minutes?: number;
     exclude_ids?: string[];
   }) =>
     topicReq<DiscoverResponse>("/api/topics/discover", {
@@ -96,6 +110,27 @@ export const topicsApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ timezone: getLocalTimezone(), ...body }),
     }),
+
+  getDailyCatalog: () =>
+    topicReq<{ openings: DailyCatalogOpening[]; curated_articles: DailyCuratedArticle[] }>("/api/topics/daily-catalog"),
+
+  getDailyPicks: (params?: {
+    category?: "all" | "investing" | "business" | "tech";
+    level?: ReadingLevel;
+    min_minutes?: number;
+    max_minutes?: number;
+    exclude_ids?: string[];
+    refresh?: boolean;
+  }) => {
+    const qs = new URLSearchParams({ timezone: getLocalTimezone() });
+    if (params?.category) qs.set("category", params.category);
+    if (params?.level) qs.set("level", params.level);
+    if (params?.min_minutes !== undefined) qs.set("min_minutes", String(params.min_minutes));
+    if (params?.max_minutes !== undefined) qs.set("max_minutes", String(params.max_minutes));
+    if (params?.exclude_ids?.length) qs.set("exclude_ids", params.exclude_ids.join(","));
+    if (params?.refresh) qs.set("refresh", "true");
+    return topicReq<DailyPicksResponse>(`/api/topics/daily-picks?${qs.toString()}`);
+  },
 
   getPreferences: () => topicReq<TopicPreferences>("/api/topics/preferences"),
 
@@ -158,6 +193,12 @@ export const topicsApi = {
       skill?: TopicSkill;
       goal?: number;
       origin_id?: string;
+      opening_id?: string;
+      daily_entry?: "article" | "instant" | "busuu";
+      curated_article_id?: string;
+      busuu_target_phrase?: string;
+      scene_zh?: string;
+      opening_line?: string;
     },
     idempotencyKey = newIdempotencyKey()
   ) =>
@@ -195,7 +236,10 @@ export const topicsApi = {
     body: {
       level?: ReadingLevel;
       simplify?: boolean;
-      length?: "short" | "normal";
+      length?: "short" | "normal" | "long";
+      min_minutes?: number;
+      max_minutes?: number;
+      skip_chunks?: boolean;
       view_original?: boolean;
       reading_version?: number;
     },
@@ -222,13 +266,85 @@ export const topicsApi = {
       body: JSON.stringify(body),
     }),
 
+  generateDayPack: (
+    unitId: string,
+    body: { reading_version?: number; source_ids?: string[] },
+    ifMatch?: number | null,
+    idempotencyKey = newIdempotencyKey()
+  ) =>
+    topicReq<TopicUnit>(`/api/topics/${encodeURIComponent(unitId)}/day-pack`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      ifMatch,
+      idempotencyKey,
+      body: JSON.stringify({ timezone: getLocalTimezone(), ...body }),
+    }),
+
+  explainWord: (
+    unitId: string,
+    body: { word: string; sentence?: string; sid?: string; level?: ReadingLevel }
+  ) =>
+    topicReq<{ ok: boolean; cached: boolean; item: DayPackVocabItem }>(
+      `/api/topics/${encodeURIComponent(unitId)}/word-explain`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  addUnknownWords: (
+    unitId: string,
+    items: {
+      word: string;
+      sid?: string;
+      ipa?: string;
+      pos?: string;
+      simple_en?: string;
+      example_en?: string;
+      zh?: string;
+      context_sentence?: string;
+    }[]
+  ) =>
+    topicReq<{ ok: boolean; added: ReadingVocabItem[]; unit_unknown_words: ReadingVocabItem[] }>(
+      `/api/topics/${encodeURIComponent(unitId)}/unknown-words`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items, timezone: getLocalTimezone() }),
+      }
+    ),
+
+  listVocab: (params?: { status?: "to_learn" | "mastered" | "all"; q?: string; unit_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set("status", params.status);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.unit_id) qs.set("unit_id", params.unit_id);
+    return topicReq<{ items: ReadingVocabItem[]; counts: { to_learn: number; mastered: number } }>(
+      `/api/vocab?${qs.toString()}`
+    );
+  },
+
+  patchVocab: (vocabId: string, status: "to_learn" | "mastered") =>
+    topicReq<ReadingVocabItem>(`/api/vocab/${encodeURIComponent(vocabId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+    }),
+
+  deleteVocab: (vocabId: string) =>
+    topicReq<{ deleted: boolean; id: string }>(`/api/vocab/${encodeURIComponent(vocabId)}`, {
+      method: "DELETE",
+    }),
+
   createQuestion: (
     unitId: string,
     afterTurnId: string | null,
     ifMatch?: number | null,
     idempotencyKey = newIdempotencyKey(),
     chatMode?: "mixed" | "answer" | "ask",
-    closingReply = false
+    closingReply = false,
+    opts?: { openingId?: string; dailyMode?: boolean }
   ) =>
     topicReq<TopicUnit>(`/api/topics/${encodeURIComponent(unitId)}/questions`, {
       method: "POST",
@@ -239,6 +355,8 @@ export const topicsApi = {
         after_turn_id: afterTurnId,
         ...(chatMode ? { chat_mode: chatMode } : {}),
         ...(closingReply ? { closing_reply: true } : {}),
+        ...(opts?.openingId ? { opening_id: opts.openingId } : {}),
+        ...(opts?.dailyMode ? { daily_mode: true } : {}),
         timezone: getLocalTimezone(),
       }),
     }),
@@ -255,7 +373,8 @@ export const topicsApi = {
     unitId: string,
     answers: { prompt_id: string; answer: string }[],
     ifMatch?: number | null,
-    promptSetId?: string | null
+    promptSetId?: string | null,
+    scope: "rehearsal" | "day" = "rehearsal"
   ) =>
     topicReq<TopicUnit>(`/api/topics/${encodeURIComponent(unitId)}/rehearsal/write`, {
       method: "POST",
@@ -263,6 +382,7 @@ export const topicsApi = {
       ifMatch,
       body: JSON.stringify({
         answers,
+        scope,
         ...(promptSetId ? { prompt_set_id: promptSetId } : {}),
         timezone: getLocalTimezone(),
       }),
@@ -328,6 +448,7 @@ export const topicsApi = {
       text?: string | null;
       edited?: string | null;
       help_requested?: boolean;
+      scaffold_visible?: boolean;
     },
     ifMatch?: number | null,
     idempotencyKey = newIdempotencyKey()
@@ -342,6 +463,81 @@ export const topicsApi = {
         body: JSON.stringify({ timezone: getLocalTimezone(), ...body }),
       }
     ),
+
+  generateTurnScaffold: (unitId: string, turnId?: string, force = false) =>
+    topicReq<{ ok: boolean; cached: boolean; turn_id: string; scaffold: TurnScaffold }>(
+      `/api/topics/${encodeURIComponent(unitId)}/scaffold`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(turnId ? { turn_id: turnId } : {}),
+          ...(force ? { force: true } : {}),
+          timezone: getLocalTimezone(),
+        }),
+      }
+    ),
+
+  polishTurn: (unitId: string, turnId: string) =>
+    topicReq<{ ok: boolean; cached: boolean; turn_id: string; polish: TurnMicroPolish }>(
+      `/api/topics/${encodeURIComponent(unitId)}/turns/${encodeURIComponent(turnId)}/polish`,
+      { method: "POST" }
+    ),
+
+  startPractice: (unitId: string, force = false) =>
+    topicReq<{ ok: boolean; cached: boolean; practice: TargetedPracticeData; unit: TopicUnit }>(
+      `/api/topics/${encodeURIComponent(unitId)}/practice/start`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force, timezone: getLocalTimezone() }),
+      }
+    ),
+
+  generateMorePractice: (
+    unitId: string,
+    body: { stage: "stage1" | "stage2"; target_id?: string; count?: number }
+  ) =>
+    topicReq<{
+      ok: boolean;
+      added: (PracticeStage1Item | PracticeStage2Item)[];
+      practice: TargetedPracticeData;
+      unit: TopicUnit;
+    }>(`/api/topics/${encodeURIComponent(unitId)}/practice/more`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, timezone: getLocalTimezone() }),
+    }),
+
+  checkPracticeItem: (
+    unitId: string,
+    body: { stage: "stage1" | "stage2"; item_id: string; answer: string }
+  ) =>
+    topicReq<{
+      ok: boolean;
+      passed: boolean;
+      item: PracticeStage1Item | PracticeStage2Item;
+      feedback: { passed: boolean; feedback_zh: string } | PracticeStage2Feedback;
+      practice: TargetedPracticeData;
+      unit: TopicUnit;
+    }>(`/api/topics/${encodeURIComponent(unitId)}/practice/check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, timezone: getLocalTimezone() }),
+    }),
+
+  generateEveningScript: (unitId: string, force = false) =>
+    topicReq<{
+      ok: boolean;
+      cached: boolean;
+      evening_script: EveningSpeakingScript;
+      practice: TargetedPracticeData;
+      unit: TopicUnit;
+    }>(`/api/topics/${encodeURIComponent(unitId)}/practice/evening-script`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force, timezone: getLocalTimezone() }),
+    }),
 
   patchTurn: (
     unitId: string,
@@ -358,9 +554,18 @@ export const topicsApi = {
 
   recordExposure: (
     unitId: string,
-    body: { view: string; source_ids?: string[]; expression_ids?: string[]; question_id?: string | null }
+    body: {
+      view: string;
+      source_ids?: string[];
+      expression_ids?: string[];
+      question_id?: string | null;
+      source_hash?: string;
+      played?: "none" | "started" | "ended";
+      transcript_seen?: boolean;
+      writing_seen?: boolean;
+    }
   ) =>
-    topicReq<{ ok: boolean; recorded: number }>(`/api/topics/${encodeURIComponent(unitId)}/exposures`, {
+    topicReq<{ ok: boolean; recorded: number; revision?: number }>(`/api/topics/${encodeURIComponent(unitId)}/exposures`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ timezone: getLocalTimezone(), ...body }),
@@ -397,7 +602,7 @@ export const topicsApi = {
     unitId: string,
     body: {
       source_id: string;
-      variant: DrillVariant | "sentence" | "coach";
+      variant: DrillVariant | "sentence" | "coach" | "day_demo";
       voice?: string;
       rate?: number;
       confirmed?: boolean;
@@ -635,16 +840,27 @@ export const topicsApi = {
       method: "DELETE",
     }),
 
-  blindTestWeakness: (weaknessId: string, body: { text: string; mode?: "voice" | "text" }) =>
+  blindTestWeakness: (weaknessId: string, body: { answer: string; used_voice?: boolean }) =>
     topicReq<{
       ok: boolean;
       passed: boolean;
+      credited_voice_day?: boolean;
       verdict_zh: string;
       concise_spoken: string;
+      feedback?: {
+        clear: boolean | null;
+        verdict_zh: string;
+        concise_spoken?: string;
+        suggestion_zh?: string;
+      };
       weakness: WeaknessPatternItem;
     }>(`/api/weaknesses/${encodeURIComponent(weaknessId)}/blind-test`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ timezone: getLocalTimezone(), ...body }),
+      body: JSON.stringify({
+        answer: body.answer,
+        used_voice: false,
+        timezone: getLocalTimezone(),
+      }),
     }),
 };

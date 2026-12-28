@@ -58,19 +58,24 @@ def raise_topic_error(
     raise HTTPException(status_code=status_code, detail=detail)
 
 
+CEFRLevel = Literal["A1", "A2", "B1", "B1+", "B2", "C1", "C2"]
+
+
 class DiscoverRequest(BaseModel):
     query: str
     mode: Literal["auto", "create", "discover"] = "auto"
     time_filter: Literal["today_event", "today_published", "last_24h", "last_7d", "any"] = "any"
     timezone: str = "Asia/Shanghai"
-    level: Literal["B1", "B1+", "B2"] = "B1+"
+    level: CEFRLevel = "B1+"
+    min_minutes: int | None = Field(default=None, ge=1, le=20)
+    max_minutes: int | None = Field(default=None, ge=1, le=25)
     exclude_ids: list[str] = Field(default_factory=list)
 
 
 class PreferencesPatchRequest(BaseModel):
     interests: list[str] | None = None
     muted_topics: list[str] | None = None
-    default_level: Literal["B1", "B1+", "B2"] | None = None
+    default_level: CEFRLevel | None = None
     version: int | None = None
     clear: bool = False
 
@@ -84,12 +89,18 @@ class CreateTopicRequest(BaseModel):
     source_url: str | None = None
     source_publisher: str | None = None
     source_published_on: str | None = None
-    level: Literal["B1", "B1+", "B2"] = "B1+"
+    level: CEFRLevel = "B1+"
     skill: Literal["describe", "narrate", "opinion", "compare", "hypothesize", "stance", "organize", "ask"] = "compare"
     goal: int = Field(default=4, ge=4, le=8)
     origin_id: str | None = None
     timezone: str = "Asia/Shanghai"
     topic_key: str | None = None
+    opening_id: str | None = None
+    daily_entry: Literal["article", "instant", "busuu"] | None = None
+    curated_article_id: str | None = None
+    busuu_target_phrase: str | None = None
+    scene_zh: str | None = None
+    opening_line: str | None = None
 
 
 class PatchTopicRequest(BaseModel):
@@ -104,9 +115,12 @@ class PatchTopicRequest(BaseModel):
 
 class PrepareReadingRequest(BaseModel):
     source_version: int = 1
-    level: Literal["B1", "B1+", "B2"] = "B1+"
+    level: CEFRLevel = "B1+"
     simplify: bool = False
-    length: Literal["short", "normal"] = "normal"
+    length: Literal["short", "normal", "long"] = "normal"
+    min_minutes: int | None = Field(default=None, ge=1, le=20)
+    max_minutes: int | None = Field(default=None, ge=1, le=25)
+    skip_chunks: bool = False
     view_original: bool = False
     reading_version: int | None = None
     timezone: str = "Asia/Shanghai"
@@ -126,7 +140,42 @@ class QuestionRequest(BaseModel):
     after_turn_id: str | None = None
     chat_mode: Literal["mixed", "answer", "ask"] | None = None
     closing_reply: bool = False
+    opening_id: str | None = None
+    daily_mode: bool = False
     timezone: str = "Asia/Shanghai"
+
+
+class DayPackRequest(BaseModel):
+    reading_version: int = 1
+    source_ids: list[str] = Field(default_factory=list)
+    timezone: str = "Asia/Shanghai"
+
+
+class WordExplainRequest(BaseModel):
+    word: str = Field(min_length=1, max_length=80)
+    sentence: str = ""
+    sid: str = ""
+    level: CEFRLevel = "B1+"
+
+
+class UnknownWordEntry(BaseModel):
+    word: str = Field(min_length=1, max_length=80)
+    sid: str = ""
+    ipa: str = ""
+    pos: str = ""
+    simple_en: str = ""
+    example_en: str = ""
+    zh: str = ""
+    context_sentence: str = ""
+
+
+class AddUnknownWordsRequest(BaseModel):
+    items: list[UnknownWordEntry] = Field(min_length=1, max_length=30)
+    timezone: str = "Asia/Shanghai"
+
+
+class PatchVocabRequest(BaseModel):
+    status: Literal["to_learn", "mastered"]
 
 
 class RehearsalPromptsRequest(BaseModel):
@@ -142,6 +191,7 @@ class RehearsalWriteAnswerItem(BaseModel):
 class RehearsalWriteSubmitRequest(BaseModel):
     answers: list[RehearsalWriteAnswerItem]
     prompt_set_id: str | None = None
+    scope: Literal["rehearsal", "day"] = "rehearsal"
     timezone: str = "Asia/Shanghai"
 
 
@@ -175,6 +225,13 @@ class CreateTurnRequest(BaseModel):
     text: str | None = None
     edited: str | None = None
     help_requested: bool = False
+    scaffold_visible: bool = False
+    timezone: str = "Asia/Shanghai"
+
+
+class ScaffoldRequest(BaseModel):
+    turn_id: str | None = None
+    force: bool = False
     timezone: str = "Asia/Shanghai"
 
 
@@ -190,6 +247,10 @@ class ExposureRequest(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     expression_ids: list[str] = Field(default_factory=list)
     question_id: str | None = None
+    source_hash: str | None = None
+    played: Literal["none", "started", "ended"] | None = None
+    transcript_seen: bool | None = None
+    writing_seen: bool | None = None
     timezone: str = "Asia/Shanghai"
 
 
@@ -209,7 +270,7 @@ class ReviewRequest(BaseModel):
 
 class SpeechRequest(BaseModel):
     source_id: str
-    variant: Literal["original", "minimal", "natural", "confirmed_alt", "example", "sentence", "coach"] = "minimal"
+    variant: Literal["original", "minimal", "natural", "confirmed_alt", "example", "sentence", "coach", "day_demo", "evening_script"] = "minimal"
     voice: str = "en-US-AriaNeural"
     rate: float = 1.0
     confirmed: bool = False
@@ -217,10 +278,34 @@ class SpeechRequest(BaseModel):
 
 class CreateDrillRequest(BaseModel):
     source_id: str
-    variant: Literal["original", "minimal", "natural", "confirmed_alt", "example"] = "minimal"
+    variant: Literal["original", "minimal", "natural", "confirmed_alt", "example", "evening_script"] = "minimal"
     voice: str = "en-US-AriaNeural"
     rate: float = 1.0
     confirmed: bool = False
+
+
+class PracticeStartRequest(BaseModel):
+    force: bool = False
+    timezone: str = "Asia/Shanghai"
+
+
+class PracticeMoreRequest(BaseModel):
+    stage: Literal["stage1", "stage2"]
+    target_id: str | None = None
+    count: int | None = None
+    timezone: str = "Asia/Shanghai"
+
+
+class PracticeCheckRequest(BaseModel):
+    stage: Literal["stage1", "stage2"]
+    item_id: str
+    answer: str
+    timezone: str = "Asia/Shanghai"
+
+
+class PracticeEveningScriptRequest(BaseModel):
+    force: bool = False
+    timezone: str = "Asia/Shanghai"
 
 
 class CreateTransferRequest(BaseModel):
