@@ -1761,6 +1761,21 @@ def get_gemini_models() -> dict[str, Any]:
     return llm_client.list_gemini_models(settings.get("gemini_api_key", ""))
 
 
+@app.get("/api/settings/openai-models")
+def get_openai_models() -> dict[str, Any]:
+    settings = storage.get_all_settings()
+    return llm_client.list_openai_models(
+        settings.get("openai_api_key", ""),
+        settings.get("openai_base_url", ""),
+    )
+
+
+@app.get("/api/settings/openai-usage")
+def get_openai_usage() -> dict[str, Any]:
+    settings = storage.get_all_settings()
+    return llm_client.get_openai_quota_and_usage(settings)
+
+
 @app.post("/api/settings/test")
 def test_connection(body: TestConnectionRequest) -> dict[str, Any]:
     settings = storage.get_all_settings()

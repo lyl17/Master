@@ -9,6 +9,8 @@ import type {
   ImportClipResponse,
   ImportFeedResponse,
   MistakeStat,
+  OpenaiModelItem,
+  OpenaiUsageResponse,
   PracticeSession,
   ProgressJudgeParsed,
   PublicSettings,
@@ -313,6 +315,13 @@ export const api = {
         note: string;
       }[];
     }>("/api/settings/gemini-models"),
+  listOpenaiModels: () =>
+    req<{
+      ok: boolean;
+      message: string;
+      models: OpenaiModelItem[];
+    }>("/api/settings/openai-models"),
+  getOpenaiUsage: () => req<OpenaiUsageResponse>("/api/settings/openai-usage"),
   saveSettings: (values: Record<string, string>) =>
     req<PublicSettings>("/api/settings", {
       method: "PUT",
@@ -326,6 +335,7 @@ export const api = {
       notebooks?: { id: string; name: string; closed: boolean }[];
       audio_url?: string;
       voice?: string;
+      rate_limits?: Record<string, string>;
     }>(
       "/api/settings/test",
       {

@@ -434,6 +434,7 @@ export interface PublicSettings {
   configured: {
     gemini: boolean;
     openai: boolean;
+    openai_admin?: boolean;
     azure: boolean;
     elevenlabs?: boolean;
     groq: boolean;
@@ -444,6 +445,40 @@ export interface PublicSettings {
     asr_ready?: boolean;
   };
   secret_set: Record<string, boolean>;
+}
+
+export interface OpenaiModelItem {
+  id: string;
+  display_name: string;
+  recommended: boolean;
+  reasoning: boolean;
+  snapshot: boolean;
+  note: string;
+}
+
+export interface LlmUsageBucket {
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  est_cost_usd: number;
+}
+
+export interface OpenaiUsageResponse {
+  ok: boolean;
+  local_usage: {
+    provider: string;
+    today_date: string;
+    month: string;
+    today: LlmUsageBucket;
+    this_month: LlmUsageBucket;
+    all_time: LlmUsageBucket;
+    by_model_month: { model: string; calls: number; total_tokens: number; est_cost_usd: number }[];
+  };
+  org_month_cost_usd: number | null;
+  org_status: "ok" | "admin_key_required" | "forbidden" | "error";
+  org_message: string;
+  billing_url: string;
 }
 
 export interface SavedImportSource {

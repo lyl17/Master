@@ -98,6 +98,18 @@ def init_db() -> None:
                 tip TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS llm_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                est_cost_usd REAL NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_provider_created ON llm_usage_logs(provider, created_at DESC);
             """
         )
         # Non-destructive column migrations for existing databases
@@ -134,6 +146,7 @@ SETTING_ENV_MAP = {
     "gemini_api_key": "GEMINI_API_KEY",
     "gemini_model": "GEMINI_MODEL",
     "openai_api_key": "OPENAI_API_KEY",
+    "openai_admin_key": "OPENAI_ADMIN_KEY",
     "openai_base_url": "OPENAI_BASE_URL",
     "openai_model": "OPENAI_MODEL",
     "llm_provider": "LLM_PROVIDER",
@@ -182,6 +195,7 @@ SETTING_DEFAULTS = {
 SECRET_SETTING_KEYS = {
     "gemini_api_key",
     "openai_api_key",
+    "openai_admin_key",
     "azure_speech_key",
     "elevenlabs_api_key",
     "groq_api_key",
@@ -256,6 +270,7 @@ def get_public_settings() -> dict[str, Any]:
         "configured": {
             "gemini": bool(raw.get("gemini_api_key")),
             "openai": bool(raw.get("openai_api_key")),
+            "openai_admin": bool(raw.get("openai_admin_key")),
             "azure": azure_ok,
             "elevenlabs": elevenlabs_ok,
             "groq": groq_ok,
@@ -291,6 +306,129 @@ def save_settings(updates: dict[str, str]) -> dict[str, Any]:
     finally:
         conn.close()
     return get_public_settings()
+
+
+# ---- LLM Usage Tracking ----
+
+def record_llm_usage(
+    provider: str,
+    model: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    est_cost_usd: float = 0.0,
+) -> None:
+    """Persist real token usage from official API responses without ever failing callers."""
+    p_tok = max(0, int(prompt_tokens or 0))
+    c_tok = max(0, int(completion_tokens or 0))
+    total = p_tok + c_tok
+    if total <= 0 and est_cost_usd <= 0:
+        return
+    try:
+        conn = get_conn()
+        try:
+            conn.execute(
+                """
+                INSERT INTO llm_usage_logs (provider, model, prompt_tokens, completion_tokens, total_tokens, est_cost_usd, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (provider or "openai").strip().lower(),
+                    (model or "").strip(),
+                    p_tok,
+                    c_tok,
+                    total,
+                    round(max(0.0, float(est_cost_usd or 0.0)), 6),
+                    _now_iso(),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def get_llm_usage_summary(provider: str = "openai") -> dict[str, Any]:
+    """Summarize today / current month / all-time token usage and estimated USD cost."""
+    prov = (provider or "openai").strip().lower()
+    now_local = datetime.now(timezone.utc).astimezone()
+    day_prefix = now_local.strftime("%Y-%m-%d")
+    month_prefix = now_local.strftime("%Y-%m")
+
+    def _agg(conn: sqlite3.Connection, prefix: str | None = None) -> dict[str, Any]:
+        if prefix:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS calls,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd
+                FROM llm_usage_logs
+                WHERE provider = ? AND created_at LIKE ?
+                """,
+                (prov, f"{prefix}%"),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS calls,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd
+                FROM llm_usage_logs
+                WHERE provider = ?
+                """,
+                (prov,),
+            ).fetchone()
+        return {
+            "calls": int(row["calls"]) if row else 0,
+            "prompt_tokens": int(row["prompt_tokens"]) if row else 0,
+            "completion_tokens": int(row["completion_tokens"]) if row else 0,
+            "total_tokens": int(row["total_tokens"]) if row else 0,
+            "est_cost_usd": round(float(row["est_cost_usd"] or 0.0), 4) if row else 0.0,
+        }
+
+    conn = get_conn()
+    try:
+        today = _agg(conn, day_prefix)
+        month = _agg(conn, month_prefix)
+        all_time = _agg(conn, None)
+        model_rows = conn.execute(
+            """
+            SELECT model,
+                   COUNT(*) AS calls,
+                   COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                   COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd
+            FROM llm_usage_logs
+            WHERE provider = ? AND created_at LIKE ?
+            GROUP BY model
+            ORDER BY total_tokens DESC
+            LIMIT 6
+            """,
+            (prov, f"{month_prefix}%"),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return {
+        "provider": prov,
+        "today_date": day_prefix,
+        "month": month_prefix,
+        "today": today,
+        "this_month": month,
+        "all_time": all_time,
+        "by_model_month": [
+            {
+                "model": r["model"],
+                "calls": int(r["calls"]),
+                "total_tokens": int(r["total_tokens"]),
+                "est_cost_usd": round(float(r["est_cost_usd"] or 0.0), 4),
+            }
+            for r in model_rows
+        ],
+    }
 
 
 # ---- Materials CRUD ----

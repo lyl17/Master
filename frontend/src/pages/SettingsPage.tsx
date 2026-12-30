@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { Save, CheckCircle2, XCircle, Loader2, PlugZap, Sparkles, Mic2, BookText, FileText, RefreshCw, Globe, Volume2 } from "lucide-react";
+import { Save, CheckCircle2, XCircle, Loader2, PlugZap, Sparkles, Mic2, BookText, FileText, RefreshCw, Globe, Volume2, ExternalLink, ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "../api";
-import type { PublicSettings } from "../types";
+import type { OpenaiModelItem, OpenaiUsageResponse, PublicSettings } from "../types";
 
 interface SettingsPageProps {
   settings: PublicSettings | null;
@@ -20,6 +20,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelsMsg, setModelsMsg] = useState<string | null>(null);
   const [customModelMode, setCustomModelMode] = useState(false);
+  const [openaiModels, setOpenaiModels] = useState<OpenaiModelItem[]>([]);
+  const [loadingOpenaiModels, setLoadingOpenaiModels] = useState(false);
+  const [openaiModelsMsg, setOpenaiModelsMsg] = useState<string | null>(null);
+  const [customOpenaiModelMode, setCustomOpenaiModelMode] = useState(false);
+  const [openaiAdvancedOpen, setOpenaiAdvancedOpen] = useState(false);
+  const [openaiUsage, setOpenaiUsage] = useState<OpenaiUsageResponse | null>(null);
+  const [loadingOpenaiUsage, setLoadingOpenaiUsage] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -41,6 +48,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
     }
   };
 
+  const fetchOpenaiModels = async (saveFirst = false) => {
+    setLoadingOpenaiModels(true);
+    setOpenaiModelsMsg(null);
+    try {
+      if (saveFirst) {
+        const updated = await api.saveSettings(form);
+        onUpdated(updated);
+      }
+      const res = await api.listOpenaiModels();
+      if (res.ok) {
+        setOpenaiModels(res.models);
+        setOpenaiModelsMsg(`已加载 ${res.models.length} 个官方对话模型`);
+      } else {
+        setOpenaiModelsMsg(res.message);
+      }
+    } catch (err) {
+      setOpenaiModelsMsg(err instanceof Error ? err.message : "加载 OpenAI 模型列表失败");
+    } finally {
+      setLoadingOpenaiModels(false);
+    }
+  };
+
+  const fetchOpenaiUsage = async () => {
+    setLoadingOpenaiUsage(true);
+    try {
+      const res = await api.getOpenaiUsage();
+      setOpenaiUsage(res);
+    } catch {
+      // ignore transient errors
+    } finally {
+      setLoadingOpenaiUsage(false);
+    }
+  };
+
   useEffect(() => {
     if (settings?.values) {
       setForm({ ...settings.values });
@@ -52,6 +93,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       fetchGeminiModels();
     }
   }, [settings?.configured.gemini]);
+
+  useEffect(() => {
+    if (settings?.configured.openai) {
+      void fetchOpenaiModels(false);
+    }
+    void fetchOpenaiUsage();
+  }, [settings?.configured.openai, settings?.configured.openai_admin]);
 
   const setField = (k: string, v: string) => {
     setSavedNotice(false);
@@ -85,6 +133,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
       onUpdated(updated);
       const res = await api.testConnection(provider);
       setTestResults((prev) => ({ ...prev, [provider]: { ok: res.ok, message: res.message } }));
+      if (provider === "openai") {
+        void fetchOpenaiUsage();
+        if (res.ok && openaiModels.length === 0) {
+          void fetchOpenaiModels(false);
+        }
+      }
       if (provider === "siyuan" && res.notebooks) {
         setNotebooks(res.notebooks);
       }
@@ -264,7 +318,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
                 <h3 className="text-sm font-semibold text-slate-900">AI 导读与点评</h3>
                 {renderBadge(settings?.configured.llm_any)}
               </div>
-              <p className="mt-1 text-xs leading-relaxed text-slate-500">支持 Google Gemini 官方 SDK 与任意 OpenAI 兼容接口</p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">支持 Google Gemini 官方 SDK 与 OpenAI 官方 SDK</p>
             </div>
           </div>
           <select
@@ -273,7 +327,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
             className="studio-input px-3 py-1.5 text-xs"
           >
             <option value="gemini">优先使用 Gemini</option>
-            <option value="openai">优先使用 OpenAI 兼容接口</option>
+            <option value="openai">优先使用 OpenAI 官方</option>
           </select>
         </div>
 
@@ -351,38 +405,189 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
 
           <div className="studio-subcard p-3.5">
             <div className="mb-2 flex items-center justify-between">
-              <span className="text-sm font-semibold text-slate-800">OpenAI 兼容接口</span>
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-semibold text-slate-800">OpenAI 官方</span>
+                {renderBadge(settings?.configured.openai)}
+              </div>
               <button
                 type="button"
                 disabled={testing === "openai"}
                 onClick={() => handleTest("openai")}
-                className="text-xs font-medium text-sky-700 hover:underline"
+                className="text-xs font-medium text-sky-700 hover:underline disabled:opacity-50"
               >
-                {testing === "openai" ? "测试中..." : "测试兼容接口"}
+                {testing === "openai" ? "测试中..." : "测试 OpenAI"}
               </button>
             </div>
+
             <input
               type="password"
               value={form.openai_api_key ?? ""}
               onChange={(e) => setField("openai_api_key", e.target.value)}
-              placeholder="API Key"
-              className="studio-input mb-2 w-full px-3 py-2 text-xs"
+              placeholder="sk-proj-..."
+              className="studio-input mb-2 w-full px-3 py-2 font-mono text-xs"
+              autoComplete="off"
             />
-            <input
-              type="text"
-              value={form.openai_base_url ?? "https://api.openai.com/v1"}
-              onChange={(e) => setField("openai_base_url", e.target.value)}
-              placeholder="Base URL"
-              className="studio-input mb-2 w-full px-3 py-2 text-xs"
-            />
-            <input
-              type="text"
-              value={form.openai_model ?? "gpt-4o-mini"}
-              onChange={(e) => setField("openai_model", e.target.value)}
-              placeholder="Model 名"
-              className="studio-input w-full px-3 py-2 text-xs"
-            />
+
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500">模型</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loadingOpenaiModels}
+                  onClick={() => void fetchOpenaiModels(true)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 hover:text-sky-700 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingOpenaiModels ? "animate-spin" : ""}`} />
+                  {loadingOpenaiModels ? "刷新中..." : "刷新列表"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCustomOpenaiModelMode((v) => !v)}
+                  className="text-xs text-slate-500 underline hover:text-slate-700"
+                >
+                  {customOpenaiModelMode ? "用下拉选择" : "手动输入"}
+                </button>
+              </div>
+            </div>
+
+            {!customOpenaiModelMode && openaiModels.length > 0 ? (
+              <select
+                value={form.openai_model ?? "gpt-4o-mini"}
+                onChange={(e) => setField("openai_model", e.target.value)}
+                className="studio-input w-full px-3 py-2 text-xs"
+              >
+                {!openaiModels.some((m) => m.id === (form.openai_model ?? "gpt-4o-mini")) && (
+                  <option value={form.openai_model ?? "gpt-4o-mini"}>
+                    {form.openai_model ?? "gpt-4o-mini"}（当前值）
+                  </option>
+                )}
+                {openaiModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id} — {m.note}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={form.openai_model ?? "gpt-4o-mini"}
+                onChange={(e) => setField("openai_model", e.target.value)}
+                placeholder="如 gpt-6.3-mini / gpt-6.3 / gpt-5-mini"
+                className="studio-input w-full px-3 py-2 text-xs"
+              />
+            )}
+            {openaiModelsMsg && <p className="mt-1 text-xs text-slate-500">{openaiModelsMsg}</p>}
             {renderTestMsg("openai")}
+
+            {/* Local Token & Cost Tracker + Billing Link */}
+            <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-2.5 text-[11px] text-slate-600">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-700">OpenAI 用量与额度</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={loadingOpenaiUsage}
+                    onClick={() => void fetchOpenaiUsage()}
+                    className="inline-flex items-center gap-1 text-sky-600 hover:underline disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingOpenaiUsage ? "animate-spin" : ""}`} />
+                    刷新
+                  </button>
+                  <a
+                    href={openaiUsage?.billing_url || "https://platform.openai.com/settings/organization/billing/overview"}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-0.5 font-medium text-sky-700 hover:underline"
+                  >
+                    查看余额
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+              </div>
+
+              {openaiUsage && (
+                <div className="mt-2 grid grid-cols-3 gap-1.5 text-center">
+                  <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/70">
+                    <div className="text-[10px] text-slate-400">今日</div>
+                    <div className="font-mono font-semibold text-slate-800">
+                      ${openaiUsage.local_usage.today.est_cost_usd.toFixed(4)}
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      {openaiUsage.local_usage.today.total_tokens.toLocaleString()} tok
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/70">
+                    <div className="text-[10px] text-slate-400">本月</div>
+                    <div className="font-mono font-semibold text-slate-800">
+                      ${openaiUsage.local_usage.this_month.est_cost_usd.toFixed(4)}
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      {openaiUsage.local_usage.this_month.total_tokens.toLocaleString()} tok
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200/70">
+                    <div className="text-[10px] text-slate-400">累计</div>
+                    <div className="font-mono font-semibold text-slate-800">
+                      ${openaiUsage.local_usage.all_time.est_cost_usd.toFixed(4)}
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      {openaiUsage.local_usage.all_time.calls} 次
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {openaiUsage?.org_status === "ok" && openaiUsage.org_month_cost_usd !== null ? (
+                <div className="mt-2 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700">
+                  官方本月账单：${openaiUsage.org_month_cost_usd.toFixed(4)} USD
+                </div>
+              ) : (
+                <p className="mt-1.5 text-[10px] leading-relaxed text-slate-400">
+                  本机自动统计每次调用的真实 Token 与预估美元花费；官方账户余额需点右上角「查看余额」（或在下方高级选项填入 Admin Key 拉取官方月账单）。
+                </p>
+              )}
+            </div>
+
+            {/* Collapsible Advanced: Custom Base URL + Optional Admin Key */}
+            <div className="mt-2.5 border-t border-slate-100 pt-2">
+              <button
+                type="button"
+                onClick={() => setOpenaiAdvancedOpen((v) => !v)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800"
+              >
+                {openaiAdvancedOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                高级选项（自定义代理 Base URL / 官方 Admin Key）
+              </button>
+              {openaiAdvancedOpen && (
+                <div className="mt-2 space-y-2">
+                  <div>
+                    <label className="mb-0.5 block text-[11px] text-slate-500">
+                      Base URL（留空或保持默认即直连 OpenAI 官方）
+                    </label>
+                    <input
+                      type="text"
+                      value={form.openai_base_url ?? "https://api.openai.com/v1"}
+                      onChange={(e) => setField("openai_base_url", e.target.value)}
+                      placeholder="https://api.openai.com/v1"
+                      className="studio-input w-full px-3 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-0.5 block text-[11px] text-slate-500">
+                      Admin API Key（可选，仅用于拉取官方本月账单，sk-admin-...）
+                    </label>
+                    <input
+                      type="password"
+                      value={form.openai_admin_key ?? ""}
+                      onChange={(e) => setField("openai_admin_key", e.target.value)}
+                      placeholder="sk-admin-..."
+                      className="studio-input w-full px-3 py-1.5 font-mono text-xs"
+                      autoComplete="off"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>

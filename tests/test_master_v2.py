@@ -3734,6 +3734,97 @@ class MasterV2TestSuite(unittest.TestCase):
         self.assertGreater(len(fb["items"]), 0)
         self.assertIsNone(fb["items"][0]["published_on"])
 
+    # ---- Official OpenAI SDK: model listing, reasoning model compatibility, rate-limit test, local token/cost tracking ----
+    def test_official_openai_models_usage_and_rate_limits(self) -> None:
+        from types import SimpleNamespace
+        from backend.plugins import llm_client
+
+        # Save OpenAI API key + Admin key and verify masking
+        r_set = self.client.put(
+            "/api/settings",
+            json={
+                "values": {
+                    "llm_provider": "openai",
+                    "openai_api_key": "sk-proj-test1234567890",
+                    "openai_admin_key": "sk-admin-test9876543210",
+                    "openai_model": "gpt-6.3-mini",
+                }
+            },
+        )
+        self.assertEqual(r_set.status_code, 200)
+        pub = r_set.json()
+        self.assertTrue(pub["configured"]["openai"])
+        self.assertTrue(pub["configured"]["openai_admin"])
+        self.assertIn("••••", pub["values"]["openai_api_key"])
+        self.assertIn("••••", pub["values"]["openai_admin_key"])
+
+        # 1) Model listing filters out non-chat models and dynamically sorts newest versions (gpt-6.x > gpt-5.x > gpt-4.x) first
+        fake_models = [
+            SimpleNamespace(id="text-embedding-3-small"),
+            SimpleNamespace(id="whisper-1"),
+            SimpleNamespace(id="tts-1-hd"),
+            SimpleNamespace(id="gpt-4o-2024-08-06"),
+            SimpleNamespace(id="gpt-4.1-mini"),
+            SimpleNamespace(id="gpt-5-mini"),
+            SimpleNamespace(id="gpt-6.3"),
+            SimpleNamespace(id="gpt-6.3-mini"),
+            SimpleNamespace(id="o4-mini"),
+        ]
+        fake_client = mock.MagicMock()
+        fake_client.models.list.return_value = fake_models
+        with mock.patch("backend.plugins.llm_client._build_openai_client", return_value=fake_client):
+            r_models = self.client.get("/api/settings/openai-models")
+        self.assertEqual(r_models.status_code, 200)
+        md = r_models.json()
+        self.assertTrue(md["ok"])
+        ids = [m["id"] for m in md["models"]]
+        self.assertEqual(ids[0], "gpt-6.3-mini")
+        self.assertEqual(ids[1], "gpt-6.3")
+        self.assertIn("gpt-5-mini", ids)
+        self.assertIn("o4-mini", ids)
+        self.assertNotIn("text-embedding-3-small", ids)
+        self.assertNotIn("whisper-1", ids)
+        self.assertNotIn("tts-1-hd", ids)
+
+        # 2) Reasoning model omits temperature and records real token usage; test endpoint returns rate limits
+        fake_parsed = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="已通"))],
+            usage=SimpleNamespace(prompt_tokens=120, completion_tokens=30),
+        )
+        fake_raw = mock.MagicMock()
+        fake_raw.parse.return_value = fake_parsed
+        fake_raw.headers = {
+            "x-ratelimit-limit-requests": "500",
+            "x-ratelimit-remaining-requests": "499",
+            "x-ratelimit-limit-tokens": "200000",
+            "x-ratelimit-remaining-tokens": "199850",
+        }
+        fake_client.chat.completions.with_raw_response.create.return_value = fake_raw
+        with mock.patch("backend.plugins.llm_client._build_openai_client", return_value=fake_client):
+            r_test = self.client.post("/api/settings/test", json={"provider": "openai"})
+        self.assertEqual(r_test.status_code, 200)
+        td = r_test.json()
+        self.assertTrue(td["ok"])
+        self.assertIn("RPM 499/500", td["message"])
+        # Verify temperature was NOT sent for gpt-5-mini reasoning model
+        called_kwargs = fake_client.chat.completions.with_raw_response.create.call_args.kwargs
+        self.assertNotIn("temperature", called_kwargs)
+
+        # 3) Usage endpoint reports local tokens/cost + official org monthly cost when Admin Key is set
+        fake_org_resp = mock.MagicMock(
+            status_code=200,
+            json=lambda: {"data": [{"results": [{"amount": {"value": 1.2345}}]}]},
+        )
+        with mock.patch("backend.plugins.llm_client.httpx.get", return_value=fake_org_resp):
+            r_usage = self.client.get("/api/settings/openai-usage")
+        self.assertEqual(r_usage.status_code, 200)
+        ud = r_usage.json()
+        self.assertTrue(ud["ok"])
+        self.assertEqual(ud["local_usage"]["today"]["total_tokens"], 150)
+        self.assertGreater(ud["local_usage"]["today"]["est_cost_usd"], 0)
+        self.assertEqual(ud["org_status"], "ok")
+        self.assertAlmostEqual(ud["org_month_cost_usd"], 1.2345, places=4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
