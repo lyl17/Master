@@ -345,12 +345,44 @@ export interface DailySummary {
 
 export interface TurnScaffoldChunk {
   id?: string;
+  move?: string;
   tag_zh: string;
   phrase: string;
   speak?: string;
   meaning_zh: string;
   tip_zh?: string;
+  example_en?: string;
   carry_over?: boolean;
+}
+
+export interface SpokenBlockItem {
+  id: string;
+  move: "react" | "contrast" | "idea" | "logic" | "ask" | string;
+  tag_zh: string;
+  phrase: string;
+  speak: string;
+  meaning_zh: string;
+  tip_zh: string;
+  example_en: string;
+  is_favorite: boolean;
+  used_count: number;
+  distinct_days: number;
+  mastery_score: number;
+  mastery_level: "new" | "learning" | "familiar" | "mastered";
+  mastery_label_zh: string;
+  last_used_at: string | null;
+}
+
+export interface SpokenBlocksResponse {
+  ok: boolean;
+  moves: { id: string; label_zh: string }[];
+  items: SpokenBlockItem[];
+  summary: {
+    total: number;
+    favorites: number;
+    practiced: number;
+    mastered: number;
+  };
 }
 
 export interface TurnScaffoldWord {

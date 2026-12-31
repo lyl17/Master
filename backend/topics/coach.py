@@ -962,7 +962,7 @@ Return ONLY this JSON object:
 
 # ---- Universal Plot-Free Spoken Building Blocks (A2-B1+ Reusable Lego) ----
 UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
-    # 接话 / 表态
+    # 接话 / 表态 (react)
     {
         "id": "to_be_honest",
         "move": "react",
@@ -971,6 +971,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "To be honest",
         "meaning_zh": "说实话，……",
         "tip_zh": "放句首，后接完整句子直接说真实想法",
+        "example_en": "To be honest, I'm still not sure about this.",
     },
     {
         "id": "makes_sense_but",
@@ -980,6 +981,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "That makes sense, but",
         "meaning_zh": "有道理，不过……",
         "tip_zh": "先肯定对方，but 后接完整句子说顾虑",
+        "example_en": "That makes sense, but it might take too long.",
     },
     {
         "id": "i_get_that_but",
@@ -989,6 +991,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "I get that, but",
         "meaning_zh": "我理解，但是……",
         "tip_zh": "比 I understand 更口语，后接完整句子",
+        "example_en": "I get that, but the cost is still pretty high.",
     },
     {
         "id": "good_point_and",
@@ -998,6 +1001,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "Good point, and",
         "meaning_zh": "说得对，而且……",
         "tip_zh": "顺着对方往下补充，and 后接完整句子",
+        "example_en": "Good point, and we should also check the timing.",
     },
     {
         "id": "for_me_main",
@@ -1007,6 +1011,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "For me, the main thing is",
         "meaning_zh": "对我来说最关键的是……",
         "tip_zh": "后接名词或完整句子，先抛核心立场",
+        "example_en": "For me, the main thing is keeping the risk low.",
     },
     {
         "id": "not_sure_if",
@@ -1016,8 +1021,19 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "I'm not sure if",
         "meaning_zh": "我不太确定是否……",
         "tip_zh": "后接完整句子，温和表达怀疑或保留意见",
+        "example_en": "I'm not sure if customers will pay extra for that.",
     },
-    # 转折 / 顾虑
+    {
+        "id": "boils_down_to",
+        "move": "react",
+        "tag_zh": "归根结底",
+        "phrase": "It really boils down to ...",
+        "speak": "It really boils down to",
+        "meaning_zh": "归根结底就是……",
+        "tip_zh": "后接名词或 whether 从句，一句话点破核心",
+        "example_en": "It really boils down to trust and execution.",
+    },
+    # 转折 / 顾虑 (contrast)
     {
         "id": "only_problem",
         "move": "contrast",
@@ -1026,6 +1042,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "The only problem is",
         "meaning_zh": "唯一的问题是……",
         "tip_zh": "后接完整句子，点出一个硬伤或难点",
+        "example_en": "The only problem is we don't have much time.",
     },
     {
         "id": "my_worry_is",
@@ -1035,6 +1052,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "My worry is that",
         "meaning_zh": "我担心的是……",
         "tip_zh": "后接完整句子，自然说出风险或担忧",
+        "example_en": "My worry is that competitors could copy it fast.",
     },
     {
         "id": "even_if",
@@ -1044,6 +1062,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "Even if",
         "meaning_zh": "就算……，也……",
         "tip_zh": "前后各接一个完整句子，把两层意思扣在一起",
+        "example_en": "Even if sales drop, they still have plenty of cash.",
     },
     {
         "id": "other_hand",
@@ -1053,6 +1072,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "On the other hand",
         "meaning_zh": "另一方面，……",
         "tip_zh": "放句首引出反面角度，后接完整句子",
+        "example_en": "On the other hand, waiting too long has its own risk.",
     },
     {
         "id": "depends_on",
@@ -1062,8 +1082,19 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "It really depends on",
         "meaning_zh": "这真得看……",
         "tip_zh": "后接名词或 how/whether 从句，不把话说死",
+        "example_en": "It really depends on how the market reacts.",
     },
-    # 提想法 / 对比
+    {
+        "id": "at_same_time",
+        "move": "contrast",
+        "tag_zh": "话虽如此",
+        "phrase": "At the same time, ...",
+        "speak": "At the same time",
+        "meaning_zh": "但与此同时，……",
+        "tip_zh": "放句首平衡两面看法，比 however 更自然口语",
+        "example_en": "At the same time, we can't ignore the downside.",
+    },
+    # 提想法 / 对比 (idea)
     {
         "id": "what_if_we",
         "move": "idea",
@@ -1072,6 +1103,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "What if we",
         "meaning_zh": "要不我们……怎么样？",
         "tip_zh": "后接动词原形，轻松抛一个点子",
+        "example_en": "What if we test it with a small group first?",
     },
     {
         "id": "we_could_always",
@@ -1081,6 +1113,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "We could always",
         "meaning_zh": "我们随时可以……",
         "tip_zh": "后接动词原形，提一个兜底或替代做法",
+        "example_en": "We could always start small and scale up later.",
     },
     {
         "id": "instead_of",
@@ -1090,6 +1123,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "Instead of doing that, we could",
         "meaning_zh": "与其……，不如我们……",
         "tip_zh": "instead of 后接动词-ing 或名词，再接新想法",
+        "example_en": "Instead of cutting prices, we could add more value.",
     },
     {
         "id": "easier_to",
@@ -1099,6 +1133,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "It might be easier to",
         "meaning_zh": "……可能会更省事",
         "tip_zh": "to 后接动词原形，温和提更简单的做法",
+        "example_en": "It might be easier to talk to them directly.",
     },
     {
         "id": "maybe_should",
@@ -1108,6 +1143,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "Maybe we should",
         "meaning_zh": "也许我们该……",
         "tip_zh": "后接动词原形，提建议但不生硬",
+        "example_en": "Maybe we should wait for the next quarterly report.",
     },
     {
         "id": "one_option",
@@ -1117,8 +1153,9 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "One option is to",
         "meaning_zh": "一个办法是……",
         "tip_zh": "to 后接动词原形，客观列出一种做法",
+        "example_en": "One option is to spread the investment over time.",
     },
-    # 条件 / 因果 / 顺接
+    # 条件 / 因果 / 举例 (logic)
     {
         "id": "as_long_as",
         "move": "logic",
@@ -1127,6 +1164,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "as long as",
         "meaning_zh": "……只要……",
         "tip_zh": "接在主句后面，补一个前提条件",
+        "example_en": "I'm fine with that as long as the price is fair.",
     },
     {
         "id": "just_in_case",
@@ -1136,6 +1174,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "just in case",
         "meaning_zh": "……以防万一……",
         "tip_zh": "放句尾，后接完整句子说明防备什么情况",
+        "example_en": "Let's keep extra cash on hand just in case.",
     },
     {
         "id": "so_that",
@@ -1145,6 +1184,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "so that",
         "meaning_zh": "……好让 / 以便……",
         "tip_zh": "接在做法后面，说明这么做的目的",
+        "example_en": "Let's write it down so that nobody forgets.",
     },
     {
         "id": "that_way",
@@ -1154,6 +1194,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "That way",
         "meaning_zh": "这样一来，……",
         "tip_zh": "接在你上一句之后，自然带出好处或结果",
+        "example_en": "That way, we don't have to rush the decision.",
     },
     {
         "id": "in_that_case",
@@ -1163,6 +1204,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "In that case",
         "meaning_zh": "既然那样，……",
         "tip_zh": "接住对方刚给的新信息，引出你的应对",
+        "example_en": "In that case, I'd rather wait a few weeks.",
     },
     {
         "id": "reason_is",
@@ -1172,6 +1214,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "The reason is that",
         "meaning_zh": "原因是……",
         "tip_zh": "后接完整句子，把背后的理由讲清楚",
+        "example_en": "The reason is that switching costs are super high.",
     },
     {
         "id": "plus_add",
@@ -1181,8 +1224,19 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "Plus",
         "meaning_zh": "而且，……",
         "tip_zh": "高频口语连接词，顺手再补一条理由或细节",
+        "example_en": "Plus, their balance sheet looks very healthy.",
     },
-    # 自然追问
+    {
+        "id": "for_example_say",
+        "move": "logic",
+        "tag_zh": "举个例子",
+        "phrase": "For example, ...",
+        "speak": "For example",
+        "meaning_zh": "举个例子，……",
+        "tip_zh": "放句首或句中，用一个具体例子把观点讲活",
+        "example_en": "For example, look at how Costco keeps members loyal.",
+    },
+    # 自然追问 (ask)
     {
         "id": "what_happens_if",
         "move": "ask",
@@ -1191,6 +1245,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "What happens if",
         "meaning_zh": "要是……会怎样？",
         "tip_zh": "追问后果或最坏情况，if 后用一般现在时",
+        "example_en": "What happens if interest rates stay high all year?",
     },
     {
         "id": "how_does_work",
@@ -1200,6 +1255,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "How does that work?",
         "meaning_zh": "……具体怎么运作？",
         "tip_zh": "中间放你想问的规则/流程，直接问细节",
+        "example_en": "How does their subscription model actually work?",
     },
     {
         "id": "how_long_much",
@@ -1209,6 +1265,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "How much would that cost?",
         "meaning_zh": "……大概要多久 / 多少钱？",
         "tip_zh": "would 后接主语+动词原形，礼貌问成本或耗时",
+        "example_en": "How long would it take to break even?",
     },
     {
         "id": "is_there_way",
@@ -1218,6 +1275,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "Is there a way to",
         "meaning_zh": "有没有办法……？",
         "tip_zh": "to 后接动词原形，自然追问有没有替代路径",
+        "example_en": "Is there a way to test this without spending much?",
     },
     {
         "id": "do_we_need",
@@ -1227,6 +1285,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "Do we really need to",
         "meaning_zh": "我们真的需要……吗？",
         "tip_zh": "to 后接动词原形，温和质疑有没有必要",
+        "example_en": "Do we really need to decide before Friday?",
     },
     {
         "id": "what_about",
@@ -1236,6 +1295,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "What about",
         "meaning_zh": "那……呢 / 怎么处理？",
         "tip_zh": "最省力的追问，把对方没提到的点直接抛出来",
+        "example_en": "What about smaller competitors entering the space?",
     },
     {
         "id": "why_not",
@@ -1245,6 +1305,7 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "Why not",
         "meaning_zh": "干嘛不……？",
         "tip_zh": "直接接动词原形，轻松反问式提想法",
+        "example_en": "Why not try it for a month and see?",
     },
     {
         "id": "walk_me_through",
@@ -1254,13 +1315,71 @@ UNIVERSAL_SPOKEN_BLOCKS: list[dict[str, str]] = [
         "speak": "How do you plan to",
         "meaning_zh": "你打算怎么……？",
         "tip_zh": "to 后接动词原形，请对方把具体做法说清楚",
+        "example_en": "How do you plan to handle peak demand?",
     },
+]
+
+SPOKEN_BLOCK_MOVES: list[dict[str, str]] = [
+    {"id": "react", "label_zh": "接话表态"},
+    {"id": "contrast", "label_zh": "转折顾虑"},
+    {"id": "idea", "label_zh": "提想法"},
+    {"id": "logic", "label_zh": "因果举例"},
+    {"id": "ask", "label_zh": "自然追问"},
 ]
 
 UNIVERSAL_BLOCKS_BY_ID: dict[str, dict[str, str]] = {b["id"]: b for b in UNIVERSAL_SPOKEN_BLOCKS}
 _UNIVERSAL_CATALOG_LINES: str = "\n".join(
     f"- {b['id']} [{b['tag_zh']}]: {b['phrase']}" for b in UNIVERSAL_SPOKEN_BLOCKS
 )
+
+
+def match_spoken_blocks_in_text(text: str) -> list[str]:
+    """Detect which UNIVERSAL_SPOKEN_BLOCKS the learner genuinely used in their English text."""
+    low = re.sub(r"\s+", " ", (text or "").lower().replace("’", "'")).strip()
+    if len(low) < 4:
+        return []
+    matched: list[str] = []
+    for blk in UNIVERSAL_SPOKEN_BLOCKS:
+        bid = blk["id"]
+        # Build clean anchor phrases from `speak` and `phrase`
+        raw_anchor = (blk.get("speak") or blk.get("phrase") or "").lower().replace("’", "'")
+        raw_anchor = re.sub(r"\[[^\]]+\]", "", raw_anchor).replace("...", " ").replace("?", " ")
+        raw_anchor = re.sub(r"[,.;:!]+", " ", raw_anchor)
+        anchor = re.sub(r"\s+", " ", raw_anchor).strip()
+
+        hit = False
+        if bid == "how_long_much":
+            hit = bool(re.search(r"\bhow\s+(?:long|much)\s+(?:would|does|did|will|is|are)\b", low))
+        elif bid == "how_does_work":
+            hit = bool(re.search(r"\bhow\s+(?:does|do|did)\b.{1,36}\bwork\b", low))
+        elif bid == "instead_of":
+            hit = bool(re.search(r"\binstead of\b", low))
+        elif bid == "boils_down_to":
+            hit = bool(re.search(r"\bboils?\s+down\s+to\b", low))
+        elif bid == "plus_add":
+            hit = bool(re.search(r"(?:^|[.!?]\s*)plus\b", low))
+        elif bid == "makes_sense_but":
+            hit = bool(re.search(r"\bmakes?\s+sense\b", low))
+        elif bid == "i_get_that_but":
+            hit = bool(re.search(r"\bi\s+get\s+that\b", low))
+        elif bid == "not_sure_if":
+            hit = bool(re.search(r"\bnot\s+sure\s+(?:if|whether)\b", low))
+        elif bid == "depends_on":
+            hit = bool(re.search(r"\bdepends?\s+on\b", low))
+        elif bid == "reason_is":
+            hit = bool(re.search(r"\bthe\s+reason\s+is\b", low))
+        elif bid == "for_me_main":
+            hit = bool(re.search(r"\bthe\s+main\s+thing\s+is\b", low))
+        elif bid == "my_worry_is":
+            hit = bool(re.search(r"\bmy\s+worry\s+is\b", low))
+        elif bid == "only_problem":
+            hit = bool(re.search(r"\bthe\s+only\s+problem\s+is\b", low))
+        elif anchor:
+            hit = bool(re.search(rf"\b{re.escape(anchor)}\b", low))
+
+        if hit:
+            matched.append(bid)
+    return matched
 _DEFAULT_FALLBACK_BLOCK_IDS: tuple[str, ...] = (
     "makes_sense_but",
     "what_if_we",
@@ -1921,11 +2040,13 @@ def _sanitize_turn_scaffold(
             chunks_out.append(
                 {
                     "id": blk["id"],
+                    "move": blk.get("move", "react"),
                     "tag_zh": blk["tag_zh"],
                     "phrase": blk["phrase"],
                     "speak": blk["speak"],
                     "meaning_zh": blk["meaning_zh"],
                     "tip_zh": blk["tip_zh"],
+                    "example_en": blk.get("example_en", ""),
                     "carry_over": cid in carry_set,
                 }
             )
@@ -1945,11 +2066,13 @@ def _sanitize_turn_scaffold(
                 chunks_out.append(
                     {
                         "id": blk["id"],
+                        "move": blk.get("move", "react"),
                         "tag_zh": blk["tag_zh"],
                         "phrase": blk["phrase"],
                         "speak": blk["speak"],
                         "meaning_zh": blk["meaning_zh"],
                         "tip_zh": blk["tip_zh"],
+                        "example_en": blk.get("example_en", ""),
                         "carry_over": cid in carry_set,
                     }
                 )
@@ -1985,11 +2108,13 @@ def _sanitize_turn_scaffold(
             chunks_out.append(
                 {
                     "id": blk["id"],
+                    "move": blk.get("move", "react"),
                     "tag_zh": blk["tag_zh"],
                     "phrase": blk["phrase"],
                     "speak": blk["speak"],
                     "meaning_zh": blk["meaning_zh"],
                     "tip_zh": blk["tip_zh"],
+                    "example_en": blk.get("example_en", ""),
                     "carry_over": fallback_id in carry_set,
                 }
             )

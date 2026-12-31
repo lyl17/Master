@@ -12,6 +12,7 @@ import type {
   LinkPreviewResponse,
   ReadingLevel,
   ReadingVocabItem,
+  SpokenBlocksResponse,
   TopicApiErrorDetail,
   EveningSpeakingScript,
   PracticeStage1Feedback,
@@ -876,4 +877,19 @@ export const topicsApi = {
         timezone: getLocalTimezone(),
       }),
     }),
+
+  listSpokenBlocks: () => topicReq<SpokenBlocksResponse>("/api/spoken-blocks"),
+
+  toggleSpokenBlockFavorite: (blockId: string) =>
+    topicReq<{
+      ok: boolean;
+      block_id: string;
+      is_favorite: boolean;
+      used_count: number;
+      distinct_days: number;
+      mastery_score: number;
+      mastery_level: "new" | "learning" | "familiar" | "mastered";
+      mastery_label_zh: string;
+      last_used_at: string | null;
+    }>(`/api/spoken-blocks/${encodeURIComponent(blockId)}/favorite`, { method: "POST" }),
 };

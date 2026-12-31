@@ -1296,6 +1296,15 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
                 prev_unused_chunk_ids.append(cid)
                 if len(prev_unused_chunk_ids) >= 2:
                     break
+        # Cross-topic spaced exposure: blend up to 2 favorited unmastered spoken blocks!
+        if len(prev_unused_chunk_ids) < 2:
+            for fav_id in topics_db.list_favorite_unmastered_block_ids(limit=4):
+                if fav_id not in prev_unused_chunk_ids:
+                    fav_blk = coach.UNIVERSAL_BLOCKS_BY_ID.get(fav_id)
+                    if fav_blk and fav_blk["speak"].lower() not in all_learner_low:
+                        prev_unused_chunk_ids.append(fav_id)
+                        if len(prev_unused_chunk_ids) >= 2:
+                            break
 
     res = coach.generate_coach_question(
         topic_title=unit["title"],
@@ -1795,6 +1804,9 @@ def create_learner_turn(
         turn_id = f"t_{uuid.uuid4().hex[:8]}"
         now_iso = topics_db.utc_now_iso()
         l_day = scheduler.local_day_for_tz(body.timezone)
+        used_block_ids = coach.match_spoken_blocks_in_text(effective)
+        if used_block_ids:
+            topics_db.record_spoken_block_uses_in_conn(conn, used_block_ids, l_day)
         parent_mode = coach_turns[-1].get("turn_mode", "answer") if coach_turns else "answer"
         learner_turn = {
             "id": turn_id,
@@ -1811,6 +1823,7 @@ def create_learner_turn(
             "raw_help_requested": raw_has_zh_help,
             "scaffold_visible": bool(body.scaffold_visible),
             "used_vocab_words": used_vocab_words,
+            "used_block_ids": used_block_ids,
             "asr_disputed": asr_disputed,
             "excluded": False,
             "reply_to": body.question_id,
@@ -5540,3 +5553,50 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
         "practice": fprac,
         "unit": sanitize_unit_for_client(updated_unit),
     }
+
+
+def list_spoken_blocks() -> dict[str, Any]:
+    """Return all curated universal spoken blocks grouped by intent with real user proficiency & favorite status."""
+    stats_map = topics_db.get_all_spoken_block_stats()
+    items: list[dict[str, Any]] = []
+    favorites_cnt = 0
+    practiced_cnt = 0
+    mastered_cnt = 0
+
+    for blk in coach.UNIVERSAL_SPOKEN_BLOCKS:
+        bid = blk["id"]
+        st = stats_map.get(bid) or {
+            "is_favorite": False,
+            "used_count": 0,
+            "distinct_days": 0,
+            "mastery_score": 0,
+            "mastery_level": "new",
+            "mastery_label_zh": "未用过",
+            "last_used_at": None,
+        }
+        if st["is_favorite"]:
+            favorites_cnt += 1
+        if st["used_count"] > 0:
+            practiced_cnt += 1
+        if st["mastery_level"] == "mastered":
+            mastered_cnt += 1
+        items.append({**blk, **st})
+
+    return {
+        "ok": True,
+        "moves": coach.SPOKEN_BLOCK_MOVES,
+        "items": items,
+        "summary": {
+            "total": len(items),
+            "favorites": favorites_cnt,
+            "practiced": practiced_cnt,
+            "mastered": mastered_cnt,
+        },
+    }
+
+
+def toggle_spoken_block_favorite(block_id: str) -> dict[str, Any]:
+    if block_id not in coach.UNIVERSAL_BLOCKS_BY_ID:
+        raise_topic_error(404, "BLOCK_NOT_FOUND", "未找到该口语句式。")
+    res = topics_db.toggle_spoken_block_favorite(block_id)
+    return {"ok": True, **res}

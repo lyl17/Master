@@ -821,7 +821,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   };
 
   return (
-    <div className="mx-auto max-w-[780px] pb-16">
+    <div className="mx-auto max-w-[1160px] pb-16">
       {!hideTopBar && (
         <div className="mb-4 flex items-center justify-between gap-2 text-xs text-slate-500">
           <button
@@ -844,13 +844,16 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
         </div>
       )}
 
-      {/* Sub-step switcher inside ③ 错点巩固 */}
-      {(!hideTopBar || tab !== "evening") && (
-        <div
-          className={`mb-5 grid gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs ${
-            hideTopBar ? "grid-cols-2" : "grid-cols-3"
-          }`}
-        >
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+        {/* ==================== LEFT MAIN COLUMN ==================== */}
+        <div className="min-w-0">
+          {/* Sub-step switcher inside ③ 错点巩固 */}
+          {(!hideTopBar || tab !== "evening") && (
+            <div
+              className={`mb-5 grid gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs ${
+                hideTopBar ? "grid-cols-2" : "grid-cols-3"
+              }`}
+            >
           <button
             type="button"
             onClick={() => {
@@ -902,9 +905,9 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
         </div>
       )}
 
-      {/* Article unknown words reused in chat */}
+      {/* Mobile-only article unknown words reused in chat (desktop shows in right rail) */}
       {usedArticleVocabs.length > 0 && (
-        <div className="mb-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3">
+        <div className="mb-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 lg:hidden">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
             <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
             学以致用：刚才对话里用出了 {usedArticleVocabs.length} 个本文生词
@@ -1001,8 +1004,8 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
       {/* Main practice content (3A / 3B) */}
       {!loadingInit && tab !== "evening" && practice && targets.length > 0 && (
         <>
-          {/* Collapsible Anti-Spoiler Target Notes Bar */}
-          <div className="mb-4 rounded-2xl border border-slate-200/80 bg-white px-4 py-3 shadow-xs">
+          {/* Mobile-only Collapsible Anti-Spoiler Target Notes Bar (desktop shows in right rail) */}
+          <div className="mb-4 rounded-2xl border border-slate-200/80 bg-white px-4 py-3 shadow-xs lg:hidden">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
@@ -1851,6 +1854,289 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
           </section>
         </div>
       )}
+        </div>
+
+        {/* ==================== DESKTOP RIGHT STICKY RAIL ==================== */}
+        <aside className="hidden space-y-4 lg:sticky lg:top-20 lg:block">
+          {tab !== "evening" ? (
+            <>
+              {/* Progress Overview Card */}
+              <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-800">本轮巩固进度</span>
+                  {targets.length > 0 && (
+                    <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700">
+                      {targets.length} 个真实错点
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab("stage1");
+                      onModeChange?.("practice");
+                    }}
+                    className={`rounded-xl border px-2.5 py-2 transition ${
+                      tab === "stage1"
+                        ? "border-sky-300 bg-sky-50/70 text-sky-900"
+                        : "border-slate-100 bg-slate-50/70 text-slate-600 hover:border-slate-200"
+                    }`}
+                  >
+                    <div className="text-[11px] font-medium">3A 快练</div>
+                    <div className="mt-0.5 font-mono text-sm font-bold">
+                      {s1PassedCount}/{stage1Items.length}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab("stage2");
+                      onModeChange?.("practice");
+                    }}
+                    className={`rounded-xl border px-2.5 py-2 transition ${
+                      tab === "stage2"
+                        ? "border-sky-300 bg-sky-50/70 text-sky-900"
+                        : "border-slate-100 bg-slate-50/70 text-slate-600 hover:border-slate-200"
+                    }`}
+                  >
+                    <div className="text-[11px] font-medium">3B 造句</div>
+                    <div className="mt-0.5 font-mono text-sm font-bold">
+                      {s2PassedCount}/{stage2Items.length}
+                    </div>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOrGenerateEvening(false)}
+                  className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/70 px-3 text-xs font-semibold text-sky-800 hover:bg-sky-100"
+                >
+                  <Moon className="h-3.5 w-3.5" />
+                  {eveningScript ? "进入晚间 30 秒短文 →" : "生成晚间 30 秒短文 →"}
+                </button>
+              </div>
+
+              {/* Anti-Spoiler Target Notes Drawer inside Right Rail */}
+              {targets.length > 0 && (
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowTargetNotes((v) => !v)}
+                      className="inline-flex items-center gap-1 text-xs font-bold text-slate-800 hover:text-sky-700"
+                    >
+                      {showTargetNotes ? (
+                        <ChevronUp className="h-4 w-4 text-slate-400" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 text-slate-400" />
+                      )}
+                      错点笔记（{showTargetNotes ? "收起" : "防剧透已收起"}）
+                    </button>
+                  </div>
+
+                  {showTargetNotes ? (
+                    <div className="mt-3 space-y-2 max-h-[380px] overflow-y-auto pr-0.5">
+                      {targets.map((t) => (
+                        <div key={t.id} className="rounded-xl bg-slate-50/90 px-3 py-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {t.wrong_example && (
+                              <>
+                                <span lang="en" className="text-rose-700 line-through">
+                                  {t.wrong_example}
+                                </span>
+                                <span className="text-slate-400">→</span>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => audioFocus.speakBrowser(`tgt:${t.id}`, t.correct_form.replace(/\.\.\./g, ""))}
+                              className="inline-flex items-center gap-1 font-semibold text-sky-800 hover:underline"
+                            >
+                              <span lang="en">{t.correct_form}</span>
+                              <Volume2 className="h-3 w-3 text-slate-400" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={loadingMore}
+                              onClick={() => void handleMoreItems("stage1", t.id)}
+                              className="ml-auto rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-sky-200/80 hover:bg-sky-50"
+                            >
+                              +3 专练
+                            </button>
+                          </div>
+                          {t.rule_zh && <div className="mt-1 text-[11px] text-slate-500">{t.rule_zh}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
+                      做题时默认收起错点清单防止剧透；需要复盘或针对某条错点加练时点上方展开。
+                    </p>
+                  )}
+
+                  <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px]">
+                    <button
+                      type="button"
+                      disabled={loadingInit}
+                      onClick={() => void triggerStartPractice(true, false)}
+                      className="inline-flex items-center gap-1 font-medium text-sky-700 hover:underline"
+                    >
+                      <Plus className="h-3 w-3" />
+                      补充新错点
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingInit}
+                      onClick={() => void triggerStartPractice(true, true)}
+                      className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-600"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      重置题包
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {/* Evening Script Control Panel */}
+              {eveningScript && (
+                <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                      <Moon className="h-3.5 w-3.5 text-sky-600" />
+                      晚练控制台
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      {eveningAudioMeta
+                        ? `${Math.round(eveningAudioMeta.durationSec)} 秒`
+                        : `约 ${eveningScript.est_seconds || 30} 秒`}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={eveningAudioLoading}
+                    onClick={() => void handleToggleEveningFullPlay()}
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white shadow-xs hover:bg-sky-700 disabled:opacity-60"
+                  >
+                    {eveningAudioLoading ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : eveningAudioPlaying ? (
+                      <Pause className="h-4 w-4" />
+                    ) : (
+                      <Volume2 className="h-4 w-4" />
+                    )}
+                    {eveningAudioLoading
+                      ? "正在合成美音…"
+                      : eveningAudioPlaying
+                      ? "暂停播放"
+                      : "听整段美音示范"}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={drillingStudio}
+                    onClick={() => {
+                      stopEveningFullPlayer();
+                      void handleLaunchEveningStudio("evening_full");
+                    }}
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/70 px-4 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+                  >
+                    {drillingStudio ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <AudioWaveform className="h-3.5 w-3.5" />
+                    )}
+                    导入美音工作台 · 录音精修
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBlindMode((v) => !v);
+                        setPeekIds({});
+                      }}
+                      className={`inline-flex min-h-[36px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-semibold transition ${
+                        blindMode
+                          ? "bg-amber-100 text-amber-900 ring-1 ring-amber-300"
+                          : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                      }`}
+                    >
+                      {blindMode ? <BookOpen className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                      {blindMode ? "显示原文" : "遮住原文"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOrGenerateEvening(true)}
+                      className="inline-flex min-h-[36px] items-center justify-center gap-1 rounded-xl bg-slate-100 px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-200"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      更新短文
+                    </button>
+                  </div>
+
+                  {eveningScript.used_phrases && eveningScript.used_phrases.length > 0 && (
+                    <div className="border-t border-slate-100 pt-3">
+                      <div className="mb-1.5 text-[11px] font-semibold text-slate-500">已串入核心搭配</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {eveningScript.used_phrases.map((ph, idx) => (
+                          <span
+                            key={idx}
+                            lang="en"
+                            className="rounded-lg bg-sky-50 px-2 py-0.5 text-xs font-semibold text-sky-800 ring-1 ring-sky-200/70"
+                          >
+                            {ph}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Reused Article Vocab Card (shared in right rail for both ③ & ④) */}
+          {usedArticleVocabs.length > 0 && (
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+                <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+                学以致用：本文生词（{usedArticleVocabs.length}）
+              </div>
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {usedArticleVocabs.map((uv) => {
+                  const done = Boolean(masteredVocabIds[uv.id]);
+                  return (
+                    <div
+                      key={uv.id}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-xs ring-1 ring-emerald-200"
+                    >
+                      <span lang="en" className="font-semibold text-slate-900">
+                        {uv.word}
+                      </span>
+                      {done ? (
+                        <span className="text-[11px] font-medium text-emerald-700">✓ 已认识</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onMarkVocabKnown(uv.id)}
+                          className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-700"
+                        >
+                          标为已认识
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
     </div>
   );
 };

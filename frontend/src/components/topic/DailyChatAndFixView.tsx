@@ -3,7 +3,9 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
+  ChevronUp,
   Eye,
   EyeOff,
   HelpCircle,
@@ -16,6 +18,7 @@ import {
   Send,
   Sparkles,
   Square,
+  Star,
   Volume2,
   Wand2,
 } from "lucide-react";
@@ -23,6 +26,7 @@ import { topicsApi } from "../../api/topics";
 import type { AudioFocusController } from "../../hooks/useAudioFocus";
 import type {
   DrillVariant,
+  SpokenBlockItem,
   TopicUnit,
   TurnMicroPolish,
   TurnScaffold,
@@ -208,6 +212,59 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
   const [hintLoading, setHintLoading] = useState(false);
   const [activeHint, setActiveHint] = useState<{ starter: string; note_zh: string } | null>(null);
   const [finishing, setFinishing] = useState(false);
+
+  // Intent-categorized spoken blocks catalog + live proficiency + favorites + inline micro-example expand
+  const [spokenBlocks, setSpokenBlocks] = useState<SpokenBlockItem[]>([]);
+  const [scaffoldTab, setScaffoldTab] = useState<string>("recommended");
+  const [expandedBlockKey, setExpandedBlockKey] = useState<string | null>(null);
+
+  const loadSpokenBlocks = () => {
+    topicsApi
+      .listSpokenBlocks()
+      .then((res) => {
+        if (res.ok && Array.isArray(res.items)) {
+          setSpokenBlocks(res.items);
+        }
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadSpokenBlocks();
+  }, []);
+
+  const spokenBlockById = useMemo(() => {
+    const m: Record<string, SpokenBlockItem> = {};
+    for (const b of spokenBlocks) m[b.id] = b;
+    return m;
+  }, [spokenBlocks]);
+
+  const handleToggleFavoriteBlock = async (blockId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSpokenBlocks((prev) =>
+      prev.map((b) => (b.id === blockId ? { ...b, is_favorite: !b.is_favorite } : b))
+    );
+    try {
+      const res = await topicsApi.toggleSpokenBlockFavorite(blockId);
+      setSpokenBlocks((prev) =>
+        prev.map((b) =>
+          b.id === blockId
+            ? {
+                ...b,
+                is_favorite: res.is_favorite,
+                used_count: res.used_count,
+                distinct_days: res.distinct_days,
+                mastery_score: res.mastery_score,
+                mastery_level: res.mastery_level,
+                mastery_label_zh: res.mastery_label_zh,
+              }
+            : b
+        )
+      );
+    } catch {
+      loadSpokenBlocks();
+    }
+  };
 
   const tailRef = useRef<HTMLDivElement | null>(null);
   const openingAttemptedRef = useRef<string | null>(null);
@@ -402,6 +459,8 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
       onUnitUpdated(updated);
       setTextInput("");
       setChatDraftText("");
+      // Refresh spoken block proficiency counts live after each learner turn!
+      loadSpokenBlocks();
 
       const newLearnerCount = (updated.snapshot.chat.turns || []).filter(
         (t) => t.role === "learner" && !t.excluded
@@ -554,6 +613,64 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
 
     const articleWords = (activeScaffold?.words || []).filter((w) => w.from_article);
     const everydayWords = (activeScaffold?.words || []).filter((w) => !w.from_article);
+    const liveTypingLower = `${textInput} ${chatDraftText}`.toLowerCase();
+
+    const INTENT_TABS: { id: string; label: string }[] = [
+      { id: "recommended", label: "本轮推荐" },
+      { id: "favorites", label: `★ 收藏${spokenBlocks.some((b) => b.is_favorite) ? `(${spokenBlocks.filter((b) => b.is_favorite).length})` : ""}` },
+      { id: "react", label: "接话表态" },
+      { id: "contrast", label: "转折顾虑" },
+      { id: "ask", label: "自然追问" },
+      { id: "idea", label: "提想法" },
+      { id: "logic", label: "因果举例" },
+    ];
+
+    const displayedBlocks: {
+      key: string;
+      id?: string;
+      tag_zh: string;
+      phrase: string;
+      speak: string;
+      meaning_zh: string;
+      tip_zh?: string;
+      example_en?: string;
+      carry_over?: boolean;
+    }[] =
+      scaffoldTab === "recommended"
+        ? (activeScaffold?.chunks || []).map((ch, idx) => {
+            const cat = ch.id ? spokenBlockById[ch.id] : undefined;
+            return {
+              key: `${latestCoach.id}-ch-${ch.id || idx}`,
+              id: ch.id,
+              tag_zh: ch.tag_zh,
+              phrase: ch.phrase,
+              speak:
+                ch.speak ||
+                cat?.speak ||
+                ch.phrase
+                  .replace(/\[[^\]]+\]/g, "")
+                  .replace(/\.\.\./g, "")
+                  .replace(/\s+/g, " ")
+                  .trim(),
+              meaning_zh: ch.meaning_zh,
+              tip_zh: ch.tip_zh || cat?.tip_zh,
+              example_en: ch.example_en || cat?.example_en,
+              carry_over: ch.carry_over,
+            };
+          })
+        : (scaffoldTab === "favorites"
+            ? spokenBlocks.filter((b) => b.is_favorite)
+            : spokenBlocks.filter((b) => b.move === scaffoldTab)
+          ).map((b) => ({
+            key: `cat-${scaffoldTab}-${b.id}`,
+            id: b.id,
+            tag_zh: b.tag_zh,
+            phrase: b.phrase,
+            speak: b.speak,
+            meaning_zh: b.meaning_zh,
+            tip_zh: b.tip_zh,
+            example_en: b.example_en,
+          }));
 
     const handleRefreshScaffold = () => {
       if (!latestCoach || loadingScaffoldFor) return;
@@ -574,10 +691,10 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
         aria-label="本轮通用句式与词库参考"
         className="rounded-2xl border border-sky-200/80 bg-white p-4 shadow-xs lg:sticky lg:top-20 lg:max-h-[calc(100vh-108px)] lg:overflow-y-auto"
       >
-        <div className="mb-3 flex items-center justify-between gap-2">
+        <div className="mb-2.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
             <Sparkles className="h-3.5 w-3.5 text-sky-600" />
-            本轮表达参考
+            口语表达零件库
           </div>
           {fetchingCoach || loadingScaffoldFor === latestCoach.id ? (
             <span className="inline-flex items-center gap-1 text-[11px] text-sky-600">
@@ -586,89 +703,196 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
             </span>
           ) : (
             <div className="flex items-center gap-2">
-              <span className="text-[10px] text-slate-400">手敲记忆最牢 · 点词听音</span>
-              <button
-                type="button"
-                onClick={handleRefreshScaffold}
-                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-100 hover:text-sky-700"
-                title="重新生成本轮通用零件与简单词"
-              >
-                <RefreshCw className="h-2.5 w-2.5" />
-                换一批
-              </button>
+              <span className="text-[10px] text-slate-400">点卡片看例句 · 自己手敲</span>
+              {scaffoldTab === "recommended" && (
+                <button
+                  type="button"
+                  onClick={handleRefreshScaffold}
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-100 hover:text-sky-700"
+                  title="重新生成本轮通用零件与简单词"
+                >
+                  <RefreshCw className="h-2.5 w-2.5" />
+                  换一批
+                </button>
+              )}
             </div>
           )}
         </div>
 
-        {activeScaffold ? (
-          <div className="space-y-4">
-            {/* Part 1: Universal plot-free building blocks + structural combo tip */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
-                <span>① 通用句式零件</span>
-                <span className="font-normal text-slate-400">不限内容 · 自由组合</span>
-              </div>
+        {/* Scrollable Intent Category Pill Strip */}
+        <div className="mb-3 flex items-center gap-1 overflow-x-auto pb-1">
+          {INTENT_TABS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setScaffoldTab(t.id)}
+              className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                scaffoldTab === t.id
+                  ? "bg-sky-600 text-white shadow-xs"
+                  : "bg-slate-100/90 text-slate-600 hover:bg-slate-200/80"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
 
-              {activeScaffold.combo_tip_zh && (
+        {activeScaffold || scaffoldTab !== "recommended" ? (
+          <div className="space-y-4">
+            {/* Part 1: Scrollable Intent-Categorized Building Blocks with Live Lighting, Micro-Examples, Star & Proficiency */}
+            <div className="space-y-2">
+              {scaffoldTab === "recommended" && activeScaffold?.combo_tip_zh && (
                 <div className="rounded-xl border border-sky-100 bg-sky-50/70 px-2.5 py-2 text-[11px] leading-relaxed text-sky-900">
                   <span className="font-semibold text-sky-700">拼句思路：</span>
                   {activeScaffold.combo_tip_zh}
                 </div>
               )}
 
-              <div className="space-y-1.5">
-                {activeScaffold.chunks.map((ch, idx) => {
-                  const usedChunk = chunkUsedInChat(ch, allLearnerTextLower);
-                  const speakStr =
-                    ch.speak ||
-                    ch.phrase
-                      .replace(/\[[^\]]+\]/g, "")
-                      .replace(/\.\.\./g, "")
-                      .replace(/\s+/g, " ")
-                      .trim();
-                  return (
-                    <div
-                      key={`${latestCoach.id}-ch-${ch.id || idx}`}
-                      onClick={() => audioFocus.speakBrowser(`sc-ch:${idx}`, speakStr)}
-                      className={`group flex cursor-pointer items-start gap-2 rounded-xl px-2.5 py-2 text-xs transition ${
-                        usedChunk
-                          ? "bg-emerald-50/70 ring-1 ring-emerald-200/80"
-                          : "bg-slate-50/90 hover:bg-sky-50/70"
-                      }`}
-                      title="点一下听美式发音（不自动填入输入框，自己手敲印象最深）"
-                    >
-                      <span
-                        className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ${
-                          usedChunk
-                            ? "bg-white text-emerald-700 ring-emerald-200"
-                            : "bg-white text-sky-700 ring-sky-200/80"
+              {displayedBlocks.length === 0 ? (
+                <div className="rounded-xl bg-slate-50 px-3 py-4 text-center text-xs text-slate-400">
+                  {scaffoldTab === "favorites"
+                    ? "还没有收藏句式——点任意句式右上角的 ☆ 即可收藏，之后聊新话题会自动优先推荐给你。"
+                    : "正在加载该意图句式…"}
+                </div>
+              ) : (
+                <div className="max-h-[42vh] space-y-1.5 overflow-y-auto pr-0.5">
+                  {displayedBlocks.map((ch) => {
+                    const usedPast = chunkUsedInChat(ch, allLearnerTextLower);
+                    const typingNow = !usedPast && liveTypingLower.length >= 4 && chunkUsedInChat(ch, liveTypingLower);
+                    const isLit = usedPast || typingNow;
+                    const stat = ch.id ? spokenBlockById[ch.id] : undefined;
+                    const isExpanded = expandedBlockKey === ch.key;
+                    const score = stat?.mastery_score ?? 0;
+
+                    return (
+                      <div
+                        key={ch.key}
+                        onClick={() => setExpandedBlockKey(isExpanded ? null : ch.key)}
+                        className={`group cursor-pointer rounded-xl px-2.5 py-2 text-xs transition ${
+                          usedPast
+                            ? "bg-emerald-50/85 ring-1 ring-emerald-300/90"
+                            : typingNow
+                            ? "bg-sky-50/90 ring-1 ring-sky-300"
+                            : "bg-slate-50/90 hover:bg-sky-50/60"
                         }`}
                       >
-                        {usedChunk ? "✓ 已用" : ch.tag_zh}
-                      </span>
-                      <div className="min-w-0 flex-1 leading-snug">
-                        <div lang="en" className="font-semibold text-slate-900">
-                          {renderUniversalPhrase(ch.phrase)}
+                        <div className="flex items-start gap-2">
+                          <span
+                            className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ${
+                              usedPast
+                                ? "bg-emerald-600 text-white ring-emerald-600"
+                                : typingNow
+                                ? "bg-sky-600 text-white ring-sky-600"
+                                : "bg-white text-sky-700 ring-sky-200/80"
+                            }`}
+                          >
+                            {usedPast ? "✓ 已用出" : typingNow ? "✨ 正在用" : ch.tag_zh}
+                          </span>
+                          <div className="min-w-0 flex-1 leading-snug">
+                            <div lang="en" className={`font-semibold ${isLit ? "text-emerald-950" : "text-slate-900"}`}>
+                              {renderUniversalPhrase(ch.phrase)}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                              <span>{ch.meaning_zh}</span>
+                              {stat && stat.used_count > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-[10px] text-slate-400"
+                                  title={`熟练度：${stat.mastery_label_zh}（累计用出 ${stat.used_count} 次 · 跨 ${stat.distinct_days} 天）`}
+                                >
+                                  {[1, 2, 3].map((dot) => (
+                                    <span
+                                      key={dot}
+                                      className={`inline-block h-1.5 w-1.5 rounded-full ${
+                                        score >= dot ? "bg-emerald-500" : "bg-slate-200"
+                                      }`}
+                                    />
+                                  ))}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              aria-label="听发音"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                audioFocus.speakBrowser(`sc-ch:${ch.key}`, ch.speak);
+                              }}
+                              className="grid h-6 w-6 place-items-center rounded-md text-slate-400 hover:bg-white hover:text-sky-600"
+                              title="听美式发音"
+                            >
+                              <Volume2 className="h-3 w-3" />
+                            </button>
+                            {ch.id && (
+                              <button
+                                type="button"
+                                aria-label={stat?.is_favorite ? "取消收藏" : "收藏句式"}
+                                onClick={(e) => void handleToggleFavoriteBlock(ch.id!, e)}
+                                className={`grid h-6 w-6 place-items-center rounded-md transition ${
+                                  stat?.is_favorite
+                                    ? "text-amber-500 hover:bg-white"
+                                    : "text-slate-300 hover:bg-white hover:text-amber-500"
+                                }`}
+                                title={stat?.is_favorite ? "已收藏（跨话题优先推荐）" : "收藏到常用句式"}
+                              >
+                                <Star className={`h-3 w-3 ${stat?.is_favorite ? "fill-current" : ""}`} />
+                              </button>
+                            )}
+                            <span className="grid h-6 w-5 place-items-center text-slate-300">
+                              {isExpanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                            </span>
+                          </div>
                         </div>
-                        <div className="mt-0.5 text-[11px] text-slate-500">
-                          {ch.meaning_zh}
-                          {ch.tip_zh ? (
-                            <span className="text-slate-400"> · {ch.tip_zh}</span>
-                          ) : null}
-                        </div>
+
+                        {/* Click-to-expand 1-line micro-example + grammar slot tip (NO auto-fill!) */}
+                        {isExpanded && (
+                          <div className="mt-2 space-y-1.5 border-t border-slate-200/70 pt-2 text-[11px]">
+                            {ch.tip_zh && (
+                              <div className="text-slate-600">
+                                <span className="font-semibold text-sky-700">接法：</span>
+                                {ch.tip_zh}
+                              </div>
+                            )}
+                            {ch.example_en && (
+                              <div className="flex items-start justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/70">
+                                <span lang="en" className="font-medium text-slate-800">
+                                  e.g. {ch.example_en}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    audioFocus.speakBrowser(`sc-ex:${ch.key}`, ch.example_en!);
+                                  }}
+                                  className="shrink-0 text-sky-600 hover:text-sky-800"
+                                  title="听例句发音"
+                                >
+                                  <Volume2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
+                            {stat && (
+                              <div className="text-[10px] text-slate-400">
+                                熟练度：<span className="font-semibold text-slate-600">{stat.mastery_label_zh}</span> · 累计用出 {stat.used_count} 次（跨 {stat.distinct_days}/3 天达标）
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <Volume2 className="mt-0.5 h-3 w-3 shrink-0 text-slate-300 group-hover:text-sky-600" />
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Part 2: Two-tier word bank (Article unknown words + Simple A2-B1 everyday words) */}
+            {activeScaffold && (articleWords.length > 0 || everydayWords.length > 0) && (
             <div className="space-y-3 border-t border-slate-100 pt-3">
               <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
                 <span>② 当前语境词库</span>
-                <span className="font-normal text-slate-400">按需挑着用</span>
+                <span className="font-normal text-slate-400">打出来自动亮绿</span>
               </div>
 
               {articleWords.length > 0 && (
@@ -676,7 +900,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                   <div className="text-[10.5px] font-medium text-rose-600">本文待学生词（学以致用）</div>
                   <div className="flex flex-wrap gap-1.5">
                     {articleWords.map((wd, idx) => {
-                      const used = wordUsedInChat(wd.word, allLearnerTextLower);
+                      const used = wordUsedInChat(wd.word, allLearnerTextLower) || (liveTypingLower.length >= 3 && wordUsedInChat(wd.word, liveTypingLower));
                       return (
                         <button
                           key={`${latestCoach.id}-awd-${idx}`}
@@ -684,7 +908,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                           onClick={() => audioFocus.speakBrowser(`sc-awd:${wd.word}`, wd.word)}
                           className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-xs transition ${
                             used
-                              ? "bg-emerald-50 text-emerald-900 ring-1 ring-emerald-200"
+                              ? "bg-emerald-50 text-emerald-900 ring-1 ring-emerald-300"
                               : "bg-rose-50/75 text-slate-900 ring-1 ring-rose-200/80 hover:bg-rose-50"
                           }`}
                           title="点一下听美式发音"
@@ -710,7 +934,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                   <div className="text-[10.5px] font-medium text-slate-500">日常简单高频词 / 搭配</div>
                   <div className="flex flex-wrap gap-1.5">
                     {everydayWords.map((wd, idx) => {
-                      const used = wordUsedInChat(wd.word, allLearnerTextLower);
+                      const used = wordUsedInChat(wd.word, allLearnerTextLower) || (liveTypingLower.length >= 3 && wordUsedInChat(wd.word, liveTypingLower));
                       return (
                         <button
                           key={`${latestCoach.id}-ewd-${idx}`}
@@ -718,7 +942,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                           onClick={() => audioFocus.speakBrowser(`sc-ewd:${wd.word}`, wd.word)}
                           className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-xs transition ${
                             used
-                              ? "bg-emerald-50 text-emerald-900 ring-1 ring-emerald-200"
+                              ? "bg-emerald-50 text-emerald-900 ring-1 ring-emerald-300"
                               : "bg-slate-50 text-slate-800 ring-1 ring-slate-200/70 hover:bg-sky-50/70"
                           }`}
                           title="点一下听美式发音"
@@ -735,6 +959,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                 </div>
               )}
             </div>
+            )}
           </div>
         ) : (
           !loadingScaffoldFor && (
@@ -754,7 +979,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
     ) : null;
 
     return (
-      <div className={`mx-auto pb-8 ${showRightPanel ? "max-w-[1140px]" : "max-w-[740px]"}`}>
+      <div className={`mx-auto pb-8 ${showRightPanel ? "max-w-[1160px]" : "max-w-[820px]"}`}>
         {/* Top bar (compact action strip when unified workspace bar is shown above) */}
         {hideTopBar ? (
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">

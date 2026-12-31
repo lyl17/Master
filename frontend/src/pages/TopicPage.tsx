@@ -17,7 +17,6 @@ import { useTopicUnit } from "../hooks/useTopicUnit";
 import { useVoiceCapture } from "../hooks/useVoiceCapture";
 import type { Material, PublicSettings } from "../types";
 import type {
-  DailyCatalogOpening,
   DailyCuratedArticle,
   DrillVariant,
   ReadingChunk,
@@ -34,7 +33,7 @@ import { TopicRehearsalView } from "../components/topic/TopicRehearsalView";
 import { TopicChatView } from "../components/topic/TopicChatView";
 import { TopicReviewView } from "../components/topic/TopicReviewView";
 import { TopicSummaryView, TopicTransferView } from "../components/topic/TopicTransferAndSummary";
-import { TodayCard, type FrozenSpeakTarget } from "../components/topic/TodayCard";
+import { TodayCard } from "../components/topic/TodayCard";
 import { DayReadingMinimalView } from "../components/topic/DayReadingMinimalView";
 import { DailyChatAndFixView } from "../components/topic/DailyChatAndFixView";
 
@@ -93,7 +92,6 @@ export const TopicPage: React.FC<TopicPageProps> = ({
   const audioFocus = useAudioFocus();
 
   const [recentUnits, setRecentUnits] = useState<TopicSummaryItem[]>([]);
-  const [openings, setOpenings] = useState<DailyCatalogOpening[]>([]);
   const [curatedArticles, setCuratedArticles] = useState<DailyCuratedArticle[]>([]);
   const [view, setView] = useState<"home" | TopicStage>("home");
   const [reviewFocusId, setReviewFocusId] = useState<string | null>(initialFocusId || null);
@@ -165,15 +163,14 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     retry?: () => Promise<void> | void;
   } | null>(null);
 
-  // Stable parent-held voice state for TodayCard -> DailyChatAndFixView (V2.5 §5.2)
-  const [activeVoicePurpose, setActiveVoicePurpose] = useState<"home_first" | "chat" | "transfer" | null>(null);
+  // Stable parent-held voice state for DailyChatAndFixView
+  const [activeVoicePurpose, setActiveVoicePurpose] = useState<"chat" | "transfer" | null>(null);
   const [uploadingDailyDraft, setUploadingDailyDraft] = useState(false);
   const [transcribingDailyDraft, setTranscribingDailyDraft] = useState(false);
   const [chatDraftText, setChatDraftText] = useState("");
   const [transferDraftText, setTransferDraftText] = useState("");
 
-  const voicePurposeRef = useRef<"home_first" | "chat" | "transfer" | null>(null);
-  const pendingTargetRef = useRef<FrozenSpeakTarget | null>(null);
+  const voicePurposeRef = useRef<"chat" | "transfer" | null>(null);
   const unitRef = useRef<TopicUnit | null>(unit);
   useEffect(() => {
     unitRef.current = unit;
@@ -215,7 +212,6 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     topicsApi
       .getDailyCatalog()
       .then((cat) => {
-        setOpenings(cat.openings || []);
         setCuratedArticles(cat.curated_articles || []);
       })
       .catch(() => {});
@@ -233,86 +229,12 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     }
   }, [homeResetTick]);
 
-  // Helper: ensure unit exists for a FrozenSpeakTarget (Evening B or C)
-  const ensureUnitForSpeakTarget = async (target: FrozenSpeakTarget): Promise<TopicUnit> => {
-    if (target.kind === "evening_article" && target.unitId) {
-      const loaded = await topicsApi.getTopic(target.unitId);
-      if ((loaded.snapshot.chat.turns || []).length === 0) {
-        return topicsApi.createQuestion(
-          loaded.id,
-          null,
-          loaded.revision,
-          `daily-open-${loaded.id}-${target.openingId}`,
-          "mixed",
-          false,
-          { openingId: target.openingId, dailyMode: true }
-        );
-      }
-      return loaded;
-    }
-    return topicsApi.createTopic({
-      kind: "topic",
-      input: target.userInput || target.titleZh,
-      title: target.titleZh,
-      skill: "narrate",
-      goal: 4,
-      opening_id: target.openingId,
-      daily_entry: target.kind === "busuu" ? "busuu" : "instant",
-      busuu_target_phrase: target.busuuPhrase,
-      scene_zh: target.sceneZh,
-      opening_line: target.line,
-    });
-  };
-
   const handleVoiceFileCaptured = async (file: File) => {
     const purpose = voicePurposeRef.current;
-    const target = pendingTargetRef.current;
     voicePurposeRef.current = null;
-    pendingTargetRef.current = null;
     setActiveVoicePurpose(null);
 
     if (!purpose) return;
-
-    if (purpose === "home_first" && target) {
-      setDailyBusy(true);
-      setUploadingDailyDraft(true);
-      setError(null);
-      try {
-        const readyUnit = await ensureUnitForSpeakTarget(target);
-        applyServerUnit(readyUnit, true);
-        setView("chat");
-        void refreshRecent();
-
-        const uploaded = await topicsApi.uploadDraft(readyUnit.id, file, "chat", readyUnit.revision);
-        const unitAfterUpload = uploaded.unit || (await topicsApi.getTopic(readyUnit.id));
-        applyServerUnit(unitAfterUpload);
-        setUploadingDailyDraft(false);
-
-        const draftId =
-          uploaded.draft_id ||
-          unitAfterUpload.snapshot.drafts_by_purpose?.chat?.draft_id ||
-          unitAfterUpload.snapshot.draft?.draft_id;
-        if (draftId) {
-          setTranscribingDailyDraft(true);
-          try {
-            const transcribed = await topicsApi.transcribeDraft(readyUnit.id, draftId, "auto");
-            const unitAfterAsr = transcribed.unit || (await topicsApi.getTopic(readyUnit.id));
-            applyServerUnit(unitAfterAsr);
-            setChatDraftText(transcribed.raw || "");
-          } catch (tErr) {
-            handleErrorOrConsent(tErr);
-          } finally {
-            setTranscribingDailyDraft(false);
-          }
-        }
-      } catch (err) {
-        handleErrorOrConsent(err);
-      } finally {
-        setDailyBusy(false);
-        setUploadingDailyDraft(false);
-      }
-      return;
-    }
 
     const cur = unitRef.current;
     if (!cur) return;
@@ -364,7 +286,6 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     if (fullMode && dailyVoice.recordingOrRequesting) {
       dailyVoice.stop(true);
       voicePurposeRef.current = null;
-      pendingTargetRef.current = null;
       setActiveVoicePurpose(null);
     }
   }, [fullMode, dailyVoice.recordingOrRequesting, dailyVoice.stop]);
@@ -637,90 +558,6 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     }
   };
 
-  // Daily Home tap-to-speak gesture (keeps useVoiceCapture mounted across Home -> Chat!)
-  const handleHomeStartSpeakGesture = (target: FrozenSpeakTarget) => {
-    setDoneNotice(null);
-    setDailyChatPreferTyping(false);
-    pendingTargetRef.current = target;
-    voicePurposeRef.current = "home_first";
-    setActiveVoicePurpose("home_first");
-    void dailyVoice.start();
-  };
-
-  const handleHomeStopSpeakGesture = (cancel: boolean) => {
-    if (cancel) {
-      pendingTargetRef.current = null;
-      voicePurposeRef.current = null;
-      setActiveVoicePurpose(null);
-    }
-    dailyVoice.stop(cancel);
-  };
-
-  const handleHomeStartSpeakWithText = async (target: FrozenSpeakTarget, firstText: string) => {
-    if (dailyBusy || !firstText.trim()) return;
-    setDailyBusy(true);
-    setDailyChatPreferTyping(true);
-    setDoneNotice(null);
-    setError(null);
-    try {
-      const readyUnit = await ensureUnitForSpeakTarget(target);
-      applyServerUnit(readyUnit, true);
-      setDailySubTab("chat");
-      setView("chat");
-
-      const allTurns = readyUnit.snapshot.chat.turns || [];
-      const lastTurn = allTurns[allTurns.length - 1];
-      // P0-02 fix: NEVER send to the FIRST coach turn! Always target the LATEST unanswered coach turn!
-      let targetUnit = readyUnit;
-      if (lastTurn && lastTurn.role === "learner" && !lastTurn.excluded) {
-        // Recover cleanly if previous session left an unanswered learner turn
-        targetUnit = await topicsApi.createQuestion(
-          readyUnit.id,
-          lastTurn.id,
-          readyUnit.revision,
-          `daily-recover-q-${readyUnit.id}-${lastTurn.id}`,
-          "mixed",
-          false,
-          { dailyMode: true }
-        );
-        applyServerUnit(targetUnit);
-      }
-      const latestCoachId =
-        [...(targetUnit.snapshot.chat.turns || [])].reverse().find((t) => t.role === "coach")?.id || "";
-      const turnRes = await topicsApi.createTurn(
-        targetUnit.id,
-        { question_id: latestCoachId, text: firstText.trim() },
-        targetUnit.revision,
-        `daily-first-text-${targetUnit.id}-${Date.now()}`
-      );
-      const afterTurn = turnRes.unit;
-      applyServerUnit(afterTurn);
-      const latestLearnerId =
-        [...(afterTurn.snapshot.chat.turns || [])].reverse().find((t) => t.role === "learner")?.id || null;
-
-      // Also kick off background micro-polish on this turn just like regular chat!
-      if (latestLearnerId) {
-        topicsApi.polishTurn(afterTurn.id, latestLearnerId).catch(() => {});
-      }
-
-      const nextUnit = await topicsApi.createQuestion(
-        afterTurn.id,
-        latestLearnerId,
-        afterTurn.revision,
-        `daily-first-q-${afterTurn.id}-${latestLearnerId || "0"}`,
-        "mixed",
-        false,
-        { dailyMode: true }
-      );
-      applyServerUnit(nextUnit);
-      void refreshRecent();
-    } catch (err) {
-      handleErrorOrConsent(err);
-    } finally {
-      setDailyBusy(false);
-    }
-  };
-
   const handleDailyStartVoice = (purpose: "chat" | "transfer") => {
     voicePurposeRef.current = purpose;
     setActiveVoicePurpose(purpose);
@@ -847,7 +684,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
 
       {/* Optimistic concurrency conflict banner (A02) */}
       {conflictUnit && (
-        <div role="alert" className="mx-auto flex max-w-[1152px] flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+        <div role="alert" className="mx-auto flex max-w-[1160px] flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
             <span>检测到另一窗口已保存更新版本（v{conflictUnit.revision}），当前未提交草稿已保留，避免覆盖。</span>
@@ -860,7 +697,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
       )}
 
       {error && !conflictUnit && (
-        <div role="alert" className="mx-auto flex max-w-[1152px] items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+        <div role="alert" className="mx-auto flex max-w-[1160px] items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
           <span>{error}</span>
           <button type="button" onClick={() => setError(null)} className="font-medium underline">
             关闭
@@ -870,7 +707,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
 
       {/* One-sentence finish toast on Daily TodayCard */}
       {doneNotice && !fullMode && view === "home" && (
-        <div role="status" className="mx-auto flex max-w-[560px] items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800">
+        <div role="status" className="mx-auto flex max-w-[1160px] items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800">
           <span className="flex items-center gap-1.5">
             <CheckCircle2 className="h-4 w-4 text-emerald-600" />
             {doneNotice}
@@ -883,7 +720,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
 
       {/* Full Mode banner & 6-Step Journey Progress Stepper (ONLY in fullMode!) */}
       {fullMode && (
-        <div className="mx-auto flex max-w-[1152px] items-center justify-between gap-2 rounded-xl bg-slate-100/80 px-4 py-2 text-xs text-slate-600">
+        <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-2 rounded-xl bg-slate-100/80 px-4 py-2 text-xs text-slate-600">
           <span>当前为「完整专项模式」（支持导入自己的文章、播客切片与 6 步专项训练）</span>
           <button
             type="button"
@@ -917,16 +754,11 @@ export const TopicPage: React.FC<TopicPageProps> = ({
         </div>
       )}
 
-      {/* ==================== DEFAULT V2.5 DAY-NIGHT DAILY MODE ==================== */}
+      {/* ==================== DEFAULT DAILY READING & PRACTICE HOME ==================== */}
       {!loading && !creatingFromMat && !fullMode && view === "home" && (
         <TodayCard
           recentUnits={recentUnits}
-          openings={openings}
           curatedArticles={curatedArticles}
-          isRecording={dailyVoice.recording}
-          isRequestingMic={dailyVoice.requesting}
-          recordingSeconds={dailyVoice.seconds}
-          voiceError={dailyVoice.error}
           busy={dailyBusy}
           onUnitReady={(u) => {
             handleUnitReady(u);
@@ -939,9 +771,6 @@ export const TopicPage: React.FC<TopicPageProps> = ({
           }}
           onStartCuratedArticle={(art) => void handleStartCuratedArticle(art)}
           onResumeUnit={(id, v) => void openUnit(id, v)}
-          onStartSpeakGesture={handleHomeStartSpeakGesture}
-          onStopSpeakGesture={handleHomeStopSpeakGesture}
-          onStartSpeakWithText={(t, txt) => void handleHomeStartSpeakWithText(t, txt)}
           onConsentError={handleErrorOrConsent}
         />
       )}
@@ -973,7 +802,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
         };
 
         return (
-          <div className="mx-auto mb-5 flex max-w-[1140px] flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-3.5 py-2.5 shadow-xs">
+          <div className="mx-auto mb-5 flex max-w-[1160px] flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-3.5 py-2.5 shadow-xs">
             <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"

@@ -258,6 +258,16 @@ def api_delete_vocab(vocab_id: str) -> dict[str, Any]:
     return service.delete_reading_vocab(vocab_id)
 
 
+@router.get("/api/spoken-blocks")
+def api_list_spoken_blocks() -> dict[str, Any]:
+    return service.list_spoken_blocks()
+
+
+@router.post("/api/spoken-blocks/{block_id}/favorite")
+def api_toggle_spoken_block_favorite(block_id: str) -> dict[str, Any]:
+    return service.toggle_spoken_block_favorite(block_id)
+
+
 @router.post("/api/topics/{unit_id}/questions")
 def api_create_question(
     unit_id: str,

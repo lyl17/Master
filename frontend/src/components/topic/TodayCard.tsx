@@ -3,22 +3,20 @@ import {
   ArrowRight,
   BookOpen,
   Calendar,
+  Clock,
   ExternalLink,
-  Keyboard,
   Loader2,
-  Mic,
+  MessageSquare,
   Moon,
   Newspaper,
   RefreshCw,
   Search,
   SlidersHorizontal,
   Sparkles,
-  Square,
   X,
 } from "lucide-react";
 import { TopicApiError, topicsApi } from "../../api/topics";
 import type {
-  DailyCatalogOpening,
   DailyCuratedArticle,
   DailyPickItem,
   DailyPicksResponse,
@@ -30,34 +28,15 @@ import type {
   TopicUnit,
 } from "../../types/topics";
 
-export interface FrozenSpeakTarget {
-  kind: "resume_chat" | "evening_article" | "instant" | "busuu";
-  unitId?: string;
-  openingId: string;
-  sceneZh: string;
-  line: string;
-  titleZh: string;
-  userInput?: string;
-  busuuPhrase?: string;
-}
-
 interface TodayCardProps {
   recentUnits: TopicSummaryItem[];
-  openings: DailyCatalogOpening[];
   curatedArticles: DailyCuratedArticle[];
-  isRecording: boolean;
-  isRequestingMic: boolean;
-  recordingSeconds: number;
-  voiceError: string | null;
   busy: boolean;
   onUnitReady: (unit: TopicUnit) => void;
   onOpenArticleUnit: (unitId: string) => void;
   onOpenEveningUnit?: (unitId: string) => void;
   onStartCuratedArticle: (article: DailyCuratedArticle) => void;
   onResumeUnit: (unitId: string, preferredView?: "chat" | "review" | "reading") => void;
-  onStartSpeakGesture: (target: FrozenSpeakTarget) => void;
-  onStopSpeakGesture: (cancel: boolean) => void;
-  onStartSpeakWithText: (target: FrozenSpeakTarget, firstText: string) => void;
   onConsentError?: (err: unknown, retry?: () => Promise<void> | void) => void;
 }
 
@@ -96,58 +75,18 @@ function getLocalTodayIso(): string {
   return `${y}-${m}-${day}`;
 }
 
-function getDefaultPeriod(): "day" | "evening" {
-  const hour = new Date().getHours();
-  return hour >= 6 && hour < 18 ? "day" : "evening";
-}
-
-function matchOpeningClient(input: string, openings: DailyCatalogOpening[]): DailyCatalogOpening {
-  const low = input.trim().toLowerCase();
-  let best: DailyCatalogOpening | null = null;
-  let bestScore = 0;
-  for (const op of openings) {
-    const sc = op.keywords.reduce((acc, kw) => (low.includes(kw.toLowerCase()) ? acc + 1 : acc), 0);
-    if (sc > bestScore) {
-      bestScore = sc;
-      best = op;
-    }
-  }
-  if (best && bestScore > 0) return best;
-  return {
-    opening_id: "open_busuu_generic_v1",
-    topic_key: "daily_conversation",
-    category: "life",
-    title_zh: "随手开口练",
-    role_zh: "对话伙伴",
-    scene_zh: input.trim() ? `说说你刚学的这个场景：${input.trim()}` : "说说你刚学完的这个场景，发生了什么？",
-    line: "What happened on your end?",
-    keywords: [],
-  };
-}
-
 export const TodayCard: React.FC<TodayCardProps> = ({
   recentUnits,
-  openings,
   curatedArticles,
-  isRecording,
-  isRequestingMic,
-  recordingSeconds,
-  voiceError,
   busy,
   onUnitReady,
   onOpenArticleUnit,
   onOpenEveningUnit,
   onStartCuratedArticle,
   onResumeUnit,
-  onStartSpeakGesture,
-  onStopSpeakGesture,
-  onStartSpeakWithText,
   onConsentError,
 }) => {
   const todayIso = useMemo(() => getLocalTodayIso(), []);
-  const [periodTab, setPeriodTab] = useState<"day" | "evening">(() => getDefaultPeriod());
-  const [openingIdx, setOpeningIdx] = useState(() => new Date().getDate() % Math.max(1, openings.length));
-  const [useGenericEvening, setUseGenericEvening] = useState(false);
 
   // CEFR Level & Draggable Reading Time Range (persisted in localStorage)
   const [level, setLevel] = useState<ReadingLevel>(() => {
@@ -235,7 +174,6 @@ export const TodayCard: React.FC<TodayCardProps> = ({
 
   // Debounced auto-load when category, CEFR level, or slider range changes
   useEffect(() => {
-    if (periodTab !== "day") return;
     if (picksDebounceRef.current) window.clearTimeout(picksDebounceRef.current);
     picksDebounceRef.current = window.setTimeout(() => {
       void loadDailyPicks({ category: pickCategory, exclude: [] });
@@ -243,7 +181,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
     return () => {
       if (picksDebounceRef.current) window.clearTimeout(picksDebounceRef.current);
     };
-  }, [periodTab, pickCategory, level, minMinutes, maxMinutes]);
+  }, [pickCategory, level, minMinutes, maxMinutes]);
 
   const handleNextBatchPicks = () => {
     const currentIds = (dailyPicks?.items || []).map((it) => it.candidate_id);
@@ -268,15 +206,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
   const [seenCandidateIds, setSeenCandidateIds] = useState<string[]>([]);
   const [linkPreview, setLinkPreview] = useState<LinkPreviewResponse | null>(null);
 
-  // Optional 1-line Busuu handoff panel (inline inside evening card)
-  const [busuuOpen, setBusuuOpen] = useState(false);
-  const [busuuTopic, setBusuuTopic] = useState("");
-  const [busuuPhrase, setBusuuPhrase] = useState("");
-  const [customBusuuTarget, setCustomBusuuTarget] = useState<FrozenSpeakTarget | null>(null);
-
-  // Fallback text input for evening speaking + IME guard + collapsible filter panel
-  const [typingOpen, setTypingOpen] = useState(false);
-  const [firstText, setFirstText] = useState("");
+  // IME guard + collapsible filter panel
   const [composing, setComposing] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
 
@@ -341,39 +271,6 @@ export const TodayCard: React.FC<TodayCardProps> = ({
   );
 
   const rangeLabel = minMinutes === maxMinutes ? `${minMinutes} 分钟` : `${minMinutes}–${maxMinutes} 分钟`;
-
-  const currentOpening = openings[openingIdx % Math.max(1, openings.length)] || {
-    opening_id: "open_dentist_v1",
-    topic_key: "appointment_reschedule",
-    category: "life",
-    title_zh: "改牙医预约",
-    role_zh: "牙医前台",
-    scene_zh: "你打给牙医前台。周五突然要开会，得改预约。",
-    line: "I can help. What happened?",
-    keywords: [],
-  };
-
-  const activeSpeakTarget: FrozenSpeakTarget = useMemo(() => {
-    if (customBusuuTarget) return customBusuuTarget;
-    if (!useGenericEvening && todayArticleUnit) {
-      const ds = todayArticleUnit.daily_summary;
-      return {
-        kind: "evening_article",
-        unitId: todayArticleUnit.id,
-        openingId: ds?.opening_id || "open_article_generic_v1",
-        sceneZh: ds?.opening_scene_zh || `聊聊白天读过的：${todayArticleUnit.title}`,
-        line: ds?.opening_line || "How would this change things for you?",
-        titleZh: todayArticleUnit.title,
-      };
-    }
-    return {
-      kind: "instant",
-      openingId: currentOpening.opening_id,
-      sceneZh: currentOpening.scene_zh,
-      line: currentOpening.line,
-      titleZh: currentOpening.title_zh,
-    };
-  }, [customBusuuTarget, useGenericEvening, todayArticleUnit, currentOpening]);
 
   const estWordsLo = Math.round(minMinutes * CEFR_WPM[level] * 0.88);
   const estWordsHi = Math.round(maxMinutes * CEFR_WPM[level] * 1.05);
@@ -585,107 +482,76 @@ export const TodayCard: React.FC<TodayCardProps> = ({
     });
   };
 
-  const handleApplyBusuu = () => {
-    const q = busuuTopic.trim();
-    const phr = busuuPhrase.trim();
-    if (!q && !phr) {
-      setBusuuOpen(false);
-      return;
-    }
-    const matched = matchOpeningClient(`${q} ${phr}`, openings);
-    setCustomBusuuTarget({
-      kind: "busuu",
-      openingId: matched.opening_id,
-      sceneZh:
-        matched.opening_id === "open_busuu_generic_v1"
-          ? q
-            ? `刚学完「${q}」——用英文说说你遇到的情况。`
-            : "用英文说说你刚学完的这个场景。"
-          : matched.scene_zh,
-      line: matched.line,
-      titleZh: q || matched.title_zh,
-      userInput: q,
-      busuuPhrase: phr || undefined,
-    });
-    setPeriodTab("evening");
-    setBusuuOpen(false);
-  };
-
-  const recordingOrReq = isRecording || isRequestingMic;
   const anyBusy = busy || discoverBusy;
   const resumeBannerUnit = pendingDraftUnit || activeEveningChat || pendingReviewUnit;
+  const sidebarRecentUnits = useMemo(
+    () => recentUnits.filter((u) => !u.archived_at).slice(0, 6),
+    [recentUnits]
+  );
 
   // Dual slider percentage positions
   const leftPct = ((minMinutes - SLIDER_MIN) / (SLIDER_MAX - SLIDER_MIN)) * 100;
   const rightPct = ((maxMinutes - SLIDER_MIN) / (SLIDER_MAX - SLIDER_MIN)) * 100;
 
   return (
-    <section className="mx-auto max-w-[740px] space-y-5 pt-2 sm:pt-5">
-      {/* Compact non-blocking resume strip if there's an unfinished draft/chat/review */}
-      {resumeBannerUnit && !recordingOrReq && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-sky-200 bg-sky-50/75 px-4 py-2.5 text-xs">
-          <div className="min-w-0 flex-1">
-            <span className="font-semibold text-sky-800">
-              {pendingDraftUnit
-                ? "有未发出的录音："
-                : resumeBannerUnit.stage === "review"
-                ? "待看刚才那句纠正："
-                : "继续上次对话："}
-            </span>
-            <span className="ml-1 truncate text-slate-700">{resumeBannerUnit.title}</span>
+    <section className="mx-auto max-w-[1160px] pt-1 sm:pt-3">
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+        {/* ==================== LEFT MAIN COLUMN: INTAKE + DAILY REAL PICKS ==================== */}
+        <div className="min-w-0 space-y-5">
+          {/* Mobile-only compact resume & evening script banners (shown in right rail on lg+) */}
+          <div className="space-y-3 lg:hidden">
+            {resumeBannerUnit && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-sky-200 bg-sky-50/75 px-4 py-2.5 text-xs">
+                <div className="min-w-0 flex-1">
+                  <span className="font-semibold text-sky-800">
+                    {pendingDraftUnit
+                      ? "有未发出的录音："
+                      : resumeBannerUnit.stage === "review"
+                      ? "待看刚才那句纠正："
+                      : "继续上次对话："}
+                  </span>
+                  <span className="ml-1 truncate text-slate-700">{resumeBannerUnit.title}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={anyBusy}
+                  onClick={() =>
+                    onResumeUnit(
+                      resumeBannerUnit.id,
+                      resumeBannerUnit.stage === "review" && !pendingDraftUnit ? "review" : "chat"
+                    )
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-700"
+                >
+                  继续
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {eveningScriptUnit && onOpenEveningUnit && (
+              <div className="studio-card flex flex-wrap items-center justify-between gap-3 border-sky-200 bg-sky-50/55 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-700">
+                    <Moon className="h-3.5 w-3.5" />
+                    已准备好今日专属 30 秒口语短文
+                  </div>
+                  <div className="mt-0.5 truncate text-sm font-bold text-slate-900">
+                    {eveningScriptUnit.daily_summary?.evening_title_zh || eveningScriptUnit.title}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={anyBusy}
+                  onClick={() => onOpenEveningUnit(eveningScriptUnit.id)}
+                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-sky-700"
+                >
+                  去练 30s 短文
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
           </div>
-          <button
-            type="button"
-            disabled={anyBusy}
-            onClick={() =>
-              onResumeUnit(
-                resumeBannerUnit.id,
-                resumeBannerUnit.stage === "review" && !pendingDraftUnit ? "review" : "chat"
-              )
-            }
-            className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-700"
-          >
-            继续
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* Clean 2-way Day / Evening mode switch */}
-      <div className="flex items-center justify-center">
-        <div className="inline-flex rounded-2xl border border-slate-200 bg-white p-1 shadow-xs">
-          <button
-            type="button"
-            disabled={recordingOrReq}
-            onClick={() => setPeriodTab("day")}
-            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-semibold transition ${
-              periodTab === "day"
-                ? "bg-sky-600 text-white shadow-xs"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            <BookOpen className="h-3.5 w-3.5" />
-            白天静读 · 听示范
-          </button>
-          <button
-            type="button"
-            disabled={recordingOrReq}
-            onClick={() => setPeriodTab("evening")}
-            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-semibold transition ${
-              periodTab === "evening"
-                ? "bg-sky-600 text-white shadow-xs"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            <Mic className="h-3.5 w-3.5" />
-            晚间开口聊
-          </button>
-        </div>
-      </div>
-
-      {/* ==================== MODE A: DAYTIME READING ==================== */}
-      {periodTab === "day" && (
-        <div className="space-y-5">
           {/* Smart Real-Article Intake Card */}
           <div className="studio-card p-5 sm:p-7">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -1191,235 +1057,136 @@ export const TodayCard: React.FC<TodayCardProps> = ({
             </div>
           )}
         </div>
-      )}
 
-      {/* ==================== MODE B & C: EVENING INSTANT SPEAKING ==================== */}
-      {periodTab === "evening" && (
-        <div className="mx-auto max-w-[560px] space-y-4">
-          {/* P1-01: Direct entry to today's 30s evening speaking script */}
-          {eveningScriptUnit && onOpenEveningUnit && !recordingOrReq && (
-            <div className="studio-card flex flex-wrap items-center justify-between gap-3 border-sky-200 bg-sky-50/55 px-5 py-4">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-700">
-                  <Moon className="h-3.5 w-3.5" />
-                  已准备好今日专属 30 秒口语短文
-                  {eveningScriptUnit.daily_summary?.evening_est_seconds ? (
-                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-sky-700 ring-1 ring-sky-200">
-                      约 {eveningScriptUnit.daily_summary.evening_est_seconds} 秒
+        {/* ==================== RIGHT STICKY RAIL: CONTINUE + EVENING SCRIPT + RECENT ==================== */}
+        <aside className="hidden space-y-4 lg:sticky lg:top-20 lg:block">
+          {/* Active / Ready Study Actions */}
+          {(resumeBannerUnit || (eveningScriptUnit && onOpenEveningUnit)) && (
+            <div className="rounded-2xl border border-sky-200/80 bg-white p-4 shadow-xs space-y-3">
+              <div className="text-xs font-bold text-slate-800">继续当前进度</div>
+
+              {eveningScriptUnit && onOpenEveningUnit && (
+                <div className="rounded-xl border border-sky-200 bg-sky-50/60 p-3">
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-sky-700">
+                    <span className="inline-flex items-center gap-1">
+                      <Moon className="h-3.5 w-3.5" />
+                      今日 30 秒口语短文
                     </span>
-                  ) : null}
+                    {eveningScriptUnit.daily_summary?.evening_est_seconds ? (
+                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] ring-1 ring-sky-200">
+                        约 {eveningScriptUnit.daily_summary.evening_est_seconds} 秒
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900">
+                    {eveningScriptUnit.daily_summary?.evening_title_zh || eveningScriptUnit.title}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={anyBusy}
+                    onClick={() => onOpenEveningUnit(eveningScriptUnit.id)}
+                    className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    练今天的 30 秒短文
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-                <div className="mt-1 truncate text-sm font-bold text-slate-900">
-                  {eveningScriptUnit.daily_summary?.evening_title_zh || eveningScriptUnit.title}
+              )}
+
+              {resumeBannerUnit && (
+                <div className="rounded-xl bg-slate-50/90 p-3 ring-1 ring-slate-200/70">
+                  <div className="text-[11px] font-semibold text-slate-600">
+                    {pendingDraftUnit
+                      ? "有未发出的录音"
+                      : resumeBannerUnit.stage === "review"
+                      ? "待继续巩固"
+                      : "未完成的对话"}
+                  </div>
+                  <div className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900">
+                    {resumeBannerUnit.title}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={anyBusy}
+                    onClick={() =>
+                      onResumeUnit(
+                        resumeBannerUnit.id,
+                        resumeBannerUnit.stage === "review" && !pendingDraftUnit ? "review" : "chat"
+                      )
+                    }
+                    className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded-xl bg-white px-3 py-1.5 text-xs font-semibold text-sky-700 ring-1 ring-sky-200 hover:bg-sky-50"
+                  >
+                    接着练
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-              </div>
-              <button
-                type="button"
-                disabled={anyBusy}
-                onClick={() => onOpenEveningUnit(eveningScriptUnit.id)}
-                className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white shadow-xs hover:bg-sky-700"
-              >
-                练今天的 30 秒短文
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
+              )}
             </div>
           )}
 
-          <article className="studio-card p-6 sm:p-9">
-          {busuuOpen ? (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <h1 tabIndex={-1} className="text-lg font-bold text-slate-900 outline-none">
-                  练刚学的（比如 Busuu 刚学的一课）
-                </h1>
-                <button
-                  type="button"
-                  aria-label="关闭"
-                  onClick={() => setBusuuOpen(false)}
-                  className="grid h-8 w-8 place-items-center rounded-lg text-slate-500 hover:bg-slate-100"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <p className="text-xs text-slate-500">
-                写几个字（比如「改预约」「取消会员」「改酒店」），系统立刻给你一个对话场景；也可顺手贴一个想试着用的短语。
-              </p>
-              <input
-                value={busuuTopic}
-                onChange={(e) => setBusuuTopic(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleApplyBusuu()}
-                placeholder="刚学了什么场景？例如：改预约 / 退货 / 调会议…"
-                className="studio-input w-full px-3.5 py-2.5 text-sm"
-                autoFocus
-              />
-              <input
-                value={busuuPhrase}
-                onChange={(e) => setBusuuPhrase(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleApplyBusuu()}
-                placeholder="想试着用的短语（可选，开始后会收起）"
-                className="studio-input w-full px-3.5 py-2.5 text-sm"
-              />
-              <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setBusuuOpen(false)} className="studio-action min-h-[40px]">
-                  取消
-                </button>
-                <button
-                  type="button"
-                  onClick={handleApplyBusuu}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white hover:bg-sky-700"
-                >
-                  进入这个场景
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
+          {/* Recent Reading / Learning Units */}
+          <div className="rounded-2xl border border-slate-200/80 bg-white/90 p-4 shadow-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                <Clock className="h-3.5 w-3.5 text-slate-400" />
+                最近学习
+              </span>
+              <span className="text-[11px] text-slate-400">{sidebarRecentUnits.length} 篇</span>
             </div>
-          ) : (
-            <div className="text-center">
-              <div className="text-xs font-medium text-sky-700">
-                {activeSpeakTarget.kind === "evening_article"
-                  ? "承接你白天读过的文章"
-                  : activeSpeakTarget.kind === "busuu"
-                  ? "刚学完的场景实战"
-                  : "直接开口聊"}
-              </div>
-              <h1 tabIndex={-1} className="mt-2 text-lg font-semibold leading-relaxed text-slate-800 outline-none sm:text-xl">
-                {activeSpeakTarget.sceneZh}
-              </h1>
 
-              <p
-                lang="en"
-                className="mt-5 rounded-2xl bg-[#f4f6f9] px-5 py-4 text-xl font-medium leading-relaxed text-slate-900 sm:text-[22px]"
-              >
-                “{activeSpeakTarget.line}”
+            {sidebarRecentUnits.length === 0 ? (
+              <p className="mt-3 text-xs leading-relaxed text-slate-400">
+                从左侧选一篇感兴趣的话题或精选文章开始，读完后直接聊观点、巩固错点并生成 30 秒口语短文。
               </p>
-
-              {voiceError && (
-                <p role="alert" className="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700">
-                  {voiceError}
-                </p>
-              )}
-
-              {typingOpen ? (
-                <div className="mt-6 space-y-2.5 text-left">
-                  <textarea
-                    rows={2}
-                    value={firstText}
-                    onChange={(e) => setFirstText(e.target.value)}
-                    onCompositionStart={() => setComposing(true)}
-                    onCompositionEnd={() => setComposing(false)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey && !composing && firstText.trim()) {
-                        e.preventDefault();
-                        onStartSpeakWithText(activeSpeakTarget, firstText.trim());
-                      }
-                    }}
-                    placeholder="用自己的话直接回复对方（Enter 发送）…"
-                    className="studio-input w-full px-3.5 py-2.5 text-base"
-                    autoFocus
-                  />
-                  <div className="flex items-center justify-between gap-2">
+            ) : (
+              <div className="mt-3 space-y-2">
+                {sidebarRecentUnits.map((u) => {
+                  const hasEv = Boolean(u.daily_summary?.has_evening_script);
+                  const turns = u.learner_turn_count || 0;
+                  return (
                     <button
-                      type="button"
-                      onClick={() => setTypingOpen(false)}
-                      className="text-xs font-medium text-slate-500 hover:text-sky-700"
-                    >
-                      切回语音
-                    </button>
-                    <button
-                      type="button"
-                      disabled={anyBusy || !firstText.trim()}
-                      onClick={() => onStartSpeakWithText(activeSpeakTarget, firstText.trim())}
-                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                    >
-                      {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                      发送并开聊
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="mt-7 flex flex-col items-center gap-4">
-                  <div className="flex items-center justify-center gap-3">
-                    <button
+                      key={u.id}
                       type="button"
                       disabled={anyBusy}
-                      onClick={() => {
-                        if (recordingOrReq) onStopSpeakGesture(false);
-                        else onStartSpeakGesture(activeSpeakTarget);
-                      }}
-                      className={`inline-flex min-h-[54px] min-w-[200px] items-center justify-center gap-2.5 rounded-2xl px-7 py-3 text-base font-semibold text-white shadow-sm transition disabled:opacity-50 ${
-                        recordingOrReq ? "bg-rose-600 hover:bg-rose-700" : "bg-sky-600 hover:bg-sky-700"
-                      }`}
+                      onClick={() => onResumeUnit(u.id)}
+                      className="group block w-full rounded-xl border border-slate-100 bg-slate-50/70 p-2.5 text-left transition hover:border-sky-200 hover:bg-sky-50/40"
                     >
-                      {busy ? (
-                        <Loader2 className="h-5 w-5 animate-spin" />
-                      ) : recordingOrReq ? (
-                        <>
-                          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />
-                          <Square className="h-4 w-4 fill-current" />
-                        </>
-                      ) : (
-                        <Mic className="h-5 w-5" />
-                      )}
-                      {busy
-                        ? "处理中…"
-                        : isRequestingMic
-                        ? "准备麦克风…"
-                        : isRecording
-                        ? `说完了 (${recordingSeconds}s)`
-                        : "开口说"}
+                      <div className="line-clamp-2 text-xs font-semibold leading-snug text-slate-800 group-hover:text-sky-800">
+                        {u.title}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                        {u.daily_summary?.has_reading && (
+                          <span className="inline-flex items-center gap-0.5">
+                            <BookOpen className="h-2.5 w-2.5" />
+                            阅读
+                          </span>
+                        )}
+                        {turns > 0 && (
+                          <span className="inline-flex items-center gap-0.5 text-sky-700">
+                            <MessageSquare className="h-2.5 w-2.5" />
+                            {turns} 轮对话
+                          </span>
+                        )}
+                        {hasEv && (
+                          <span className="rounded bg-emerald-50 px-1 py-0.5 font-medium text-emerald-700">
+                            含 30s 短文
+                          </span>
+                        )}
+                      </div>
                     </button>
-                    {recordingOrReq && (
-                      <button
-                        type="button"
-                        onClick={() => onStopSpeakGesture(true)}
-                        className="studio-action min-h-[48px] px-4"
-                      >
-                        取消
-                      </button>
-                    )}
-                  </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
-                  {!recordingOrReq && (
-                    <div className="flex flex-wrap items-center justify-center gap-7 text-xs font-medium text-slate-500">
-                      <button
-                        type="button"
-                        onClick={() => setBusuuOpen(true)}
-                        className="min-h-[36px] hover:text-slate-900"
-                      >
-                        练刚学的
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCustomBusuuTarget(null);
-                          if (!useGenericEvening && todayArticleUnit) {
-                            setUseGenericEvening(true);
-                          } else {
-                            setOpeningIdx((i) => (i + 1) % Math.max(1, openings.length));
-                          }
-                        }}
-                        className="min-h-[36px] hover:text-slate-900"
-                      >
-                        换个场景
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="改为打字回复"
-                        onClick={() => setTypingOpen(true)}
-                        className="inline-flex min-h-[36px] items-center gap-1 text-slate-400 hover:text-slate-700"
-                        title="不便出声？改打字"
-                      >
-                        <Keyboard className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </article>
-        </div>
-      )}
+          {/* Subtle 4-step workflow guide */}
+          <div className="rounded-2xl border border-slate-200/70 bg-slate-50/70 px-4 py-3 text-[11px] leading-relaxed text-slate-500">
+            <div className="font-semibold text-slate-700">每日学习闭环</div>
+            <div className="mt-1">1. 静读标生词 → 2. 借语块聊观点 → 3. 盲测巩固错点 → 4. 晚间 30 秒口语短文精修</div>
+          </div>
+        </aside>
+      </div>
     </section>
   );
 };

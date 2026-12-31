@@ -705,7 +705,7 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
   const totalUnfamiliarHint = unitUnknowns.length + unaddedAiVocabs.length;
 
   return (
-    <div className="mx-auto max-w-[680px] pb-28">
+    <div className="mx-auto max-w-[1160px] pb-28 lg:pb-12">
       {notice && (
         <div role="status" className="studio-toast rounded-xl border border-sky-200 bg-white px-4 py-2 text-xs font-medium text-sky-800 shadow-lg">
           {notice}
@@ -780,8 +780,10 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
         </div>
       )}
 
-      {/* Clean single-column reading canvas */}
-      <article className="studio-card p-6 sm:p-9">
+      {/* Desktop 2-column reading workbench: Left comfortable article (~760px) + Right sticky companion (360px) */}
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
+        {/* Clean reading canvas */}
+        <article className="studio-card min-w-0 p-6 sm:p-9">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
           <div className="flex flex-wrap items-center gap-2">
             <span>
@@ -863,17 +865,396 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
           <span className="border-b-2 border-dotted border-amber-500/80 pb-0.5 text-slate-500">虚线</span>
           {" = "}AI 预判生词 ·{" "}
           <span className="text-sky-700 underline decoration-sky-400">蓝线</span>
-          {" = "}原文好句 · 点任意单词可看简单英文解释并标为不认识
+          {" = "}原文好句 · 点任意单词在右侧看简单英文解释并标为不认识
         </p>
       </article>
 
-      {/* Single active bottom sheet: vocab OR writing OR transcript — NEVER stacked! */}
+      {/* ==================== DESKTOP RIGHT STICKY COMPANION RAIL ==================== */}
+      <aside className="hidden space-y-4 lg:sticky lg:top-20 lg:block">
+        {/* Primary Audio Demo + Next Step Controls */}
+        <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs space-y-3">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={loadingPack}
+              onClick={() => void handleTogglePlayDemo()}
+              className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-sky-700 disabled:opacity-50"
+            >
+              {loadingPack ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : isDemoPlaying ? (
+                <Pause className="h-3.5 w-3.5" />
+              ) : (
+                <Play className="h-3.5 w-3.5 fill-current" />
+              )}
+              {loadingPack ? "准备示范…" : isDemoPlaying ? "暂停示范" : "听人怎么聊"}
+            </button>
+            <button
+              type="button"
+              disabled={loadingPack}
+              onClick={() => {
+                if (sheet === "transcript") setSheet(null);
+                else void handleOpenTranscript();
+              }}
+              className={`inline-flex min-h-[40px] items-center gap-1 rounded-xl px-3 text-xs font-semibold transition ${
+                sheet === "transcript"
+                  ? "bg-sky-50 text-sky-800 ring-1 ring-sky-200"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              <FileText className="h-3.5 w-3.5" />
+              听稿
+            </button>
+          </div>
+
+          {playingNotice && <p className="text-[11px] text-slate-500">{playingNotice}</p>}
+
+          <button
+            type="button"
+            onClick={() => {
+              audioFocus.stopPlayback();
+              onTalkAboutThis();
+            }}
+            className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/70 px-4 text-xs font-semibold text-sky-800 transition hover:bg-sky-100"
+          >
+            读完了，去聊这篇 →
+          </button>
+        </div>
+
+        {/* Dynamic Context Panel: Vocab Lookup OR Good Sentence OR Demo Transcript OR Word List */}
+        {sheet === "vocab" && activeVocab ? (
+          <div className="rounded-2xl border border-amber-200/90 bg-white p-4 shadow-xs">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span lang="en" className="text-lg font-bold text-slate-900">
+                  {activeVocab.word}
+                </span>
+                {activeVocab.pos && (
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                    {activeVocab.pos}
+                  </span>
+                )}
+                {activeVocab.ipa && <span className="font-ipa text-xs text-slate-500">{activeVocab.ipa}</span>}
+              </div>
+              <button
+                type="button"
+                aria-label="返回生词列表"
+                onClick={() => setSheet(null)}
+                className="grid h-7 w-7 place-items-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => audioFocus.speakBrowser(`vocab:${activeVocab.word}`, activeVocab.word)}
+              className="mt-2 inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              听发音
+            </button>
+
+            {vocabLoading ? (
+              <div className="mt-3 flex items-center gap-2 text-xs text-slate-500">
+                <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
+                正在用简单英文解释语境含义…
+              </div>
+            ) : vocabErr ? (
+              <p className="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700">{vocabErr}</p>
+            ) : (
+              <div className="mt-3 space-y-2.5">
+                <div className="rounded-xl bg-amber-50/60 px-3.5 py-2.5 ring-1 ring-amber-200/70">
+                  <div className="text-[10px] font-semibold text-amber-800">In this context</div>
+                  <p lang="en" className="mt-1 text-sm font-medium leading-relaxed text-slate-900">
+                    {activeVocab.simple_en}
+                  </p>
+                </div>
+                {activeVocab.example_en && (
+                  <p lang="en" className="text-xs leading-relaxed text-slate-600">
+                    <span className="font-semibold text-slate-500">e.g. </span>
+                    {activeVocab.example_en}
+                  </p>
+                )}
+                {activeVocab.zh && <div className="text-xs text-slate-500">参考中文：{activeVocab.zh}</div>}
+
+                <div className="pt-1.5">
+                  {activeUnknownRecord ? (
+                    <div className="space-y-2">
+                      <div className="inline-flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 ring-1 ring-rose-200">
+                        <Check className="h-3.5 w-3.5" />
+                        已标为不认识（已入待学）
+                      </div>
+                      <button
+                        type="button"
+                        disabled={markingUnknown}
+                        onClick={() => void handleMarkActiveKnown()}
+                        className="studio-action w-full justify-center text-xs"
+                      >
+                        我认识了（取消划线）
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={markingUnknown}
+                      onClick={() => void handleMarkActiveUnknown()}
+                      className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      {markingUnknown ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlusCircle className="h-3.5 w-3.5" />}
+                      标为不认识 · 加入待学并划线
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : sheet === "writing" && writingHighlight ? (
+          <div className="rounded-2xl border border-sky-200/90 bg-white p-4 shadow-xs">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-[11px] font-semibold text-sky-700">
+                  {reading.origin === "original" ? "原文好句" : "本文好句"}
+                </div>
+                <div lang="en" className="mt-1 text-base font-bold text-slate-900">
+                  {writingHighlight.quote}
+                </div>
+                <p className="mt-1 text-xs text-slate-600">{writingHighlight.meaning_zh}</p>
+              </div>
+              <button
+                type="button"
+                aria-label="收起"
+                onClick={() => setSheet(null)}
+                className="grid h-7 w-7 place-items-center rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {dayAuditItem ? (
+              <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                  <CheckCircle2 className={`h-4 w-4 ${dayAuditItem.passed ? "text-emerald-600" : "text-sky-600"}`} />
+                  {dayAuditItem.passed ? "这句写得很自然" : "微调一下更地道"}
+                </div>
+                <p lang="en" className="text-slate-500">{dayAuditItem.original}</p>
+                {dayAuditItem.issues_zh.length > 0 && (
+                  <p className="text-slate-700">{dayAuditItem.issues_zh.join("；")}</p>
+                )}
+                <p lang="en" className="rounded-lg bg-white px-2.5 py-1.5 text-sm font-semibold text-slate-900 ring-1 ring-slate-200">
+                  {dayAuditItem.minimal_written || dayAuditItem.concise_spoken}
+                </p>
+              </div>
+            ) : writingInputOpen ? (
+              <div className="mt-3 space-y-2">
+                <p className="text-xs font-medium text-slate-700">{writingHighlight.intent_zh}</p>
+                <input
+                  value={writingDraft}
+                  onChange={(e) => setWritingDraft(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && void handleSubmitDayWrite()}
+                  placeholder="用自己的话写 1 句英文…"
+                  className="studio-input w-full px-3 py-2 text-xs"
+                  autoFocus
+                />
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setWritingInputOpen(false)} className="studio-action text-xs">
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submittingWrite || !writingDraft.trim()}
+                    onClick={() => void handleSubmitDayWrite()}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-xl bg-sky-600 px-3.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    {submittingWrite ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                    提交看改写
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWritingInputOpen(true)}
+                  className="inline-flex min-h-[36px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700"
+                >
+                  <PenLine className="h-3.5 w-3.5" />
+                  试写一句（可选）
+                </button>
+                <button
+                  type="button"
+                  disabled={savingExpr || isHighlightSaved}
+                  onClick={() => {
+                    const sentObj = reading.sentences.find((s) => s.id === writingHighlight.sid);
+                    void handleSaveHighlight(
+                      writingHighlight.quote,
+                      writingHighlight.meaning_zh,
+                      writingHighlight.sid,
+                      sentObj?.text || writingHighlight.quote
+                    );
+                  }}
+                  className="studio-action min-h-[36px] text-xs"
+                >
+                  {isHighlightSaved ? <BookmarkCheck className="h-3.5 w-3.5 text-emerald-600" /> : <Bookmark className="h-3.5 w-3.5" />}
+                  {isHighlightSaved ? "已收藏" : "收藏"}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : sheet === "transcript" && spokenList.length > 0 ? (
+          <div className="rounded-2xl border border-sky-200/90 bg-white p-4 shadow-xs">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-sky-800">聊天版口语示范（点句重听）</div>
+                {pack?.frame && (
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    顺耳带走：<span lang="en" className="font-semibold text-sky-800">{pack.frame} …</span>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="收起听稿"
+                onClick={() => setSheet(null)}
+                className="grid h-7 w-7 place-items-center rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-2 max-h-[55vh] overflow-y-auto pr-0.5">
+              {spokenList.map((sp, i) => {
+                const sKey = pack?.id ? `day-demo:${pack.id}:s${i}` : "";
+                const active = audioFocus.playingKey === sKey;
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => handlePlaySingleDemoSentence(i, sp.text)}
+                    className={`flex w-full items-start justify-between gap-2.5 rounded-xl px-3 py-2 text-left text-xs transition ${
+                      active ? "bg-sky-50 text-sky-950 ring-1 ring-sky-200" : "bg-slate-50 text-slate-800 hover:bg-slate-100"
+                    }`}
+                  >
+                    <span lang="en" className="leading-relaxed">
+                      {sp.text}
+                    </span>
+                    <Volume2 className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${active ? "text-sky-600" : "text-slate-400"}`} />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-slate-200/80 bg-white/95 p-4 shadow-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-800">本篇生词与笔记</span>
+              <span className="text-[11px] text-slate-400">点正文任意词查释义</span>
+            </div>
+
+            {writingHighlight && (
+              <button
+                type="button"
+                onClick={() => setSheet("writing")}
+                className="mt-3 block w-full rounded-xl border border-sky-200/80 bg-sky-50/50 p-3 text-left transition hover:bg-sky-50"
+              >
+                <div className="text-[10px] font-semibold text-sky-700">本文好句 · 点此看解析/仿写</div>
+                <div lang="en" className="mt-0.5 text-xs font-bold text-slate-900">
+                  {writingHighlight.quote}
+                </div>
+                <div className="mt-0.5 line-clamp-1 text-[11px] text-slate-500">{writingHighlight.meaning_zh}</div>
+              </button>
+            )}
+
+            {unitUnknowns.length > 0 && (
+              <div className="mt-3">
+                <div className="mb-1.5 text-[11px] font-semibold text-rose-700">
+                  已标待学（{unitUnknowns.length}）
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-[220px] overflow-y-auto">
+                  {unitUnknowns.map((u) => (
+                    <button
+                      key={u.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveVocab({
+                          word: u.word,
+                          ipa: u.ipa,
+                          pos: u.pos,
+                          simple_en: u.simple_en,
+                          example_en: u.example_en,
+                          zh: u.zh,
+                          sid: u.sid,
+                        });
+                        setSheet("vocab");
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-rose-50/80 px-2 py-1 text-xs text-rose-900 ring-1 ring-rose-200/80 hover:bg-rose-100"
+                    >
+                      <span lang="en" className="font-semibold">{u.word}</span>
+                      {u.zh && <span className="max-w-[90px] truncate text-[10px] text-rose-700/80">{u.zh}</span>}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {unaddedAiVocabs.length > 0 && (
+              <div className="mt-3 border-t border-slate-100 pt-3">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-amber-800">
+                    AI 预判生词（{unaddedAiVocabs.length}）
+                  </span>
+                  <button
+                    type="button"
+                    disabled={batchAddingAi}
+                    onClick={() => void handleBatchAddAiVocabs()}
+                    className="text-[11px] font-medium text-rose-700 hover:underline disabled:opacity-50"
+                  >
+                    {batchAddingAi ? "加入中…" : "全部加入待学"}
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-[180px] overflow-y-auto">
+                  {unaddedAiVocabs.map((v, idx) => (
+                    <button
+                      key={`${v.word}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setActiveVocab({
+                          word: v.word,
+                          ipa: v.ipa,
+                          pos: v.pos,
+                          simple_en: v.simple_en,
+                          example_en: v.example_en,
+                          zh: v.zh,
+                          sid: v.sid,
+                        });
+                        setSheet("vocab");
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-50/70 px-2 py-1 text-xs text-slate-800 ring-1 ring-amber-200/70 hover:bg-amber-100/70"
+                    >
+                      <span lang="en" className="font-medium">{v.word}</span>
+                      {v.zh && <span className="max-w-[84px] truncate text-[10px] text-slate-500">{v.zh}</span>}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {unitUnknowns.length === 0 && unaddedAiVocabs.length === 0 && !writingHighlight && (
+              <p className="mt-3 text-xs leading-relaxed text-slate-400">
+                阅读时点击正文里的任意英文单词，右侧会立刻显示简明英文释义、音标和发音，并可一键加入待学生词本。
+              </p>
+            )}
+          </div>
+        )}
+      </aside>
+      </div>
+
+      {/* Mobile-only bottom sheets (desktop uses right sticky rail above!) */}
       {sheet === "vocab" && activeVocab && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="生词语境释义"
-          className="fixed inset-x-0 bottom-0 z-40 mx-auto max-w-[680px] rounded-t-2xl border border-slate-200 bg-white p-5 shadow-2xl"
+          className="fixed inset-x-0 bottom-0 z-40 mx-auto max-w-[680px] rounded-t-2xl border border-slate-200 bg-white p-5 shadow-2xl lg:hidden"
           style={{ paddingBottom: "calc(20px + env(safe-area-inset-bottom))" }}
         >
           <div className="flex items-start justify-between gap-2">
@@ -981,7 +1362,7 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
           role="dialog"
           aria-modal="true"
           aria-label="原文好句"
-          className="fixed inset-x-0 bottom-0 z-40 mx-auto max-w-[680px] rounded-t-2xl border border-slate-200 bg-white p-5 shadow-2xl"
+          className="fixed inset-x-0 bottom-0 z-40 mx-auto max-w-[680px] rounded-t-2xl border border-slate-200 bg-white p-5 shadow-2xl lg:hidden"
           style={{ paddingBottom: "calc(20px + env(safe-area-inset-bottom))" }}
         >
           <div className="flex items-start justify-between gap-2">
@@ -1089,7 +1470,7 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
           role="dialog"
           aria-modal="true"
           aria-label="聊天示范听稿"
-          className="fixed inset-x-0 bottom-0 z-40 mx-auto max-w-[680px] rounded-t-2xl border border-slate-200 bg-white p-5 shadow-2xl"
+          className="fixed inset-x-0 bottom-0 z-40 mx-auto max-w-[680px] rounded-t-2xl border border-slate-200 bg-white p-5 shadow-2xl lg:hidden"
           style={{ paddingBottom: "calc(20px + env(safe-area-inset-bottom))" }}
         >
           <div className="mb-3 flex items-center justify-between gap-2">
@@ -1134,10 +1515,10 @@ export const DayReadingMinimalView: React.FC<DayReadingMinimalViewProps> = ({
         </div>
       )}
 
-      {/* Fixed compact single-row bottom player bar */}
+      {/* Mobile-only fixed compact single-row bottom player bar (desktop has it in right rail!) */}
       {!sheet && (
         <div
-          className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur lg:hidden"
           style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
         >
           <div className="mx-auto flex h-[64px] max-w-[680px] items-center justify-between gap-2 px-4">

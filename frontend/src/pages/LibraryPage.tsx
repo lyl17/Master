@@ -4,12 +4,13 @@ import { api } from "../api";
 import { topicsApi } from "../api/topics";
 import { MiniCropWaveform } from "../components/MiniCropWaveform";
 import { ExpressionBankView } from "../components/topic/ExpressionBankView";
+import { SpokenBlocksMasteryView } from "../components/topic/SpokenBlocksMasteryView";
 import { VocabNotebookView } from "../components/topic/VocabNotebookView";
 import { WeeklyReportView } from "../components/topic/WeeklyReportView";
 import type { HabitStatsResponse, Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
 import type { TopicSkill, TopicStage, TopicSummaryItem } from "../types/topics";
 
-export type LibrarySection = "topics" | "vocab" | "expressions" | "weekly" | "materials" | "history" | "habits";
+export type LibrarySection = "topics" | "vocab" | "blocks" | "expressions" | "weekly" | "materials" | "history" | "habits";
 
 interface LibraryPageProps {
   materials: Material[];
@@ -237,6 +238,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         <div className="studio-segments" aria-label="浏览内容">
           {([
             ["topics", "主题记录"],
+            ["blocks", "句式熟练度"],
             ["vocab", "待学生词"],
             ["expressions", "表达库"],
             ["weekly", "每周周报"],
@@ -255,6 +257,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           {notice}
         </div>
       )}
+
+      {/* Universal Spoken Blocks Proficiency & Favorites */}
+      {section === "blocks" && <SpokenBlocksMasteryView />}
 
       {/* Master V2 Topic Units */}
       {section === "topics" && (

@@ -3825,6 +3825,60 @@ class MasterV2TestSuite(unittest.TestCase):
         self.assertEqual(ud["org_status"], "ok")
         self.assertAlmostEqual(ud["org_month_cost_usd"], 1.2345, places=4)
 
+    # ---- Spoken Blocks Intent Catalog, Favorites, Automatic Usage Tracking & 3-Day Proficiency ----
+    def test_spoken_blocks_intent_favorites_and_proficiency(self) -> None:
+        self._enable_mock_keys()
+
+        # 1) GET /api/spoken-blocks returns categorized blocks with micro-examples
+        r0 = self.client.get("/api/spoken-blocks")
+        self.assertEqual(r0.status_code, 200)
+        d0 = r0.json()
+        self.assertTrue(d0["ok"])
+        self.assertGreaterEqual(len(d0["items"]), 30)
+        self.assertEqual(len(d0["moves"]), 5)
+        self.assertTrue(all(it.get("example_en") for it in d0["items"]))
+
+        # 2) Toggle favorite persists in DB
+        rf = self.client.post("/api/spoken-blocks/boils_down_to/favorite")
+        self.assertEqual(rf.status_code, 200)
+        self.assertTrue(rf.json()["is_favorite"])
+        self.assertIn("boils_down_to", topics_db.list_favorite_unmastered_block_ids(limit=4))
+
+        # 3) Using spoken blocks in chat automatically updates proficiency in SQLite
+        u = self.client.post("/api/topics", json={"kind": "paste", "input": "Moat discussion.", "title": "Blocks"}).json()
+        uid = u["id"]
+        q_llm = {"ok": True, "provider": "gemini", "model": "gemini-3.8-flash", "text": json.dumps({"reply": "What matters most here?", "purpose": "followup"})}
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=q_llm):
+            u = self.client.post(f"/api/topics/{uid}/questions", json={}).json()
+        q_id = u["snapshot"]["chat"]["turns"][-1]["id"]
+
+        t_res = self.client.post(
+            f"/api/topics/{uid}/turns",
+            json={"question_id": q_id, "text": "To be honest, it really boils down to trust and execution."},
+        )
+        self.assertEqual(t_res.status_code, 200, t_res.text)
+        used_ids = t_res.json()["turn"].get("used_block_ids", [])
+        self.assertIn("to_be_honest", used_ids)
+        self.assertIn("boils_down_to", used_ids)
+
+        r1 = self.client.get("/api/spoken-blocks").json()
+        by_id = {b["id"]: b for b in r1["items"]}
+        self.assertEqual(by_id["boils_down_to"]["used_count"], 1)
+        self.assertEqual(by_id["boils_down_to"]["mastery_level"], "learning")
+
+        # 4) Using across 3 distinct days promotes to mastered
+        conn = storage.get_conn()
+        try:
+            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-29")
+            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-30")
+            conn.commit()
+        finally:
+            conn.close()
+        r2 = self.client.get("/api/spoken-blocks").json()
+        by_id2 = {b["id"]: b for b in r2["items"]}
+        self.assertEqual(by_id2["boils_down_to"]["mastery_level"], "mastered")
+        self.assertGreaterEqual(r2["summary"]["mastered"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
