@@ -280,6 +280,7 @@ export interface ReadingVocabItem {
   source_url: string;
   added_day: string;
   status: "to_learn" | "mastered";
+  want_speak?: number | boolean;
   created_at: string;
   updated_at: string;
 }
@@ -357,20 +358,64 @@ export interface TurnScaffoldChunk {
 
 export interface SpokenBlockItem {
   id: string;
-  move: "react" | "contrast" | "idea" | "logic" | "ask" | string;
+  move: "react" | "contrast" | "idea" | "logic" | "ask" | "custom" | string;
   tag_zh: string;
   phrase: string;
   speak: string;
   meaning_zh: string;
   tip_zh: string;
   example_en: string;
+  is_personal?: boolean;
   is_favorite: boolean;
   used_count: number;
+  assisted_count?: number;
+  independent_count?: number;
   distinct_days: number;
+  voice_days?: number;
+  independent_topics?: number;
+  voice_topics?: number;
   mastery_score: number;
-  mastery_level: "new" | "learning" | "familiar" | "mastered";
+  mastery_level: "new" | "assisted" | "recall" | "spoken" | "mastered" | string;
   mastery_label_zh: string;
+  hint_stage?: "full" | "masked" | "intent_only" | "retired";
   last_used_at: string | null;
+}
+
+export interface TonightSpeakFeedback {
+  clear: boolean;
+  has_fix: boolean;
+  verdict_zh: string;
+  original_span: string;
+  fixed_span: string;
+  reason_zh: string;
+  asked_followup: boolean;
+  partner_reply_en: string;
+}
+
+export interface TonightSpeakAttempt {
+  text: string;
+  used_voice: boolean;
+  help_level: number;
+  used_block_ids?: string[];
+  feedback: TonightSpeakFeedback;
+  created_at: string;
+}
+
+export interface TonightSpeakSession {
+  id: string;
+  title_zh: string;
+  prompt_zh: string;
+  help_layers: {
+    idea_zh: string;
+    frame_zh: string;
+    starter_en: string;
+  };
+  twist_en: string;
+  twist_zh: string;
+  initial_attempt: TonightSpeakAttempt | null;
+  followup_attempt: TonightSpeakAttempt | null;
+  reaction_attempt?: TonightSpeakAttempt | null;
+  created_at: string;
 }
 
 export interface SpokenBlocksResponse {
@@ -381,6 +426,7 @@ export interface SpokenBlocksResponse {
     total: number;
     favorites: number;
     practiced: number;
+    voice_practiced?: number;
     mastered: number;
   };
 }
@@ -785,6 +831,7 @@ export interface TargetedPracticeData {
   stage1_items: PracticeStage1Item[];
   stage2_items: PracticeStage2Item[];
   evening_script?: EveningSpeakingScript | null;
+  tonight_speak?: TonightSpeakSession | null;
 }
 
 export interface TopicSnapshot {

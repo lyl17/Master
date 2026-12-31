@@ -13,6 +13,8 @@ import type {
   ReadingLevel,
   ReadingVocabItem,
   SpokenBlocksResponse,
+  TonightSpeakAttempt,
+  TonightSpeakSession,
   TopicApiErrorDetail,
   EveningSpeakingScript,
   PracticeStage1Feedback,
@@ -328,11 +330,14 @@ export const topicsApi = {
     );
   },
 
-  patchVocab: (vocabId: string, status: "to_learn" | "mastered") =>
+  patchVocab: (
+    vocabId: string,
+    payload: "to_learn" | "mastered" | { status?: "to_learn" | "mastered"; want_speak?: boolean }
+  ) =>
     topicReq<ReadingVocabItem>(`/api/vocab/${encodeURIComponent(vocabId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status }),
+      body: JSON.stringify(typeof payload === "string" ? { status: payload } : payload),
     }),
 
   deleteVocab: (vocabId: string) =>
@@ -452,6 +457,7 @@ export const topicsApi = {
       edited?: string | null;
       help_requested?: boolean;
       scaffold_visible?: boolean;
+      revealed_block_ids?: string[];
     },
     ifMatch?: number | null,
     idempotencyKey = newIdempotencyKey()
@@ -549,6 +555,21 @@ export const topicsApi = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force, ...(packId ? { pack_id: packId } : {}), timezone: getLocalTimezone() }),
+    }),
+
+  setCustomEveningScript: (
+    unitId: string,
+    body: { text: string; title_zh?: string; pack_id?: string }
+  ) =>
+    topicReq<{
+      ok: boolean;
+      evening_script: EveningSpeakingScript;
+      practice: TargetedPracticeData;
+      unit: TopicUnit;
+    }>(`/api/topics/${encodeURIComponent(unitId)}/practice/evening-script/custom`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, timezone: getLocalTimezone() }),
     }),
 
   patchTurn: (
@@ -886,10 +907,69 @@ export const topicsApi = {
       block_id: string;
       is_favorite: boolean;
       used_count: number;
+      assisted_count?: number;
+      independent_count?: number;
       distinct_days: number;
+      voice_days?: number;
+      independent_topics?: number;
       mastery_score: number;
-      mastery_level: "new" | "learning" | "familiar" | "mastered";
+      mastery_level: string;
       mastery_label_zh: string;
+      hint_stage?: "full" | "masked" | "intent_only" | "retired";
       last_used_at: string | null;
     }>(`/api/spoken-blocks/${encodeURIComponent(blockId)}/favorite`, { method: "POST" }),
+
+  createPersonalSpokenBlock: (body: {
+    phrase: string;
+    meaning_zh?: string;
+    example_en?: string;
+    source_note?: string;
+    move?: string;
+  }) =>
+    topicReq<{ ok: boolean; item: { id: string; phrase: string; meaning_zh: string } }>(
+      "/api/spoken-blocks/personal",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  deletePersonalSpokenBlock: (blockId: string) =>
+    topicReq<{ ok: boolean; deleted: boolean }>(`/api/spoken-blocks/personal/${encodeURIComponent(blockId)}`, {
+      method: "DELETE",
+    }),
+
+  startTonightSpeak: (unitId: string, force = false) =>
+    topicReq<{ ok: boolean; cached: boolean; tonight_speak: TonightSpeakSession; unit: TopicUnit }>(
+      `/api/topics/${encodeURIComponent(unitId)}/tonight/start`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force }),
+      }
+    ),
+
+  evaluateTonightSpeak: (
+    unitId: string,
+    body: {
+      phase: "initial" | "followup" | "reaction";
+      session_id?: string;
+      text: string;
+      used_voice?: boolean;
+      help_level?: number;
+      saw_demo?: boolean;
+    }
+  ) =>
+    topicReq<{
+      ok: boolean;
+      phase: "initial" | "followup" | "reaction";
+      attempt: TonightSpeakAttempt;
+      tonight_speak: TonightSpeakSession;
+      unit: TopicUnit;
+    }>(`/api/topics/${encodeURIComponent(unitId)}/tonight/evaluate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ timezone: getLocalTimezone(), ...body }),
+    }),
 };

@@ -10,13 +10,16 @@ import {
   ChevronUp,
   Eye,
   EyeOff,
+  FileText,
   Lightbulb,
   Loader2,
+  Mic,
   Moon,
   Pause,
   Plus,
   RefreshCw,
   Sparkles,
+  Square,
   Volume2,
 } from "lucide-react";
 import { TopicApiError, topicsApi } from "../../api/topics";
@@ -296,6 +299,10 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadingEvening, setLoadingEvening] = useState(false);
   const [drillingStudio, setDrillingStudio] = useState(false);
+  const [customScriptOpen, setCustomScriptOpen] = useState(false);
+  const [customScriptText, setCustomScriptText] = useState("");
+  const [savingCustomScript, setSavingCustomScript] = useState(false);
+  const [customScriptErr, setCustomScriptErr] = useState<string | null>(null);
 
   // Stage 1 state (keyed strictly by pack_id + item_id so switching items NEVER bleeds feedback!)
   const packId = practice?.pack_id || "legacy";
@@ -346,6 +353,200 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   const latestTransfer = transfers.length > 0 ? transfers[transfers.length - 1] : null;
   const [transferInput, setTransferInput] = useState("");
   const [submittingTransfer, setSubmittingTransfer] = useState(false);
+
+  // V2.8.1 ④「今晚开口」: Voice-first unprompted evening speaking BEFORE showing English model!
+  const tonightSpeak = practice?.tonight_speak || null;
+  const [loadingTonight, setLoadingTonight] = useState(false);
+  const [tonightHelpLevel, setTonightHelpLevel] = useState(0); // 0=none, 1=idea_zh, 2=frame_zh, 3=starter_en
+  const [initialTypingOpen, setInitialTypingOpen] = useState(false);
+  const [tonightInitialText, setTonightInitialText] = useState("");
+  const [tonightInitialUsedVoice, setTonightInitialUsedVoice] = useState(false);
+  const [tonightFollowupText, setTonightFollowupText] = useState("");
+  const [tonightFollowupUsedVoice, setTonightFollowupUsedVoice] = useState(false);
+  const [tonightReactionText, setTonightReactionText] = useState("");
+  const [tonightReactionUsedVoice, setTonightReactionUsedVoice] = useState(false);
+  const [reactionInputOpen, setReactionInputOpen] = useState(false);
+  const [retryingFollowupAsk, setRetryingFollowupAsk] = useState(false);
+  const [submittingTonight, setSubmittingTonight] = useState<"initial" | "followup" | "reaction" | null>(null);
+  const [showDemoModel, setShowDemoModel] = useState(false);
+  const [sawDemoBeforeInitial, setSawDemoBeforeInitial] = useState(false);
+  const [dictatingPhase, setDictatingPhase] = useState<"initial" | "followup" | "reaction" | null>(null);
+  const speechRecRef = useRef<any>(null);
+  const tonightInitGuardRef = useRef<string | null>(null);
+  const tonightSessionIdRef = useRef<string | null>(tonightSpeak?.id || null);
+  const dictatedRawRef = useRef<Record<"initial" | "followup" | "reaction", string>>({
+    initial: "",
+    followup: "",
+    reaction: "",
+  });
+
+  useEffect(() => {
+    tonightSessionIdRef.current = tonightSpeak?.id || null;
+  }, [tonightSpeak?.id]);
+
+  // V2.8.1 P0-2 tamper guard: if learner manually edits >25% of dictated text (e.g. replaces "Hello" with typed sentence), revoke usedVoice!
+  const handleTonightTextManualChange = (phase: "initial" | "followup" | "reaction", nextVal: string) => {
+    const rawDict = dictatedRawRef.current[phase] || "";
+    let stillVoice = false;
+    if (rawDict.trim()) {
+      const a = rawDict.trim().toLowerCase();
+      const b = nextVal.trim().toLowerCase();
+      const maxLen = Math.max(a.length, b.length, 1);
+      // Simple shared-word overlap check
+      const aWords = new Set(a.split(/\s+/).filter(Boolean));
+      const bWords = b.split(/\s+/).filter(Boolean);
+      const overlap = bWords.filter((w) => aWords.has(w)).length;
+      const ratio = bWords.length > 0 ? overlap / Math.max(aWords.size, bWords.length) : 0;
+      stillVoice = ratio >= 0.75 && Math.abs(a.length - b.length) / maxLen <= 0.28;
+    }
+    if (phase === "initial") {
+      setTonightInitialText(nextVal);
+      if (!stillVoice) setTonightInitialUsedVoice(false);
+    } else if (phase === "followup") {
+      setTonightFollowupText(nextVal);
+      if (!stillVoice) setTonightFollowupUsedVoice(false);
+    } else {
+      setTonightReactionText(nextVal);
+      if (!stillVoice) setTonightReactionUsedVoice(false);
+    }
+  };
+
+  const toggleTonightDictation = (phase: "initial" | "followup" | "reaction") => {
+    if (dictatingPhase === phase) {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setDictatingPhase(null);
+      return;
+    }
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) {
+      if (phase === "initial") setInitialTypingOpen(true);
+      onError(new Error("当前浏览器不支持直接语音听写，已为你展开文字输入框。"));
+      return;
+    }
+    try {
+      speechRecRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    const rec = new SR();
+    rec.lang = "en-US";
+    rec.continuous = true;
+    rec.interimResults = true;
+    let finalChunk =
+      phase === "initial" ? tonightInitialText : phase === "followup" ? tonightFollowupText : tonightReactionText;
+    if (finalChunk && !finalChunk.endsWith(" ")) finalChunk += " ";
+    rec.onresult = (ev: any) => {
+      let interim = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const transcript = ev.results[i][0]?.transcript || "";
+        if (ev.results[i].isFinal) {
+          finalChunk += transcript + " ";
+        } else {
+          interim += transcript;
+        }
+      }
+      const combined = (finalChunk + interim).trim();
+      dictatedRawRef.current[phase] = combined;
+      if (phase === "initial") {
+        setTonightInitialText(combined);
+        setTonightInitialUsedVoice(true);
+      } else if (phase === "followup") {
+        setTonightFollowupText(combined);
+        setTonightFollowupUsedVoice(true);
+      } else {
+        setTonightReactionText(combined);
+        setTonightReactionUsedVoice(true);
+      }
+    };
+    rec.onerror = () => setDictatingPhase(null);
+    rec.onend = () => setDictatingPhase(null);
+    speechRecRef.current = rec;
+    setDictatingPhase(phase);
+    rec.start();
+  };
+
+  const handleStartTonightSpeak = async (force = false) => {
+    if (loadingTonight) return;
+    const reqUid = unit.id;
+    setLoadingTonight(true);
+    try {
+      const res = await topicsApi.startTonightSpeak(reqUid, force);
+      if (unitIdRef.current !== reqUid) return;
+      tonightSessionIdRef.current = res.tonight_speak?.id || null;
+      onUnitUpdated(res.unit);
+      if (force) {
+        setTonightHelpLevel(0);
+        setInitialTypingOpen(false);
+        setTonightInitialText("");
+        setTonightInitialUsedVoice(false);
+        setTonightFollowupText("");
+        setTonightFollowupUsedVoice(false);
+        setTonightReactionText("");
+        setTonightReactionUsedVoice(false);
+        setReactionInputOpen(false);
+        setRetryingFollowupAsk(false);
+        setShowDemoModel(false);
+        setSawDemoBeforeInitial(false);
+        dictatedRawRef.current = { initial: "", followup: "", reaction: "" };
+      }
+    } catch (err) {
+      if (unitIdRef.current === reqUid) {
+        onError(err, () => void handleStartTonightSpeak(force));
+      }
+    } finally {
+      if (unitIdRef.current === reqUid) setLoadingTonight(false);
+    }
+  };
+
+  const handleEvaluateTonight = async (phase: "initial" | "followup" | "reaction") => {
+    const raw = (
+      phase === "initial" ? tonightInitialText : phase === "followup" ? tonightFollowupText : tonightReactionText
+    ).trim();
+    const reqSessionId = tonightSpeak?.id;
+    if (!raw || !reqSessionId || submittingTonight) return;
+    try {
+      speechRecRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    setDictatingPhase(null);
+    const reqUid = unit.id;
+    setSubmittingTonight(phase);
+    try {
+      const res = await topicsApi.evaluateTonightSpeak(reqUid, {
+        phase,
+        session_id: reqSessionId,
+        text: raw,
+        used_voice:
+          phase === "initial"
+            ? tonightInitialUsedVoice
+            : phase === "followup"
+            ? tonightFollowupUsedVoice
+            : tonightReactionUsedVoice,
+        help_level: phase === "initial" ? tonightHelpLevel : 0,
+        saw_demo: phase === "initial" ? sawDemoBeforeInitial : false,
+      });
+      // P0-4 race guard: ignore late response if user switched topic or clicked "换个问法"!
+      if (unitIdRef.current !== reqUid || tonightSessionIdRef.current !== reqSessionId) return;
+      onUnitUpdated(res.unit);
+      if (phase === "followup") {
+        setRetryingFollowupAsk(false);
+      }
+      if (phase === "initial") {
+        setShowDemoModel(true);
+        // P0-1 fix: Always regenerate evening spoken demo AFTER initial speech so it weaves in what user JUST said tonight!
+        void handleOpenOrGenerateEvening(true);
+      }
+    } catch (err) {
+      if (unitIdRef.current === reqUid && tonightSessionIdRef.current === reqSessionId) onError(err);
+    } finally {
+      if (unitIdRef.current === reqUid) setSubmittingTonight(null);
+    }
+  };
 
   const unitIdRef = useRef(unit.id);
   useEffect(() => {
@@ -401,7 +602,9 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   };
 
   // Auto-generate (or auto-upgrade legacy v1 untouched pack to v2 blind interleaved pack)
+  // V2.8.1 P0-3 fix: ONLY auto-start ③ practice drills when user is actually on stage1/stage2 (NEVER on ④ evening!).
   useEffect(() => {
+    if (tab === "evening" || mode === "evening") return;
     const isLegacyV1 = Boolean(practice && (practice.schema_v ?? 1) < 2);
     const hasProgress =
       stage1Items.some((x) => x.passed) || stage2Items.some((x) => x.passed) || Boolean(eveningScript);
@@ -410,7 +613,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
     if (initAttemptedRef.current === guardKey) return;
     initAttemptedRef.current = guardKey;
     void triggerStartPractice(isLegacyV1, isLegacyV1);
-  }, [unit.id, practice?.schema_v, practice?.no_mistakes, targets.length]);
+  }, [unit.id, tab, mode, practice?.schema_v, practice?.no_mistakes, targets.length]);
 
   const curS1: PracticeStage1Item | null = stage1Items[s1Idx] || stage1Items[0] || null;
   const curS1Key = curS1 ? `${packId}:${curS1.id}` : "";
@@ -601,13 +804,21 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   useEffect(() => {
     if (mode === "evening") {
       if (tab !== "evening") setTab("evening");
-      if (!eveningScript && !loadingEvening && !loadingInit) {
-        void handleOpenOrGenerateEvening(false);
+      // V2.8: In ④ Tonight Speak, load unprompted speaking prompt FIRST (do NOT auto-reveal English demo before user speaks!)
+      if (!tonightSpeak && !loadingTonight && tonightInitGuardRef.current !== unit.id) {
+        tonightInitGuardRef.current = unit.id;
+        void handleStartTonightSpeak(false);
+      }
+      if (tonightSpeak?.initial_attempt) {
+        setShowDemoModel(true);
+        if (!eveningScript && !loadingEvening && !loadingInit) {
+          void handleOpenOrGenerateEvening(false);
+        }
       }
     } else if (mode === "practice" && tab === "evening") {
       setTab("stage1");
     }
-  }, [mode, eveningScript]);
+  }, [mode, unit.id, tonightSpeak?.id, Boolean(tonightSpeak?.initial_attempt)]);
 
   const stopEveningFullPlayer = (resetPosition = true) => {
     eveningPlayGenRef.current += 1;
@@ -817,6 +1028,32 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
       onError(err);
     } finally {
       setDrillingStudio(false);
+    }
+  };
+
+  const handleSaveCustomEveningScript = async () => {
+    const clean = customScriptText.trim();
+    if (!clean || savingCustomScript) return;
+    setSavingCustomScript(true);
+    setCustomScriptErr(null);
+    try {
+      const res = await topicsApi.setCustomEveningScript(unit.id, {
+        text: clean,
+        pack_id: practice?.pack_id,
+      });
+      stopEveningFullPlayer(true);
+      setEveningAudioMeta(null);
+      onUnitUpdated(res.unit);
+      setShowDemoModel(true);
+      if (!tonightSpeak?.initial_attempt) {
+        setSawDemoBeforeInitial(true);
+      }
+      setCustomScriptOpen(false);
+      setCustomScriptText("");
+    } catch (err) {
+      setCustomScriptErr(err instanceof Error ? err.message : "保存自定义文本失败，请检查长度后重试。");
+    } finally {
+      setSavingCustomScript(false);
     }
   };
 
@@ -1531,7 +1768,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
         </>
       )}
 
-      {/* ==================== STAGE ④: 专属晚间口语短文（支持零错误直接进入 + V1 换题回跳） ==================== */}
+      {/* ==================== STAGE ④: V2.8「今晚开口」独立输出闭环（先自己说 -> 改1处 -> 听示范 -> 新条件追问） ==================== */}
       {!loadingInit && tab === "evening" && (
         <div className="space-y-4">
           {/* P0-06: Inline V1「换题脱稿说」return card when user clicked 换题脱稿说 from Studio */}
@@ -1604,6 +1841,582 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
             </section>
           )}
 
+          {/* V2.8 STEP 1 & 2: Unprompted Speaking First (NO English model shown by default!) */}
+          <section className="studio-card p-6 sm:p-7">
+            {loadingTonight ? (
+              <div className="flex flex-col items-center justify-center gap-3 py-10 text-center">
+                <Loader2 className="h-6 w-6 animate-spin text-sky-600" />
+                <div className="text-sm font-medium text-slate-700">正在准备今晚脱稿开口题目…</div>
+              </div>
+            ) : !tonightSpeak ? (
+              <div className="py-6 text-center">
+                <p className="text-sm text-slate-600">不看英文范文，先用自己的话讲 2–3 句观点，再听自然示范。</p>
+                <button
+                  type="button"
+                  onClick={() => void handleStartTonightSpeak(false)}
+                  className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700"
+                >
+                  <Mic className="h-4 w-4" />
+                  开始今晚开口
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-sky-50 px-2.5 py-1 text-xs font-semibold text-sky-700 ring-1 ring-sky-200/70">
+                      <Mic className="h-3.5 w-3.5" />
+                      第一步 · 不看范文先自己说
+                    </span>
+                    {tonightSpeak.initial_attempt && (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {tonightSpeak.initial_attempt.used_voice ? "已语音开口" : "已表达（文字）"}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingTonight || Boolean(submittingTonight)}
+                    onClick={() => void handleStartTonightSpeak(true)}
+                    className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-sky-700 disabled:opacity-40"
+                    title="换一个开放观点问题（原记录自动保留）"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    换个问法
+                  </button>
+                </div>
+
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">{tonightSpeak.title_zh}</h2>
+                  <p className="mt-2 rounded-2xl bg-[#f4f6f9] px-4 py-3.5 text-[15px] font-medium leading-relaxed text-slate-800">
+                    {tonightSpeak.prompt_zh}
+                  </p>
+                </div>
+
+                {/* 3-Layer Progressive Help (only revealed if learner clicks) */}
+                {!tonightSpeak.initial_attempt && tonightHelpLevel > 0 && (
+                  <div className="space-y-1.5 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3.5 py-2.5 text-xs text-amber-950">
+                    {tonightHelpLevel >= 1 && (
+                      <div>
+                        <span className="font-semibold text-amber-800">提示 1（思路）：</span>
+                        {tonightSpeak.help_layers.idea_zh}
+                      </div>
+                    )}
+                    {tonightHelpLevel >= 2 && (
+                      <div>
+                        <span className="font-semibold text-amber-800">提示 2（中文骨架）：</span>
+                        {tonightSpeak.help_layers.frame_zh}
+                      </div>
+                    )}
+                    {tonightHelpLevel >= 3 && (
+                      <div>
+                        <span className="font-semibold text-amber-800">提示 3（英文起手式）：</span>
+                        <span lang="en" className="font-semibold text-sky-900">
+                          {tonightSpeak.help_layers.starter_en}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* V2.8.1 P1-3: Voice-first clean hero UI (hides textarea by default until speaking or clicking 不方便说话!) */}
+                {!tonightSpeak.initial_attempt ? (
+                  <div className="space-y-3">
+                    {!initialTypingOpen && !tonightInitialText && dictatingPhase !== "initial" ? (
+                      <div className="flex flex-col items-center gap-3 py-4 text-center">
+                        <button
+                          type="button"
+                          onClick={() => toggleTonightDictation("initial")}
+                          className="inline-flex min-h-[54px] min-w-[200px] items-center justify-center gap-2 rounded-2xl bg-sky-600 px-7 text-base font-semibold text-white shadow-sm transition hover:bg-sky-700"
+                        >
+                          <Mic className="h-5 w-5" />
+                          开口说说
+                        </button>
+                        <p className="text-xs text-slate-400">允许停顿，不必一次说完，也不用复述文章</p>
+                        <div className="mt-1 flex flex-wrap items-center justify-center gap-5 text-xs font-medium text-slate-500">
+                          {tonightHelpLevel < 3 && (
+                            <button
+                              type="button"
+                              onClick={() => setTonightHelpLevel((v) => Math.min(3, v + 1))}
+                              className="inline-flex items-center gap-1 hover:text-amber-700"
+                            >
+                              <Lightbulb className="h-3.5 w-3.5 text-amber-500" />
+                              给点提示 ({tonightHelpLevel}/3)
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setInitialTypingOpen(true)}
+                            className="hover:text-slate-900"
+                          >
+                            不方便说话
+                          </button>
+                          {!showDemoModel && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowDemoModel(true);
+                                setSawDemoBeforeInitial(true);
+                                if (!eveningScript && !loadingEvening) void handleOpenOrGenerateEvening(false);
+                              }}
+                              className="hover:text-sky-700"
+                            >
+                              先听示范
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCustomScriptErr(null);
+                              setCustomScriptOpen((v) => !v);
+                            }}
+                            className="inline-flex items-center gap-1 hover:text-sky-700"
+                          >
+                            <FileText className="h-3.5 w-3.5" />
+                            粘贴我的 30s 文本
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <textarea
+                          rows={3}
+                          value={tonightInitialText}
+                          onChange={(e) => handleTonightTextManualChange("initial", e.target.value)}
+                          onCompositionStart={() => setComposing(true)}
+                          onCompositionEnd={() => setComposing(false)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey && !composing && tonightInitialText.trim()) {
+                              e.preventDefault();
+                              void handleEvaluateTonight("initial");
+                            }
+                          }}
+                          placeholder="用你自己的话说 2–3 句观点（允许停顿，Enter 提交看反馈）…"
+                          className="studio-input w-full px-4 py-3 text-base"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => toggleTonightDictation("initial")}
+                              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 text-xs font-semibold text-white shadow-xs transition ${
+                                dictatingPhase === "initial"
+                                  ? "bg-rose-600 hover:bg-rose-700"
+                                  : "bg-sky-600 hover:bg-sky-700"
+                              }`}
+                            >
+                              {dictatingPhase === "initial" ? (
+                                <>
+                                  <Square className="h-3.5 w-3.5 fill-current" />
+                                  说完了
+                                </>
+                              ) : (
+                                <>
+                                  <Mic className="h-3.5 w-3.5" />
+                                  {tonightInitialText ? "继续语音说" : "开口说说"}
+                                </>
+                              )}
+                            </button>
+                            {tonightHelpLevel < 3 && (
+                              <button
+                                type="button"
+                                onClick={() => setTonightHelpLevel((v) => Math.min(3, v + 1))}
+                                className="studio-action min-h-[38px] text-xs"
+                              >
+                                <Lightbulb className="h-3.5 w-3.5 text-amber-500" />
+                                给点提示 ({tonightHelpLevel}/3)
+                              </button>
+                            )}
+                            {!showDemoModel && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowDemoModel(true);
+                                  setSawDemoBeforeInitial(true);
+                                  if (!eveningScript && !loadingEvening) void handleOpenOrGenerateEvening(false);
+                                }}
+                                className="text-xs font-medium text-slate-400 hover:text-sky-700"
+                              >
+                                先听示范
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCustomScriptErr(null);
+                                setCustomScriptOpen((v) => !v);
+                              }}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-400 hover:text-sky-700"
+                            >
+                              <FileText className="h-3.5 w-3.5" />
+                              粘贴 30s 文本
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={submittingTonight === "initial" || !tonightInitialText.trim()}
+                            onClick={() => void handleEvaluateTonight("initial")}
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                          >
+                            {submittingTonight === "initial" ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" />
+                            )}
+                            提交看反馈
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  /* Step 2 Feedback: At most ONE surgical fix + clear verdict */
+                  <div className="space-y-3 rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-4">
+                    <div className="text-xs text-slate-500">
+                      你刚才说：<span lang="en" className="font-medium text-slate-800">{tonightSpeak.initial_attempt.text}</span>
+                    </div>
+                    <div className="text-sm font-semibold text-emerald-900">
+                      {tonightSpeak.initial_attempt.feedback.verdict_zh}
+                    </div>
+                    {tonightSpeak.initial_attempt.feedback.has_fix && (
+                      <div className="rounded-xl bg-white p-3.5 text-xs ring-1 ring-slate-200/80 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-sky-700">今天只改这 1 个地方</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              audioFocus.speakBrowser(
+                                `ts-fix:${tonightSpeak.id}`,
+                                tonightSpeak.initial_attempt!.feedback.fixed_span
+                              )
+                            }
+                            className="inline-flex items-center gap-1 font-medium text-sky-700 hover:underline"
+                          >
+                            <Volume2 className="h-3.5 w-3.5" />
+                            听自然说法
+                          </button>
+                        </div>
+                        {tonightSpeak.initial_attempt.feedback.original_span && (
+                          <div lang="en" className="text-rose-700 line-through">
+                            {tonightSpeak.initial_attempt.feedback.original_span}
+                          </div>
+                        )}
+                        <div lang="en" className="text-sm font-semibold text-slate-900">
+                          {tonightSpeak.initial_attempt.feedback.fixed_span}
+                        </div>
+                        {tonightSpeak.initial_attempt.feedback.reason_zh && (
+                          <div className="text-slate-500">{tonightSpeak.initial_attempt.feedback.reason_zh}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* V2.8 STEP 4: New Condition + Information Gap (Active Follow-up Question!) */}
+                {tonightSpeak.initial_attempt && (
+                  <div className="mt-4 space-y-3 border-t border-slate-100 pt-4">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800 ring-1 ring-amber-200/80">
+                        <Sparkles className="h-3.5 w-3.5" />
+                        第二步 · 新情况 + 主动追问一次
+                      </span>
+                      {tonightSpeak.followup_attempt && (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          {tonightSpeak.followup_attempt.feedback.asked_followup ? "已主动追问！" : "已回应"}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="rounded-2xl border border-slate-200/80 bg-slate-50/80 p-4">
+                      <div className="flex items-start justify-between gap-2">
+                        <p lang="en" className="text-base font-semibold leading-relaxed text-slate-900">
+                          “{tonightSpeak.twist_en}”
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => audioFocus.speakBrowser(`ts-twist:${tonightSpeak.id}`, tonightSpeak.twist_en)}
+                          className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-sky-700"
+                          title="听对方这句话"
+                        >
+                          <Volume2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                      <p className="mt-1.5 text-xs text-slate-500">{tonightSpeak.twist_zh}</p>
+                    </div>
+
+                    {!tonightSpeak.followup_attempt || retryingFollowupAsk ? (
+                      <div className="space-y-2.5">
+                        <textarea
+                          rows={2}
+                          value={tonightFollowupText}
+                          onChange={(e) => handleTonightTextManualChange("followup", e.target.value)}
+                          onCompositionStart={() => setComposing(true)}
+                          onCompositionEnd={() => setComposing(false)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey && !composing && tonightFollowupText.trim()) {
+                              e.preventDefault();
+                              void handleEvaluateTonight("followup");
+                            }
+                          }}
+                          placeholder="回应这个新变化，顺手主动追问对方一个你最想知道的细节（Enter 提交）…"
+                          className="studio-input w-full px-4 py-2.5 text-sm"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => toggleTonightDictation("followup")}
+                            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold text-white transition ${
+                              dictatingPhase === "followup"
+                                ? "bg-rose-600 hover:bg-rose-700"
+                                : "bg-sky-600 hover:bg-sky-700"
+                            }`}
+                          >
+                            {dictatingPhase === "followup" ? <Square className="h-3.5 w-3.5 fill-current" /> : <Mic className="h-3.5 w-3.5" />}
+                            {dictatingPhase === "followup" ? "说完了" : "语音回应并追问"}
+                          </button>
+                          <div className="flex items-center gap-2">
+                            {retryingFollowupAsk && (
+                              <button
+                                type="button"
+                                onClick={() => setRetryingFollowupAsk(false)}
+                                className="text-xs text-slate-400 hover:text-slate-700"
+                              >
+                                跳过
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={submittingTonight === "followup" || !tonightFollowupText.trim()}
+                              onClick={() => void handleEvaluateTonight("followup")}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              {submittingTonight === "followup" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                              发送回应
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 text-xs">
+                        <div className="text-slate-600">
+                          你的回应：<span lang="en" className="font-medium text-slate-900">{tonightSpeak.followup_attempt.text}</span>
+                        </div>
+                        {!tonightSpeak.followup_attempt.feedback.asked_followup && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-amber-900">
+                            <span>对方刚才留了个信息缺口，要不要顺手主动追问一句？</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTonightFollowupText("");
+                                setRetryingFollowupAsk(true);
+                              }}
+                              className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                            >
+                              补问一句
+                            </button>
+                          </div>
+                        )}
+                        {tonightSpeak.followup_attempt.feedback.partner_reply_en && (
+                          <div className="rounded-xl bg-white p-3 ring-1 ring-slate-200/80">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-sky-700">对方回应：</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  audioFocus.speakBrowser(
+                                    `ts-pr:${tonightSpeak.id}`,
+                                    tonightSpeak.followup_attempt!.feedback.partner_reply_en
+                                  )
+                                }
+                                className="text-slate-400 hover:text-sky-700"
+                                title="听对方回答"
+                              >
+                                <Volume2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                            <p lang="en" className="mt-1 text-sm font-medium text-slate-900">
+                              “{tonightSpeak.followup_attempt.feedback.partner_reply_en}”
+                            </p>
+                          </div>
+                        )}
+                        <div className="font-semibold text-emerald-800">
+                          {tonightSpeak.followup_attempt.feedback.verdict_zh}
+                        </div>
+
+                        {/* V2.8.1 P1-2: Optional 3rd step 「再接一句」 reacting to partner's answer! */}
+                        {tonightSpeak.reaction_attempt ? (
+                          <div className="rounded-xl bg-white p-3 ring-1 ring-emerald-200 space-y-1">
+                            <div className="text-[11px] font-semibold text-emerald-700">✓ 你顺着新信息接了一句：</div>
+                            <div lang="en" className="text-sm font-medium text-slate-900">
+                              {tonightSpeak.reaction_attempt.text}
+                            </div>
+                            <div className="text-slate-600">{tonightSpeak.reaction_attempt.feedback.verdict_zh}</div>
+                            {tonightSpeak.reaction_attempt.feedback.has_fix && (
+                              <div lang="en" className="text-sky-800">
+                                更地道：{tonightSpeak.reaction_attempt.feedback.fixed_span}
+                              </div>
+                            )}
+                          </div>
+                        ) : reactionInputOpen ? (
+                          <div className="space-y-2 rounded-xl bg-white p-3 ring-1 ring-sky-200">
+                            <textarea
+                              rows={2}
+                              value={tonightReactionText}
+                              onChange={(e) => handleTonightTextManualChange("reaction", e.target.value)}
+                              onCompositionStart={() => setComposing(true)}
+                              onCompositionEnd={() => setComposing(false)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !e.shiftKey && !composing && tonightReactionText.trim()) {
+                                  e.preventDefault();
+                                  void handleEvaluateTonight("reaction");
+                                }
+                              }}
+                              placeholder="听完对方回答，你会改变看法或补充什么？（例如 In that case, I'd ...）"
+                              className="studio-input w-full px-3 py-2 text-sm"
+                              autoFocus
+                            />
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => toggleTonightDictation("reaction")}
+                                className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg px-3 text-xs font-semibold text-white ${
+                                  dictatingPhase === "reaction" ? "bg-rose-600" : "bg-sky-600"
+                                }`}
+                              >
+                                {dictatingPhase === "reaction" ? <Square className="h-3 w-3 fill-current" /> : <Mic className="h-3 w-3" />}
+                                {dictatingPhase === "reaction" ? "说完了" : "语音接一句"}
+                              </button>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setReactionInputOpen(false)}
+                                  className="text-xs text-slate-400 hover:text-slate-700"
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={submittingTonight === "reaction" || !tonightReactionText.trim()}
+                                  onClick={() => void handleEvaluateTonight("reaction")}
+                                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                                >
+                                  {submittingTonight === "reaction" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                                  发送
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {!tonightSpeak.reaction_attempt && !reactionInputOpen && (
+                              <button
+                                type="button"
+                                onClick={() => setReactionInputOpen(true)}
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white hover:bg-sky-700"
+                              >
+                                <Mic className="h-3.5 w-3.5" />
+                                再接一句
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={finishing}
+                              onClick={onFinishSession}
+                              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-600 px-5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              {finishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                              今日收工
+                            </button>
+                          </div>
+                          {eveningScript && (
+                            <button
+                              type="button"
+                              disabled={drillingStudio}
+                              onClick={() => {
+                                stopEveningFullPlayer();
+                                const firstSentId = eveningScript.sentences?.[0]?.id || "evening_full";
+                                void handleLaunchEveningStudio(firstSentId);
+                              }}
+                              className="text-xs font-medium text-sky-700 hover:underline"
+                            >
+                              还有时间？精修一句发音 →
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Connector 1: Inline Paste Custom 30s Spoken English Script (e.g. from Gemini HTML) */}
+          {customScriptOpen && (
+            <section className="studio-card border-sky-200 bg-sky-50/35 p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                  <FileText className="h-4 w-4 text-sky-600" />
+                  粘贴我的 30 秒英文口语文本
+                </div>
+                <span
+                  className={`font-mono text-xs tabular-nums ${
+                    customScriptText.trim().length > 700 ? "font-semibold text-rose-600" : "text-slate-500"
+                  }`}
+                >
+                  {customScriptText.trim().split(/\s+/).filter(Boolean).length} 词 · {customScriptText.trim().length}/700 字符
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-slate-500">
+                可直接粘贴 Gemini 生成或你自己整理的英文口语短文（无需再跑大模型，保存后即可用 ElevenLabs 逐词同步播放、遮字复述或送进美音工作台精修）。
+              </p>
+              <textarea
+                rows={4}
+                value={customScriptText}
+                onChange={(e) => {
+                  setCustomScriptText(e.target.value);
+                  if (customScriptErr) setCustomScriptErr(null);
+                }}
+                placeholder="例如：To be honest, I'm not sure it's worth buying right now. It really depends on whether margins hold up next quarter..."
+                className="studio-input mt-3 w-full bg-white px-4 py-3 text-sm leading-relaxed"
+                autoFocus
+              />
+              {customScriptErr && (
+                <div role="alert" className="mt-2 rounded-lg bg-rose-50 px-3 py-1.5 text-xs text-rose-700">
+                  {customScriptErr}
+                </div>
+              )}
+              <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomScriptOpen(false);
+                    setCustomScriptErr(null);
+                  }}
+                  className="studio-action min-h-[38px] text-xs"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={savingCustomScript || !customScriptText.trim() || customScriptText.trim().length > 700}
+                  onClick={() => void handleSaveCustomEveningScript()}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {savingCustomScript ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                  保存并开始听 / 练
+                </button>
+              </div>
+            </section>
+          )}
+
+          {/* V2.8 STEP 3: Natural 美音示范短文 (Hidden until learner speaks first OR clicks 先听示范!) */}
+          {(showDemoModel || Boolean(tonightSpeak?.initial_attempt)) && (
           <section className="studio-card p-6 sm:p-8">
             {loadingEvening && (
               <div className="flex flex-col items-center justify-center gap-3 py-12 text-center">
@@ -1675,7 +2488,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                       <p className="mt-1 text-xs text-slate-500">{eveningScript.context_zh}</p>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 lg:hidden">
                     <button
                       type="button"
                       onClick={() => {
@@ -1700,6 +2513,18 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                       <RefreshCw className="h-3.5 w-3.5" />
                       更新短文
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomScriptErr(null);
+                        setCustomScriptOpen((v) => !v);
+                      }}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-sky-700"
+                      title="直接粘贴自己的 30 秒英文口语文本"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      粘贴文本
+                    </button>
                   </div>
                 </div>
 
@@ -1718,7 +2543,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                     </div>
                   )}
 
-                  <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl bg-[#f4f6f9] p-3">
+                  <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl bg-[#f4f6f9] p-3 lg:hidden">
                     <button
                       type="button"
                       disabled={eveningAudioLoading}
@@ -1828,6 +2653,18 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                               >
                                 <Volume2 className="h-4 w-4" />
                               </button>
+                              <button
+                                type="button"
+                                disabled={drillingStudio}
+                                onClick={() => {
+                                  stopEveningFullPlayer();
+                                  void handleLaunchEveningStudio(s.id);
+                                }}
+                                className="rounded-lg px-2 py-1 text-[11px] font-medium text-slate-400 hover:bg-sky-50 hover:text-sky-700 disabled:opacity-40"
+                                title="把这一句送进美音工作台做单句录音精修"
+                              >
+                                精修这句
+                              </button>
                             </div>
                           </div>
                         </div>
@@ -1852,6 +2689,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                 </div>
               )}
           </section>
+          )}
         </div>
       )}
         </div>
@@ -2001,8 +2839,8 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
             </>
           ) : (
             <>
-              {/* Evening Script Control Panel */}
-              {eveningScript && (
+              {/* Evening Script Control Panel — HIDDEN before initial speech unless user clicked 先听示范 (zero English spoiler!) */}
+              {eveningScript && (showDemoModel || Boolean(tonightSpeak?.initial_attempt)) ? (
                 <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
@@ -2079,6 +2917,18 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                     </button>
                   </div>
 
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomScriptErr(null);
+                      setCustomScriptOpen((v) => !v);
+                    }}
+                    className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:border-sky-200 hover:text-sky-700"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    粘贴我的 30s 英文文本
+                  </button>
+
                   {eveningScript.used_phrases && eveningScript.used_phrases.length > 0 && (
                     <div className="border-t border-slate-100 pt-3">
                       <div className="mb-1.5 text-[11px] font-semibold text-slate-500">已串入核心搭配</div>
@@ -2095,6 +2945,28 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                       </div>
                     </div>
                   )}
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs text-xs leading-relaxed text-slate-500 space-y-3">
+                  <div>
+                    <div className="font-bold text-slate-800">今晚开口节奏</div>
+                    <ol className="mt-2 space-y-1.5 list-decimal pl-4">
+                      <li>不看范文，先用自己的话讲 2–3 句观点</li>
+                      <li>看 1 处最关键的修正，再听自然美音示范</li>
+                      <li>回应新情况并主动追问，最后顺着对方再接一句</li>
+                    </ol>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomScriptErr(null);
+                      setCustomScriptOpen((v) => !v);
+                    }}
+                    className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-xs font-semibold text-slate-700 hover:border-sky-200 hover:bg-sky-50/60 hover:text-sky-800"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    已有 30s 文本？直接粘贴练
+                  </button>
                 </div>
               )}
             </>

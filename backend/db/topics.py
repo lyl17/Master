@@ -167,11 +167,45 @@ def init_topics_tables(conn: sqlite3.Connection) -> None:
             is_favorite INTEGER NOT NULL DEFAULT 0,
             used_count INTEGER NOT NULL DEFAULT 0,
             used_days_json TEXT NOT NULL DEFAULT '[]',
+            assisted_count INTEGER NOT NULL DEFAULT 0,
+            independent_count INTEGER NOT NULL DEFAULT 0,
+            voice_days_json TEXT NOT NULL DEFAULT '[]',
+            independent_topics_json TEXT NOT NULL DEFAULT '[]',
             last_used_at TEXT,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS personal_spoken_blocks (
+            id TEXT PRIMARY KEY,
+            phrase TEXT NOT NULL,
+            meaning_zh TEXT NOT NULL DEFAULT '',
+            example_en TEXT NOT NULL DEFAULT '',
+            source_note TEXT NOT NULL DEFAULT '',
+            move TEXT NOT NULL DEFAULT 'custom',
+            created_at TEXT NOT NULL
+        );
         """
     )
+    # Non-destructive column migrations for V2.8 spoken_block_stats & reading_vocab
+    sb_cols = {r["name"] for r in conn.execute("PRAGMA table_info(spoken_block_stats)").fetchall()}
+    if "assisted_count" not in sb_cols:
+        conn.execute("ALTER TABLE spoken_block_stats ADD COLUMN assisted_count INTEGER NOT NULL DEFAULT 0")
+    if "independent_count" not in sb_cols:
+        conn.execute("ALTER TABLE spoken_block_stats ADD COLUMN independent_count INTEGER NOT NULL DEFAULT 0")
+    if "voice_days_json" not in sb_cols:
+        conn.execute("ALTER TABLE spoken_block_stats ADD COLUMN voice_days_json TEXT NOT NULL DEFAULT '[]'")
+    if "independent_topics_json" not in sb_cols:
+        conn.execute("ALTER TABLE spoken_block_stats ADD COLUMN independent_topics_json TEXT NOT NULL DEFAULT '[]'")
+    if "voice_topics_json" not in sb_cols:
+        conn.execute("ALTER TABLE spoken_block_stats ADD COLUMN voice_topics_json TEXT NOT NULL DEFAULT '[]'")
+
+    rv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reading_vocab)").fetchall()}
+    if "want_speak" not in rv_cols:
+        conn.execute("ALTER TABLE reading_vocab ADD COLUMN want_speak INTEGER NOT NULL DEFAULT 0")
+    if "recalled_count" not in rv_cols:
+        conn.execute("ALTER TABLE reading_vocab ADD COLUMN recalled_count INTEGER NOT NULL DEFAULT 0")
+    if "last_recalled_at" not in rv_cols:
+        conn.execute("ALTER TABLE reading_vocab ADD COLUMN last_recalled_at TEXT")
     # Non-destructive incremental column migrations for existing V2 tables
     idem_cols = {r["name"] for r in conn.execute("PRAGMA table_info(topic_idempotency)").fetchall()}
     if "entity_id" not in idem_cols:
@@ -1287,23 +1321,54 @@ def list_weaknesses(
         conn.close()
 
 
-# ---- Universal Spoken Block Proficiency & Favorites ----
+# ---- Universal Spoken Block Proficiency & Favorites (V2.8 Credible Evidence) ----
 
-def _compute_block_proficiency(used_count: int, distinct_days: int) -> tuple[int, str, str]:
-    """Return (level_int 0..3, level_key, label_zh)."""
-    if distinct_days >= 3 and used_count >= 3:
-        return (3, "mastered", "已熟练")
-    if distinct_days >= 2 or used_count >= 3:
-        return (2, "familiar", "较熟悉")
+def _compute_block_proficiency(
+    used_count: int,
+    distinct_days: int,
+    independent_count: int = 0,
+    voice_days_count: int = 0,
+    voice_topics_count: int = 0,
+) -> tuple[int, str, str]:
+    """
+    Return (level_int 0..4, level_key, label_zh).
+    V2.8.1 strict rule:
+    - 0: new       (未用过)
+    - 1: assisted  (会借用: used with hint/typing)
+    - 2: recall    (能想起: used independently without full English prompt)
+    - 3: spoken    (能说出: independent voice usage)
+    - 4: mastered  (已内化: >=3 distinct independent VOICE days AND >=2 distinct independent VOICE topics!)
+    """
+    if voice_days_count >= 3 and voice_topics_count >= 2:
+        return (4, "mastered", "已内化")
+    if voice_days_count >= 1:
+        return (3, "spoken", "能说出")
+    if independent_count >= 1:
+        return (2, "recall", "能想起")
     if used_count >= 1:
-        return (1, "learning", "初用")
+        return (1, "assisted", "会借用")
     return (0, "new", "未用过")
+
+
+def _hint_stage_for_score(score: int, used_count: int) -> str:
+    """Progressive hint fading stage for UI: full -> masked -> intent_only -> retired."""
+    if score >= 4:
+        return "retired"
+    if score >= 3:
+        return "intent_only"
+    if score >= 2 or used_count >= 2:
+        return "masked"
+    return "full"
 
 
 def record_spoken_block_uses_in_conn(
     conn: sqlite3.Connection,
     block_ids: list[str],
     local_day: str,
+    *,
+    unit_id: str = "",
+    independent: bool = False,
+    is_voice: bool = False,
 ) -> None:
     if not block_ids:
         return
@@ -1315,32 +1380,77 @@ def record_spoken_block_uses_in_conn(
             continue
         seen.add(clean_id)
         row = conn.execute(
-            "SELECT used_count, used_days_json FROM spoken_block_stats WHERE block_id = ?",
+            """
+            SELECT used_count, used_days_json, assisted_count, independent_count, voice_days_json, independent_topics_json, voice_topics_json
+            FROM spoken_block_stats WHERE block_id = ?
+            """,
             (clean_id,),
         ).fetchone()
         if row:
             days = json.loads(row["used_days_json"] or "[]")
+            v_days = json.loads(row["voice_days_json"] or "[]")
+            i_topics = json.loads(row["independent_topics_json"] or "[]")
+            v_topics = json.loads(row["voice_topics_json"] or "[]")
             if not isinstance(days, list):
                 days = []
+            if not isinstance(v_days, list):
+                v_days = []
+            if not isinstance(i_topics, list):
+                i_topics = []
+            if not isinstance(v_topics, list):
+                v_topics = []
             if local_day and local_day not in days:
                 days.append(local_day)
-            days = days[-60:]
+            if independent and is_voice and local_day and local_day not in v_days:
+                v_days.append(local_day)
+            if independent and unit_id and unit_id not in i_topics:
+                i_topics.append(unit_id)
+            if independent and is_voice and unit_id and unit_id not in v_topics:
+                v_topics.append(unit_id)
             conn.execute(
                 """
                 UPDATE spoken_block_stats
-                SET used_count = ?, used_days_json = ?, last_used_at = ?, updated_at = ?
+                SET used_count = ?, used_days_json = ?,
+                    assisted_count = ?, independent_count = ?,
+                    voice_days_json = ?, independent_topics_json = ?, voice_topics_json = ?,
+                    last_used_at = ?, updated_at = ?
                 WHERE block_id = ?
                 """,
-                (int(row["used_count"] or 0) + 1, json.dumps(days, ensure_ascii=False), now, now, clean_id),
+                (
+                    int(row["used_count"] or 0) + 1,
+                    json.dumps(days[-60:], ensure_ascii=False),
+                    int(row["assisted_count"] or 0) + (0 if independent else 1),
+                    int(row["independent_count"] or 0) + (1 if independent else 0),
+                    json.dumps(v_days[-60:], ensure_ascii=False),
+                    json.dumps(i_topics[-60:], ensure_ascii=False),
+                    json.dumps(v_topics[-60:], ensure_ascii=False),
+                    now,
+                    now,
+                    clean_id,
+                ),
             )
         else:
             days = [local_day] if local_day else []
+            v_days = [local_day] if (independent and is_voice and local_day) else []
+            i_topics = [unit_id] if (independent and unit_id) else []
+            v_topics = [unit_id] if (independent and is_voice and unit_id) else []
             conn.execute(
                 """
-                INSERT INTO spoken_block_stats (block_id, is_favorite, used_count, used_days_json, last_used_at, updated_at)
-                VALUES (?, 0, 1, ?, ?, ?)
+                INSERT INTO spoken_block_stats
+                (block_id, is_favorite, used_count, used_days_json, assisted_count, independent_count, voice_days_json, independent_topics_json, voice_topics_json, last_used_at, updated_at)
+                VALUES (?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_id, json.dumps(days, ensure_ascii=False), now, now),
+                (
+                    clean_id,
+                    json.dumps(days, ensure_ascii=False),
+                    0 if independent else 1,
+                    1 if independent else 0,
+                    json.dumps(v_days, ensure_ascii=False),
+                    json.dumps(i_topics, ensure_ascii=False),
+                    json.dumps(v_topics, ensure_ascii=False),
+                    now,
+                    now,
+                ),
             )
 
 
@@ -1353,18 +1463,32 @@ def get_all_spoken_block_stats() -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for r in rows:
         days = json.loads(r["used_days_json"] or "[]")
-        if not isinstance(days, list):
-            days = []
+        v_days = json.loads(r["voice_days_json"] or "[]")
+        i_topics = json.loads(r["independent_topics_json"] or "[]")
+        v_topics = json.loads(r["voice_topics_json"] or "[]") if "voice_topics_json" in r.keys() else []
         used_count = int(r["used_count"] or 0)
-        distinct_days = len(set(str(d) for d in days if d))
-        lvl_int, lvl_key, lvl_label = _compute_block_proficiency(used_count, distinct_days)
+        assisted_count = int(r["assisted_count"] or 0)
+        independent_count = int(r["independent_count"] or 0)
+        distinct_days = len(set(str(d) for d in (days if isinstance(days, list) else []) if d))
+        voice_days_count = len(set(str(d) for d in (v_days if isinstance(v_days, list) else []) if d))
+        independent_topics_count = len(set(str(t) for t in (i_topics if isinstance(i_topics, list) else []) if t))
+        voice_topics_count = len(set(str(t) for t in (v_topics if isinstance(v_topics, list) else []) if t))
+        lvl_int, lvl_key, lvl_label = _compute_block_proficiency(
+            used_count, distinct_days, independent_count, voice_days_count, voice_topics_count
+        )
         out[r["block_id"]] = {
             "is_favorite": bool(r["is_favorite"]),
             "used_count": used_count,
+            "assisted_count": assisted_count,
+            "independent_count": independent_count,
             "distinct_days": distinct_days,
+            "voice_days": voice_days_count,
+            "independent_topics": independent_topics_count,
+            "voice_topics": voice_topics_count,
             "mastery_score": lvl_int,
             "mastery_level": lvl_key,
             "mastery_label_zh": lvl_label,
+            "hint_stage": _hint_stage_for_score(lvl_int, used_count),
             "last_used_at": r["last_used_at"],
         }
     return out
@@ -1374,54 +1498,147 @@ def toggle_spoken_block_favorite(block_id: str) -> dict[str, Any]:
     now = utc_now_iso()
     conn = storage.get_conn()
     try:
-        row = conn.execute(
-            "SELECT is_favorite, used_count, used_days_json, last_used_at FROM spoken_block_stats WHERE block_id = ?",
-            (block_id,),
-        ).fetchone()
+        row = conn.execute("SELECT * FROM spoken_block_stats WHERE block_id = ?", (block_id,)).fetchone()
         if row:
             next_fav = 0 if int(row["is_favorite"] or 0) else 1
             conn.execute(
                 "UPDATE spoken_block_stats SET is_favorite = ?, updated_at = ? WHERE block_id = ?",
                 (next_fav, now, block_id),
             )
-            days = json.loads(row["used_days_json"] or "[]")
-            used_count = int(row["used_count"] or 0)
-            last_used = row["last_used_at"]
         else:
             next_fav = 1
             conn.execute(
                 """
-                INSERT INTO spoken_block_stats (block_id, is_favorite, used_count, used_days_json, last_used_at, updated_at)
-                VALUES (?, 1, 0, '[]', NULL, ?)
+                INSERT INTO spoken_block_stats (block_id, is_favorite, used_count, used_days_json, assisted_count, independent_count, voice_days_json, independent_topics_json, last_used_at, updated_at)
+                VALUES (?, 1, 0, '[]', 0, 0, '[]', '[]', NULL, ?)
                 """,
                 (block_id, now),
             )
-            days = []
-            used_count = 0
-            last_used = None
         conn.commit()
     finally:
         conn.close()
-    distinct_days = len(set(str(d) for d in (days if isinstance(days, list) else []) if d))
-    lvl_int, lvl_key, lvl_label = _compute_block_proficiency(used_count, distinct_days)
-    return {
-        "block_id": block_id,
+    st = get_all_spoken_block_stats().get(block_id) or {
         "is_favorite": bool(next_fav),
-        "used_count": used_count,
-        "distinct_days": distinct_days,
-        "mastery_score": lvl_int,
-        "mastery_level": lvl_key,
-        "mastery_label_zh": lvl_label,
-        "last_used_at": last_used,
+        "used_count": 0,
+        "assisted_count": 0,
+        "independent_count": 0,
+        "distinct_days": 0,
+        "voice_days": 0,
+        "independent_topics": 0,
+        "mastery_score": 0,
+        "mastery_level": "new",
+        "mastery_label_zh": "未用过",
+        "hint_stage": "full",
+        "last_used_at": None,
     }
+    return {"block_id": block_id, **st}
 
 
 def list_favorite_unmastered_block_ids(limit: int = 2) -> list[str]:
     stats = get_all_spoken_block_stats()
     cands = [
-        (bid, st["used_count"], st.get("last_used_at") or "")
+        (bid, st["independent_count"], st["used_count"], st.get("last_used_at") or "")
         for bid, st in stats.items()
         if st["is_favorite"] and st["mastery_level"] != "mastered"
     ]
-    cands.sort(key=lambda x: (x[1], x[2]))
+    cands.sort(key=lambda x: (x[1], x[2], x[3]))
     return [c[0] for c in cands[:limit]]
+
+
+def list_personal_spoken_blocks() -> list[dict[str, Any]]:
+    conn = storage.get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM personal_spoken_blocks ORDER BY created_at DESC LIMIT 80"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def create_personal_spoken_block(
+    phrase: str,
+    meaning_zh: str = "",
+    example_en: str = "",
+    source_note: str = "",
+    move: str = "custom",
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    bid = f"pb_{uuid.uuid4().hex[:8]}"
+    clean_phrase = phrase.strip()
+    conn = storage.get_conn()
+    try:
+        conn.execute(
+            """
+            INSERT INTO personal_spoken_blocks (id, phrase, meaning_zh, example_en, source_note, move, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (bid, clean_phrase, meaning_zh.strip(), example_en.strip(), source_note.strip(), move or "custom", now),
+        )
+        # Auto-favorite newly saved personal phrases so they immediately enter cross-topic recall!
+        conn.execute(
+            """
+            INSERT INTO spoken_block_stats (block_id, is_favorite, used_count, used_days_json, assisted_count, independent_count, voice_days_json, independent_topics_json, last_used_at, updated_at)
+            VALUES (?, 1, 0, '[]', 0, 0, '[]', '[]', NULL, ?)
+            ON CONFLICT(block_id) DO UPDATE SET is_favorite = 1, updated_at = excluded.updated_at
+            """,
+            (bid, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "id": bid,
+        "phrase": clean_phrase,
+        "meaning_zh": meaning_zh.strip(),
+        "example_en": example_en.strip(),
+        "source_note": source_note.strip(),
+        "move": move or "custom",
+        "created_at": now,
+    }
+
+
+def delete_personal_spoken_block(block_id: str) -> bool:
+    conn = storage.get_conn()
+    try:
+        cur = conn.execute("DELETE FROM personal_spoken_blocks WHERE id = ?", (block_id,))
+        conn.execute("DELETE FROM spoken_block_stats WHERE block_id = ?", (block_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_want_speak_vocab_for_recall(exclude_unit_id: str = "", limit: int = 3) -> list[dict[str, Any]]:
+    conn = storage.get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, word, word_key, zh, unit_id, recalled_count, last_recalled_at
+            FROM reading_vocab
+            WHERE status = 'to_learn' AND want_speak = 1 AND unit_id != ?
+            ORDER BY recalled_count ASC, COALESCE(last_recalled_at, '') ASC, updated_at DESC
+            LIMIT ?
+            """,
+            (exclude_unit_id or "", limit),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def record_cross_topic_vocab_recall_in_conn(conn: sqlite3.Connection, vocab_ids: list[str]) -> None:
+    """Increment cross-topic active recall count for `want_speak=1` words; auto-master after 2 independent cross-topic uses!"""
+    if not vocab_ids:
+        return
+    now = utc_now_iso()
+    for vid in set(vocab_ids):
+        row = conn.execute("SELECT recalled_count, status FROM reading_vocab WHERE id = ?", (vid,)).fetchone()
+        if not row:
+            continue
+        next_rc = int(row["recalled_count"] or 0) + 1
+        next_status = "mastered" if next_rc >= 2 else row["status"]
+        conn.execute(
+            "UPDATE reading_vocab SET recalled_count = ?, last_recalled_at = ?, status = ?, updated_at = ? WHERE id = ?",
+            (next_rc, now, next_status, now, vid),
+        )

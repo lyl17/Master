@@ -13,9 +13,11 @@ from backend.topics import daily_catalog, daily_feeds, reading, scheduler, servi
 from backend.topics.schemas import (
     AddUnknownWordsRequest,
     CreateDrillRequest,
+    CreatePersonalBlockRequest,
     CreateTopicRequest,
     CreateTransferRequest,
     CreateTurnRequest,
+    CustomEveningScriptRequest,
     DayPackRequest,
     DiscoverRequest,
     DismissEventRequest,
@@ -44,6 +46,8 @@ from backend.topics.schemas import (
     ScaffoldRequest,
     SettleTopicRequest,
     SpeechRequest,
+    TonightSpeakEvaluateRequest,
+    TonightSpeakStartRequest,
     TranscribeDraftRequest,
     TransferAnswerRequest,
     TransferRevealHintRequest,
@@ -268,6 +272,26 @@ def api_toggle_spoken_block_favorite(block_id: str) -> dict[str, Any]:
     return service.toggle_spoken_block_favorite(block_id)
 
 
+@router.post("/api/spoken-blocks/personal")
+def api_create_personal_spoken_block(body: CreatePersonalBlockRequest) -> dict[str, Any]:
+    return service.create_personal_spoken_block(body)
+
+
+@router.delete("/api/spoken-blocks/personal/{block_id}")
+def api_delete_personal_spoken_block(block_id: str) -> dict[str, Any]:
+    return service.delete_personal_spoken_block(block_id)
+
+
+@router.post("/api/topics/{unit_id}/tonight/start")
+def api_tonight_speak_start(unit_id: str, body: TonightSpeakStartRequest) -> dict[str, Any]:
+    return service.start_tonight_speak(unit_id, body)
+
+
+@router.post("/api/topics/{unit_id}/tonight/evaluate")
+def api_tonight_speak_evaluate(unit_id: str, body: TonightSpeakEvaluateRequest) -> dict[str, Any]:
+    return service.evaluate_tonight_speak(unit_id, body)
+
+
 @router.post("/api/topics/{unit_id}/questions")
 def api_create_question(
     unit_id: str,
@@ -306,6 +330,11 @@ def api_practice_check(unit_id: str, body: PracticeCheckRequest) -> dict[str, An
 @router.post("/api/topics/{unit_id}/practice/evening-script")
 def api_practice_evening_script(unit_id: str, body: PracticeEveningScriptRequest) -> dict[str, Any]:
     return service.generate_practice_evening_script(unit_id, body)
+
+
+@router.put("/api/topics/{unit_id}/practice/evening-script/custom")
+def api_practice_custom_evening_script(unit_id: str, body: CustomEveningScriptRequest) -> dict[str, Any]:
+    return service.set_custom_evening_script(unit_id, body)
 
 
 @router.post("/api/topics/{unit_id}/drafts")

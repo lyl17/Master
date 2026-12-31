@@ -85,7 +85,17 @@ export const VocabNotebookView: React.FC<VocabNotebookViewProps> = ({ onOpenUnit
     setBusyId(it.id);
     try {
       const next = it.status === "to_learn" ? "mastered" : "to_learn";
-      await topicsApi.patchVocab(it.id, next);
+      await topicsApi.patchVocab(it.id, { status: next });
+      await load(statusFilter, query);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleWantSpeak = async (it: ReadingVocabItem) => {
+    setBusyId(it.id);
+    try {
+      await topicsApi.patchVocab(it.id, { want_speak: !Boolean(it.want_speak) });
       await load(statusFilter, query);
     } finally {
       setBusyId(null);
@@ -199,6 +209,21 @@ export const VocabNotebookView: React.FC<VocabNotebookViewProps> = ({ onOpenUnit
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1">
+                          {it.status === "to_learn" && (
+                            <button
+                              type="button"
+                              disabled={busyId === it.id}
+                              onClick={() => void handleToggleWantSpeak(it)}
+                              className={`inline-flex items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
+                                it.want_speak
+                                  ? "bg-amber-50 text-amber-700 ring-1 ring-amber-200"
+                                  : "bg-slate-50 text-slate-400 hover:bg-amber-50/70 hover:text-amber-700"
+                              }`}
+                              title="标记为「我也想说出来」的词会优先进入每日口语回炉；不标则仅作阅读认读词"
+                            >
+                              {it.want_speak ? "★ 想说" : "☆ 想说"}
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={busyId === it.id}

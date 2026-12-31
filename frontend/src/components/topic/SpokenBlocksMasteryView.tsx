@@ -9,12 +9,14 @@ const MOVE_LABELS: Record<string, string> = {
   ask: "自然追问",
   idea: "提想法",
   logic: "因果举例",
+  custom: "我的常用",
 };
 
-const MASTERY_BADGE: Record<SpokenBlockItem["mastery_level"], string> = {
+const MASTERY_BADGE: Record<string, string> = {
   mastered: "bg-emerald-50 text-emerald-700 ring-emerald-200",
-  familiar: "bg-sky-50 text-sky-700 ring-sky-200",
-  learning: "bg-amber-50 text-amber-800 ring-amber-200",
+  spoken: "bg-sky-50 text-sky-700 ring-sky-200",
+  recall: "bg-indigo-50 text-indigo-700 ring-indigo-200",
+  assisted: "bg-amber-50 text-amber-800 ring-amber-200",
   new: "bg-slate-100 text-slate-500 ring-slate-200",
 };
 
@@ -105,7 +107,7 @@ export const SpokenBlocksMasteryView: React.FC = () => {
       if (moveFilter === "favorites" && !b.is_favorite) return false;
       if (moveFilter !== "all" && moveFilter !== "favorites" && b.move !== moveFilter) return false;
       if (levelFilter === "mastered" && b.mastery_level !== "mastered") return false;
-      if (levelFilter === "in_progress" && b.mastery_level !== "learning" && b.mastery_level !== "familiar") return false;
+      if (levelFilter === "in_progress" && (b.mastery_level === "new" || b.mastery_level === "mastered")) return false;
       if (levelFilter === "new" && b.mastery_level !== "new") return false;
       return true;
     });
@@ -120,21 +122,21 @@ export const SpokenBlocksMasteryView: React.FC = () => {
     );
   }
 
-  const summary = data?.summary || { total: 0, favorites: 0, practiced: 0, mastered: 0 };
+  const summary = data?.summary || { total: 0, favorites: 0, practiced: 0, voice_practiced: 0, mastered: 0 };
 
   return (
     <div className="space-y-4">
-      {/* Top 4 KPI summary cards */}
+      {/* Top 4 KPI summary cards (honest separation of independent voice vs total typed) */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="studio-card p-3.5">
-          <div className="text-[11px] text-slate-500">已熟练（跨 3 天用出）</div>
+          <div className="text-[11px] text-slate-500">已内化（3 天 2 话题独立语音）</div>
           <div className="mt-1 font-mono text-2xl font-bold text-emerald-700">{summary.mastered}</div>
         </div>
         <div className="studio-card p-3.5">
-          <div className="text-[11px] text-slate-500">已开口用过</div>
+          <div className="text-[11px] text-slate-500">独立语音说出</div>
           <div className="mt-1 font-mono text-2xl font-bold text-sky-700">
-            {summary.practiced}
-            <span className="ml-1 text-xs font-normal text-slate-400">/ {summary.total}</span>
+            {summary.voice_practiced ?? 0}
+            <span className="ml-1 text-xs font-normal text-slate-400">（累计练过 {summary.practiced}）</span>
           </div>
         </div>
         <div className="studio-card p-3.5">
@@ -180,7 +182,7 @@ export const SpokenBlocksMasteryView: React.FC = () => {
           {(
             [
               ["all", "全部"],
-              ["mastered", "已熟练"],
+              ["mastered", "已内化"],
               ["in_progress", "练习中"],
               ["new", "未用过"],
             ] as const
@@ -269,20 +271,20 @@ export const SpokenBlocksMasteryView: React.FC = () => {
                 )}
               </div>
 
-              {/* 3-step visual proficiency bar */}
+              {/* 4-step V2.8 credible proficiency bar: 会借用 -> 能想起 -> 能说出 -> 已内化 */}
               <div className="mt-3.5 flex items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
                 <div className="flex items-center gap-1.5">
                   <div className="flex items-center gap-1">
-                    {[1, 2, 3].map((step) => (
+                    {[1, 2, 3, 4].map((step) => (
                       <span
                         key={step}
-                        className={`h-1.5 w-6 rounded-full ${
+                        className={`h-1.5 w-5 rounded-full ${
                           b.mastery_score >= step ? "bg-emerald-500" : "bg-slate-200"
                         }`}
                       />
                     ))}
                   </div>
-                  <span>跨 {Math.min(3, b.distinct_days)}/3 天</span>
+                  <span>独立口语 {Math.min(3, b.voice_days || 0)}/3 天</span>
                 </div>
                 <span className="font-mono text-slate-400">累计用出 {b.used_count} 次</span>
               </div>

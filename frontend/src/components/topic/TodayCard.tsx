@@ -33,6 +33,7 @@ interface TodayCardProps {
   curatedArticles: DailyCuratedArticle[];
   busy: boolean;
   onUnitReady: (unit: TopicUnit) => void;
+  onStartDirectChat?: (unit: TopicUnit) => void;
   onOpenArticleUnit: (unitId: string) => void;
   onOpenEveningUnit?: (unitId: string) => void;
   onStartCuratedArticle: (article: DailyCuratedArticle) => void;
@@ -80,6 +81,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
   curatedArticles,
   busy,
   onUnitReady,
+  onStartDirectChat,
   onOpenArticleUnit,
   onOpenEveningUnit,
   onStartCuratedArticle,
@@ -261,13 +263,17 @@ export const TodayCard: React.FC<TodayCardProps> = ({
     [todayArticleUnit, recentUnits]
   );
 
-  // P1-01: Surface ready 30s evening speaking script directly on the evening homepage!
+  // V2.8.1: Surface TODAY'S unit for "今晚开口" (even if user only read today without chatting or generating script yet!)
   const eveningScriptUnit = useMemo(
     () =>
       recentUnits.find(
-        (u) => !u.archived_at && u.daily_summary?.has_evening_script
+        (u) =>
+          !u.archived_at &&
+          (u.daily_summary?.has_evening_script || u.daily_summary?.has_reading) &&
+          (u.daily_summary?.contact_day === todayIso ||
+            String(u.updated_at || "").slice(0, 10) === todayIso)
       ) || null,
-    [recentUnits]
+    [recentUnits, todayIso]
   );
 
   const rangeLabel = minMinutes === maxMinutes ? `${minMinutes} 分钟` : `${minMinutes}–${maxMinutes} 分钟`;
@@ -353,6 +359,89 @@ export const TodayCard: React.FC<TodayCardProps> = ({
         onConsentError(err, () => createAndOpenArticle(kind, opts));
       } else {
         setDiscoverErr(err instanceof Error ? err.message : "准备阅读失败，请重试。");
+      }
+      setDiscoverBusy(false);
+      setLoadingSourceId(null);
+      setDiscoverLabel("");
+    }
+  };
+
+  const handleDirectChat = async (
+    rawText: string,
+    opts?: {
+      kind?: "paste" | "link";
+      title?: string;
+      source_url?: string;
+      source_publisher?: string;
+      source_published_on?: string | null;
+      sourceKey?: string;
+    }
+  ) => {
+    const clean = rawText.trim();
+    if (clean.length < 8) {
+      setDiscoverErr("请先粘贴一段你想聊的背景内容（中文、英文或中英摘要都行，至少 8 个字符）。");
+      return;
+    }
+    const srcKey = opts?.sourceKey || "direct_chat";
+    setDiscoverBusy(true);
+    setLoadingSourceId(srcKey);
+    setDiscoverErr(null);
+    setDiscoverLabel("正在基于这段材料开启对话…");
+    try {
+      const firstLine = clean.split(/\r?\n/).find((ln) => ln.trim())?.trim() || clean;
+      const shortTitle = (opts?.title || firstLine).slice(0, 48);
+      const created = await topicsApi.createTopic({
+        kind: opts?.kind || "paste",
+        input: clean,
+        title: shortTitle,
+        source_url: opts?.source_url,
+        source_publisher: opts?.source_publisher,
+        source_published_on: opts?.source_published_on,
+        daily_entry: "article",
+        level,
+        skill: "narrate",
+        goal: 4,
+      });
+
+      const runOpenChat = async (targetUnit: TopicUnit) => {
+        setDiscoverBusy(true);
+        setLoadingSourceId(srcKey);
+        setDiscoverErr(null);
+        setDiscoverLabel("AI 正在阅读材料并准备开场提问…");
+        try {
+          const started = await topicsApi.createQuestion(
+            targetUnit.id,
+            null,
+            targetUnit.revision,
+            undefined,
+            "mixed",
+            false,
+            { dailyMode: true }
+          );
+          if (onStartDirectChat) {
+            onStartDirectChat(started);
+          } else {
+            onUnitReady(started);
+          }
+        } catch (qErr) {
+          if (qErr instanceof TopicApiError && qErr.code === "CONSENT_REQUIRED" && onConsentError) {
+            onConsentError(qErr, () => runOpenChat(targetUnit));
+            return;
+          }
+          throw qErr;
+        } finally {
+          setDiscoverBusy(false);
+          setLoadingSourceId(null);
+          setDiscoverLabel("");
+        }
+      };
+
+      await runOpenChat(created);
+    } catch (err) {
+      if (err instanceof TopicApiError && err.code === "CONSENT_REQUIRED" && onConsentError) {
+        onConsentError(err, () => handleDirectChat(rawText, opts));
+      } else {
+        setDiscoverErr(err instanceof Error ? err.message : "开启对话失败，请稍后重试。");
       }
       setDiscoverBusy(false);
       setLoadingSourceId(null);
@@ -534,10 +623,10 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-700">
                     <Moon className="h-3.5 w-3.5" />
-                    已准备好今日专属 30 秒口语短文
+                    今晚开口 · 不看范文先自己说
                   </div>
                   <div className="mt-0.5 truncate text-sm font-bold text-slate-900">
-                    {eveningScriptUnit.daily_summary?.evening_title_zh || eveningScriptUnit.title}
+                    {eveningScriptUnit.title}
                   </div>
                 </div>
                 <button
@@ -546,7 +635,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                   onClick={() => onOpenEveningUnit(eveningScriptUnit.id)}
                   className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-sky-700"
                 >
-                  去练 30s 短文
+                  今晚开口
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -571,7 +660,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
               )}
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
-              输入想读的主题（优先为你筛选真实英文文章）、粘贴英文原文或网址；也可直接从下方按今天日期更新的真实精选中挑选。
+              输入想读的主题、网址，或直接粘贴 Gemini / 外部阅读摘要（中文或英文都行，点「直接开聊」跳过改写马上用英文聊）。
             </p>
 
             <textarea
@@ -586,7 +675,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                   void handleSmartDiscover("auto");
                 }
               }}
-              placeholder="例如：价值投资护城河 / Berkshire 商业逻辑 / AI 资本开支 / 粘贴文章链接…"
+              placeholder="例如：价值投资护城河 / 粘贴文章链接 / 粘贴刚在 Gemini 看完的摘要直接开聊…"
               className="studio-input mt-4 w-full px-4 py-3 text-sm leading-relaxed"
             />
 
@@ -755,16 +844,34 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                 </button>
               </div>
 
-              <button
-                type="button"
-                disabled={anyBusy || !query.trim()}
-                onClick={() => void handleSmartDiscover("auto")}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
-              >
-                {discoverBusy && loadingSourceId === "top" ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                {discoverBusy && loadingSourceId === "top" ? discoverLabel || "筛选中…" : "准备阅读"}
-                {!(discoverBusy && loadingSourceId === "top") && <ArrowRight className="h-4 w-4" />}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {onStartDirectChat && (
+                  <button
+                    type="button"
+                    disabled={anyBusy || query.trim().length < 8 || /^https?:\/\/\S+$/i.test(query.trim())}
+                    onClick={() => void handleDirectChat(query)}
+                    title="直接把你粘贴的中文/英文材料作为上下文，跳过阅读整理马上进入英文对话"
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/80 px-4 py-2 text-sm font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-45"
+                  >
+                    {discoverBusy && loadingSourceId === "direct_chat" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <MessageSquare className="h-4 w-4" />
+                    )}
+                    {discoverBusy && loadingSourceId === "direct_chat" ? "开聊中…" : "直接开聊"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={anyBusy || !query.trim()}
+                  onClick={() => void handleSmartDiscover("auto")}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {discoverBusy && loadingSourceId === "top" ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                  {discoverBusy && loadingSourceId === "top" ? discoverLabel || "筛选中…" : "准备阅读"}
+                  {!(discoverBusy && loadingSourceId === "top") && <ArrowRight className="h-4 w-4" />}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -790,7 +897,36 @@ export const TodayCard: React.FC<TodayCardProps> = ({
               <p lang="en" className="line-clamp-3 text-xs leading-relaxed text-slate-600">
                 {linkPreview.text || linkPreview.snippet}
               </p>
-              <div className="flex justify-end">
+              <div className="flex flex-wrap justify-end gap-2">
+                {onStartDirectChat && (
+                  <button
+                    type="button"
+                    disabled={anyBusy}
+                    onClick={() =>
+                      void handleDirectChat(linkPreview.text || linkPreview.snippet || "", {
+                        kind: "link",
+                        title: linkPreview.title,
+                        source_url: linkPreview.url,
+                        source_publisher: linkPreview.publisher,
+                        source_published_on: linkPreview.published_on,
+                        sourceKey: "link_chat",
+                      })
+                    }
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/80 px-4 py-2 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+                  >
+                    {discoverBusy && loadingSourceId === "link_chat" ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        开聊中…
+                      </>
+                    ) : (
+                      <>
+                        <MessageSquare className="h-3.5 w-3.5" />
+                        直接开聊这篇
+                      </>
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={anyBusy}
@@ -1070,16 +1206,14 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                   <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-sky-700">
                     <span className="inline-flex items-center gap-1">
                       <Moon className="h-3.5 w-3.5" />
-                      今日 30 秒口语短文
+                      今晚开口
                     </span>
-                    {eveningScriptUnit.daily_summary?.evening_est_seconds ? (
-                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] ring-1 ring-sky-200">
-                        约 {eveningScriptUnit.daily_summary.evening_est_seconds} 秒
-                      </span>
-                    ) : null}
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] ring-1 ring-sky-200">
+                      先说后听
+                    </span>
                   </div>
                   <div className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900">
-                    {eveningScriptUnit.daily_summary?.evening_title_zh || eveningScriptUnit.title}
+                    {eveningScriptUnit.title}
                   </div>
                   <button
                     type="button"
@@ -1087,7 +1221,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                     onClick={() => onOpenEveningUnit(eveningScriptUnit.id)}
                     className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-sky-700 disabled:opacity-50"
                   >
-                    练今天的 30 秒短文
+                    进入今晚开口
                     <ArrowRight className="h-3.5 w-3.5" />
                   </button>
                 </div>

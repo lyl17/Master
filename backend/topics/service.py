@@ -17,9 +17,11 @@ from backend.topics import coach, daily_catalog, reading, scheduler
 from backend.topics.schemas import (
     AddUnknownWordsRequest,
     CreateDrillRequest,
+    CreatePersonalBlockRequest,
     CreateTopicRequest,
     CreateTransferRequest,
     CreateTurnRequest,
+    CustomEveningScriptRequest,
     DayPackRequest,
     DismissEventRequest,
     ExposureRequest,
@@ -45,6 +47,8 @@ from backend.topics.schemas import (
     ScaffoldRequest,
     SettleTopicRequest,
     SpeechRequest,
+    TonightSpeakEvaluateRequest,
+    TonightSpeakStartRequest,
     TranscribeDraftRequest,
     TransferAnswerRequest,
     TransferRevealHintRequest,
@@ -1163,7 +1167,8 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
             return resp
 
         reading_obj = snap.get("reading") or {}
-        reading_text = reading_obj.get("text") or ""
+        src_obj = snap.get("source") or {}
+        reading_text = reading_obj.get("text") or src_obj.get("raw_text") or src_obj.get("input") or ""
         daily_snap_q = snap.get("daily") or {}
         is_daily_mode = bool(body.daily_mode or daily_snap_q.get("entry") or (chat.get("daily_context") or {}).get("opening_id"))
         # For partial daytime contact, only pass exposed sentences to evening coach (§2 half-read table!)
@@ -1275,20 +1280,36 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
         else:
             turn_mode = "ask" if len(learner_turns_done) >= max(2, goal_val // 2) else "answer"
 
-    # Carry over 1-2 unused universal blocks from the previous coach turn for visual stability & spaced exposure
+    # V2.8.1 Unified daily recall & personal/universal favorite priority:
+    # 1) Always guarantee slot #1 for favorited unmastered universal OR personal spoken blocks!
+    # 2) Guarantee 1 slot (prepended, never truncated!) for a cross-topic `want_speak=1` vocab word!
     prev_unused_chunk_ids: list[str] = []
+    personal_favorite_blocks: list[dict[str, Any]] = []
     if is_daily_mode:
         all_learner_low = " ".join(
             str(t.get("edited") or t.get("raw") or "").lower()
             for t in turns
             if t.get("role") == "learner" and not t.get("excluded")
         )
+        personal_by_id = {p["id"]: p for p in topics_db.list_personal_spoken_blocks()}
+        for fav_id in topics_db.list_favorite_unmastered_block_ids(limit=6):
+            if fav_id in personal_by_id:
+                pb = personal_by_id[fav_id]
+                p_core = re.sub(r"\[[^\]]+\]|\.\.\.", "", pb.get("phrase") or "").strip().lower()
+                if p_core and p_core not in all_learner_low and len(personal_favorite_blocks) < 1:
+                    personal_favorite_blocks.append(pb)
+                continue
+            fav_blk = coach.UNIVERSAL_BLOCKS_BY_ID.get(fav_id)
+            if fav_blk and fav_blk["speak"].lower() not in all_learner_low:
+                prev_unused_chunk_ids.append(fav_id)
+                if len(prev_unused_chunk_ids) >= 1:
+                    break
         prev_coach_turns = [t for t in turns if t.get("role") == "coach"]
-        if prev_coach_turns:
+        if prev_coach_turns and len(prev_unused_chunk_ids) < 2:
             prev_chunks = ((prev_coach_turns[-1].get("scaffold") or {}).get("chunks") or [])
             for ch in prev_chunks:
                 cid = str(ch.get("id") or "").strip()
-                if not cid:
+                if not cid or cid in prev_unused_chunk_ids:
                     continue
                 speak_core = str(ch.get("speak") or "").strip().lower()
                 if speak_core and speak_core in all_learner_low:
@@ -1296,15 +1317,12 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
                 prev_unused_chunk_ids.append(cid)
                 if len(prev_unused_chunk_ids) >= 2:
                     break
-        # Cross-topic spaced exposure: blend up to 2 favorited unmastered spoken blocks!
-        if len(prev_unused_chunk_ids) < 2:
-            for fav_id in topics_db.list_favorite_unmastered_block_ids(limit=4):
-                if fav_id not in prev_unused_chunk_ids:
-                    fav_blk = coach.UNIVERSAL_BLOCKS_BY_ID.get(fav_id)
-                    if fav_blk and fav_blk["speak"].lower() not in all_learner_low:
-                        prev_unused_chunk_ids.append(fav_id)
-                        if len(prev_unused_chunk_ids) >= 2:
-                            break
+        # Prepend 1 cross-topic `want_speak=1` vocab word so it is NEVER truncated even if current article has 10+ words!
+        existing_w = {w["word"].lower() for w in article_unknown_words}
+        for wv in topics_db.list_want_speak_vocab_for_recall(exclude_unit_id=unit_id, limit=2):
+            if wv["word"].lower() not in existing_w:
+                article_unknown_words.insert(0, {"word": wv["word"], "zh": wv.get("zh") or ""})
+                break
 
     res = coach.generate_coach_question(
         topic_title=unit["title"],
@@ -1322,6 +1340,7 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
         possible_recitation=possible_recite,
         article_unknown_words=article_unknown_words,
         prev_unused_chunk_ids=prev_unused_chunk_ids,
+        personal_favorite_blocks=personal_favorite_blocks,
         level=str(reading_obj.get("level") or "B1+"),
     )
     if not res.get("ok"):
@@ -1776,10 +1795,15 @@ def create_learner_turn(
         eff_has_zh_help = bool(re.search(r"[\u4e00-\u9fff]", effective) and any(k in effective for k in ("怎么说", "英文", "翻译", "用英语")))
         help_requested = bool(body.help_requested or eff_has_zh_help)
 
-        # Match article unknown words (待学生词) used naturally in this learner turn (学以致用!)
+        # Match article unknown words + cross-topic `want_speak=1` vocab used naturally in this learner turn!
         used_vocab_words: list[dict[str, str]] = []
+        cross_topic_recalled_vids: list[str] = []
         vrows_t = conn.execute(
-            "SELECT id, word, word_key, zh FROM reading_vocab WHERE unit_id=? AND status='to_learn'",
+            """
+            SELECT id, word, word_key, zh, unit_id
+            FROM reading_vocab
+            WHERE status='to_learn' AND (unit_id=? OR want_speak=1)
+            """,
             (unit_id,),
         ).fetchall()
         eff_low = effective.lower()
@@ -1799,14 +1823,40 @@ def create_learner_turn(
             else:
                 matched_vocab = bool(re.search(rf"\b{re.escape(wk)}(?:s|es|ed|ing)?\b", eff_low))
             if matched_vocab:
-                used_vocab_words.append({"id": vr["id"], "word": vr["word"], "zh": vr["zh"]})
+                is_cross = str(vr["unit_id"] or "") != unit_id
+                used_vocab_words.append({"id": vr["id"], "word": vr["word"], "zh": vr["zh"], "cross_topic": is_cross})
+                if is_cross:
+                    cross_topic_recalled_vids.append(vr["id"])
+        if cross_topic_recalled_vids:
+            topics_db.record_cross_topic_vocab_recall_in_conn(conn, cross_topic_recalled_vids)
 
         turn_id = f"t_{uuid.uuid4().hex[:8]}"
         now_iso = topics_db.utc_now_iso()
         l_day = scheduler.local_day_for_tz(body.timezone)
-        used_block_ids = coach.match_spoken_blocks_in_text(effective)
+        personal_blocks = topics_db.list_personal_spoken_blocks()
+        used_block_ids = coach.match_spoken_blocks_in_text(effective, personal_blocks=personal_blocks)
         if used_block_ids:
-            topics_db.record_spoken_block_uses_in_conn(conn, used_block_ids, l_day)
+            revealed_set = set(body.revealed_block_ids or [])
+            is_voice_clean = bool(mode == "voice" and not asr_disputed)
+            all_stats = topics_db.get_all_spoken_block_stats()
+            for bid in used_block_ids:
+                st = all_stats.get(bid)
+                # Independent ONLY if user did NOT have full English revealed for this block this turn
+                # (either scaffold was hidden, OR block was in masked/intent_only/retired stage and NOT revealed!)
+                if bid in revealed_set:
+                    is_indep = False
+                elif not body.scaffold_visible:
+                    is_indep = True
+                else:
+                    is_indep = bool(st and st.get("hint_stage") in ("masked", "intent_only", "retired"))
+                topics_db.record_spoken_block_uses_in_conn(
+                    conn,
+                    [bid],
+                    l_day,
+                    unit_id=unit_id,
+                    independent=is_indep,
+                    is_voice=is_voice_clean,
+                )
         parent_mode = coach_turns[-1].get("turn_mode", "answer") if coach_turns else "answer"
         learner_turn = {
             "id": turn_id,
@@ -4901,9 +4951,15 @@ def patch_reading_vocab(vocab_id: str, body: PatchVocabRequest) -> dict[str, Any
         if not row:
             raise_topic_error(404, "VOCAB_NOT_FOUND", "生词记录不存在。")
         now_iso = topics_db.utc_now_iso()
+        next_status = body.status if body.status is not None else row["status"]
+        next_want_speak = (
+            (1 if body.want_speak else 0)
+            if body.want_speak is not None
+            else int(row["want_speak"] or 0)
+        )
         conn.execute(
-            "UPDATE reading_vocab SET status=?, updated_at=? WHERE id=?",
-            (body.status, now_iso, vocab_id),
+            "UPDATE reading_vocab SET status=?, want_speak=?, updated_at=? WHERE id=?",
+            (next_status, next_want_speak, now_iso, vocab_id),
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM reading_vocab WHERE id=?", (vocab_id,)).fetchone()
@@ -4957,9 +5013,21 @@ def generate_unit_turn_scaffold(unit_id: str, body: ScaffoldRequest) -> dict[str
             for pv in (((snap.get("daily") or {}).get("pack") or {}).get("vocab") or [])[:8]:
                 if pv.get("word"):
                     art_words.append({"word": str(pv["word"]), "zh": str(pv.get("zh") or "")})
+        existing_aw = {w["word"].lower() for w in art_words}
+        for wv in topics_db.list_want_speak_vocab_for_recall(exclude_unit_id=unit_id, limit=2):
+            if wv["word"].lower() not in existing_aw:
+                art_words.insert(0, {"word": wv["word"], "zh": wv.get("zh") or ""})
+                break
+
+        personal_by_id = {p["id"]: p for p in topics_db.list_personal_spoken_blocks()}
+        personal_favs: list[dict[str, Any]] = []
+        for fav_id in topics_db.list_favorite_unmastered_block_ids(limit=6):
+            if fav_id in personal_by_id and len(personal_favs) < 1:
+                personal_favs.append(personal_by_id[fav_id])
 
         reading_obj = snap.get("reading") or {}
-        reading_excerpt = str(reading_obj.get("text") or "")[:650]
+        src_obj = snap.get("source") or {}
+        reading_excerpt = str(reading_obj.get("text") or src_obj.get("raw_text") or src_obj.get("input") or "")[:650]
         scene_zh = str(target_turn.get("scene_zh") or (coach_turns[0].get("scene_zh") if coach_turns else "") or "")
         coach_line = str(target_turn.get("text") or "")
         level = str(reading_obj.get("level") or "B1+")
@@ -4980,6 +5048,7 @@ def generate_unit_turn_scaffold(unit_id: str, body: ScaffoldRequest) -> dict[str
         article_unknown_words=art_words,
         reading_excerpt=reading_excerpt,
         settings=settings,
+        personal_favorite_blocks=personal_favs,
     )
     if not res.get("ok"):
         raise_topic_error(502, "LLM_INVALID_OUTPUT", "语块参考生成失败，请重试。", retryable=True, unit_id=unit_id)
@@ -5453,8 +5522,15 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
 
         chat_turns = (snap.get("chat") or {}).get("turns") or []
         active_learner_turns = [t for t in chat_turns if t.get("role") == "learner" and not t.get("excluded")]
-        if not active_learner_turns and not (snap.get("reading") or {}).get("text"):
-            raise_topic_error(422, "NO_LEARNER_TURNS", "请先阅读或聊几句，再生成晚间口语短文。", unit_id=unit_id)
+        src_obj_ev = snap.get("source") or {}
+        has_context = bool(
+            active_learner_turns
+            or (snap.get("reading") or {}).get("text")
+            or src_obj_ev.get("raw_text")
+            or src_obj_ev.get("input")
+        )
+        if not has_context:
+            raise_topic_error(422, "NO_LEARNER_TURNS", "请先提供文章/上下文或聊几句，再生成晚间口语短文。", unit_id=unit_id)
 
         if prac.get("evening_script") and not body.force:
             return {
@@ -5476,10 +5552,29 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
                 if cand:
                     mastered_sents.append(cand)
 
-        # P1-03 fix: prioritize latest learner turns (up to 6) + keep original text when micro_polish truncated!
+        # V2.8.1 P0-1 fix: Prioritize tonight_speak real opinions & fixes FIRST, then daytime chat!
         reading_obj = snap.get("reading") or {}
-        reading_excerpt = str(reading_obj.get("summary_zh") or reading_obj.get("text") or "")[:650]
+        src_obj_ex = snap.get("source") or {}
+        reading_excerpt = str(
+            reading_obj.get("summary_zh")
+            or reading_obj.get("text")
+            or src_obj_ex.get("raw_text")
+            or src_obj_ex.get("input")
+            or ""
+        )[:650]
         learner_chat_points: list[str] = []
+        ts_obj = prac.get("tonight_speak") or {}
+        for phase_key in ("initial_attempt", "followup_attempt", "reaction_attempt"):
+            att = ts_obj.get(phase_key)
+            if not isinstance(att, dict):
+                continue
+            att_txt = str(att.get("text") or "").strip()
+            fb = att.get("feedback") or {}
+            if att_txt:
+                if fb.get("has_fix") and fb.get("fixed_span"):
+                    learner_chat_points.append(f"{att_txt} (corrected phrasing: {fb['fixed_span']})")
+                else:
+                    learner_chat_points.append(att_txt)
         for t in active_learner_turns[-6:]:
             orig = str(t.get("edited") or t.get("raw") or t.get("text") or "").strip()
             pol = (t.get("micro_polish") or {}).get("minimal_fix") or ""
@@ -5555,32 +5650,155 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
     }
 
 
+def set_custom_evening_script(unit_id: str, body: CustomEveningScriptRequest) -> dict[str, Any]:
+    """
+    Save learner's own pasted 30-second spoken English text (e.g. from Gemini HTML) directly as this unit's
+    evening speaking script — 0ms local split, zero LLM call, immediately ready for ElevenLabs word-sync & Studio drill!
+    """
+    raw = re.sub(r"\r\n?", "\n", (body.text or "").strip())
+    # Split cleanly by newlines first, then by sentence-ending punctuation
+    chunks: list[str] = []
+    for para in raw.split("\n"):
+        p = re.sub(r"\s+", " ", para).strip()
+        if not p:
+            continue
+        parts = re.split(r"(?<=[.!?])\s+", p)
+        for pt in parts:
+            s = pt.strip()
+            if s:
+                chunks.append(s)
+
+    if not chunks:
+        raise_topic_error(422, "EMPTY_CUSTOM_SCRIPT", "请粘贴有效的英文口语短文。", unit_id=unit_id)
+
+    full_text = " ".join(chunks).strip()
+    if len(full_text) > 700:
+        raise_topic_error(
+            422,
+            "CUSTOM_SCRIPT_TOO_LONG",
+            f"粘贴文本过长（当前 {len(full_text)} 字符），请精简到 700 字符以内（约 30–45 秒）以便合成与逐词精修。",
+            unit_id=unit_id,
+        )
+    wc = coach.count_english_words(full_text)
+    if wc < 5:
+        raise_topic_error(422, "CUSTOM_SCRIPT_TOO_SHORT", "请粘贴至少 5 个英文词的口语文本。", unit_id=unit_id)
+
+    sents = [
+        {"id": f"es_{idx}", "en": s, "zh": "", "highlight": ""}
+        for idx, s in enumerate(chunks[:10], start=1)
+    ]
+    est_sec = max(8, int(round(wc / 2.5)))
+    script_obj = {
+        "schema_v": 2,
+        "source": "custom",
+        "title_zh": (body.title_zh or "我导入的 30 秒口语文本").strip()[:60],
+        "context_zh": "由你直接粘贴导入，支持 ElevenLabs 逐词同步播放、遮字复述与逐句美音精修。",
+        "used_phrases": [],
+        "sentences": sents,
+        "full_text": full_text,
+        "word_count": wc,
+        "est_seconds": est_sec,
+        "generated_at": topics_db.utc_now_iso(),
+    }
+
+    conn = storage.get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        fresh = topics_db.get_unit_in_conn(conn, unit_id)
+        if not fresh:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        fsnap = json.loads(json.dumps(fresh["snapshot"]))
+        fprac = fsnap.get("practice") or {}
+        if body.pack_id and fprac.get("pack_id") and fprac.get("pack_id") != body.pack_id:
+            raise_topic_error(409, "STALE_PRACTICE_PACK", "练习包已重置，请重新粘贴保存。", unit_id=unit_id)
+        if not fprac.get("pack_id"):
+            fprac["pack_id"] = f"pk_{uuid.uuid4().hex[:8]}"
+            fprac["pack_version"] = 1
+            fprac.setdefault("schema_v", 2)
+            fprac.setdefault("targets", [])
+            fprac.setdefault("stage1_items", [])
+            fprac.setdefault("stage2_items", [])
+        fprac["evening_script"] = script_obj
+        fprac["pack_version"] = int(fprac.get("pack_version") or 1) + 1
+        fsnap["practice"] = fprac
+        topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
+        conn.commit()
+        updated_unit = topics_db.get_unit_in_conn(conn, unit_id)
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "evening_script": script_obj,
+        "practice": fprac,
+        "unit": sanitize_unit_for_client(updated_unit),
+    }
+
+
 def list_spoken_blocks() -> dict[str, Any]:
-    """Return all curated universal spoken blocks grouped by intent with real user proficiency & favorite status."""
+    """Return all curated + personal spoken blocks grouped by intent with V2.8 credible proficiency & hint stage."""
     stats_map = topics_db.get_all_spoken_block_stats()
+    personal_rows = topics_db.list_personal_spoken_blocks()
     items: list[dict[str, Any]] = []
     favorites_cnt = 0
     practiced_cnt = 0
+    voice_practiced_cnt = 0
     mastered_cnt = 0
 
-    for blk in coach.UNIVERSAL_SPOKEN_BLOCKS:
-        bid = blk["id"]
-        st = stats_map.get(bid) or {
-            "is_favorite": False,
-            "used_count": 0,
-            "distinct_days": 0,
-            "mastery_score": 0,
-            "mastery_level": "new",
-            "mastery_label_zh": "未用过",
-            "last_used_at": None,
-        }
+    default_st = {
+        "is_favorite": False,
+        "used_count": 0,
+        "assisted_count": 0,
+        "independent_count": 0,
+        "distinct_days": 0,
+        "voice_days": 0,
+        "independent_topics": 0,
+        "voice_topics": 0,
+        "mastery_score": 0,
+        "mastery_level": "new",
+        "mastery_label_zh": "未用过",
+        "hint_stage": "full",
+        "last_used_at": None,
+    }
+
+    for pb in personal_rows:
+        bid = pb["id"]
+        st = stats_map.get(bid) or {**default_st, "is_favorite": True}
         if st["is_favorite"]:
             favorites_cnt += 1
         if st["used_count"] > 0:
             practiced_cnt += 1
+        if int(st.get("voice_days") or 0) > 0:
+            voice_practiced_cnt += 1
         if st["mastery_level"] == "mastered":
             mastered_cnt += 1
-        items.append({**blk, **st})
+        items.append(
+            {
+                "id": bid,
+                "move": pb.get("move") or "custom",
+                "tag_zh": pb.get("source_note") or "我的常用",
+                "phrase": pb["phrase"],
+                "speak": re.sub(r"\[[^\]]+\]|\.\.\.", "", pb["phrase"]).strip() or pb["phrase"],
+                "meaning_zh": pb.get("meaning_zh") or "个人收藏表达",
+                "tip_zh": pb.get("source_note") or "来自你的真实练习",
+                "example_en": pb.get("example_en") or "",
+                "is_personal": True,
+                **st,
+            }
+        )
+
+    for blk in coach.UNIVERSAL_SPOKEN_BLOCKS:
+        bid = blk["id"]
+        st = stats_map.get(bid) or dict(default_st)
+        if st["is_favorite"]:
+            favorites_cnt += 1
+        if st["used_count"] > 0:
+            practiced_cnt += 1
+        if int(st.get("voice_days") or 0) > 0:
+            voice_practiced_cnt += 1
+        if st["mastery_level"] == "mastered":
+            mastered_cnt += 1
+        items.append({**blk, "is_personal": False, **st})
 
     return {
         "ok": True,
@@ -5590,13 +5808,252 @@ def list_spoken_blocks() -> dict[str, Any]:
             "total": len(items),
             "favorites": favorites_cnt,
             "practiced": practiced_cnt,
+            "voice_practiced": voice_practiced_cnt,
             "mastered": mastered_cnt,
         },
     }
 
 
 def toggle_spoken_block_favorite(block_id: str) -> dict[str, Any]:
-    if block_id not in coach.UNIVERSAL_BLOCKS_BY_ID:
+    personal_ids = {p["id"] for p in topics_db.list_personal_spoken_blocks()}
+    if block_id not in coach.UNIVERSAL_BLOCKS_BY_ID and block_id not in personal_ids:
         raise_topic_error(404, "BLOCK_NOT_FOUND", "未找到该口语句式。")
     res = topics_db.toggle_spoken_block_favorite(block_id)
     return {"ok": True, **res}
+
+
+def create_personal_spoken_block(body: CreatePersonalBlockRequest) -> dict[str, Any]:
+    created = topics_db.create_personal_spoken_block(
+        phrase=body.phrase,
+        meaning_zh=body.meaning_zh,
+        example_en=body.example_en,
+        source_note=body.source_note,
+        move=body.move,
+    )
+    return {"ok": True, "item": created}
+
+
+def delete_personal_spoken_block(block_id: str) -> dict[str, Any]:
+    deleted = topics_db.delete_personal_spoken_block(block_id)
+    if not deleted:
+        raise_topic_error(404, "BLOCK_NOT_FOUND", "未找到该个人句式。")
+    return {"ok": True, "deleted": True}
+
+
+def start_tonight_speak(unit_id: str, body: TonightSpeakStartRequest) -> dict[str, Any]:
+    """V2.8 ④「今晚开口」: Start an unprompted speaking prompt (works even if user only read and didn't chat!)."""
+    unit = topics_db.get_unit(unit_id)
+    if not unit:
+        raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+    snap = unit["snapshot"]
+    prac = snap.get("practice") or {}
+    existing = prac.get("tonight_speak")
+    if existing and existing.get("prompt_zh") and not body.force:
+        return {"ok": True, "cached": True, "tonight_speak": existing, "unit": sanitize_unit_for_client(unit)}
+
+    settings = storage.get_all_settings()
+    require_external_consent(settings, "llm", unit_id=unit_id, revision=unit["revision"])
+
+    reading_obj = snap.get("reading") or {}
+    reading_excerpt = reading_obj.get("text") or (snap.get("source") or {}).get("raw_text") or unit["title"]
+    level = str(reading_obj.get("level") or "B1+")
+    learner_turns = [
+        t for t in ((snap.get("chat") or {}).get("turns") or [])
+        if t.get("role") == "learner" and not t.get("excluded")
+    ]
+    chat_points = [str(t.get("edited") or t.get("raw") or "").strip() for t in learner_turns[-6:] if str(t.get("edited") or t.get("raw") or "").strip()]
+    target_phrases = [str(t.get("correct_form") or "").strip() for t in (prac.get("targets") or [])[:4] if t.get("correct_form")]
+
+    res = coach.generate_tonight_speak_session(
+        topic_title=unit["title"],
+        reading_excerpt=reading_excerpt,
+        learner_chat_points=chat_points,
+        target_phrases=target_phrases,
+        level=level,
+        settings=settings,
+    )
+    if not res.get("ok"):
+        raise_topic_error(502, "LLM_INVALID_OUTPUT", res.get("message") or "生成今晚开口题目失败。", retryable=True, unit_id=unit_id)
+
+    ts_obj = dict(res["data"])
+    ts_obj["id"] = f"ts_{uuid.uuid4().hex[:8]}"
+    ts_obj["created_at"] = topics_db.utc_now_iso()
+    ts_obj["initial_attempt"] = None
+    ts_obj["followup_attempt"] = None
+    ts_obj["reaction_attempt"] = None
+
+    conn = storage.get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        fresh = topics_db.get_unit_in_conn(conn, unit_id)
+        if not fresh:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        fsnap = json.loads(json.dumps(fresh["snapshot"]))
+        fprac = fsnap.get("practice") or {
+            "schema_v": 2,
+            "pack_id": f"pk_{uuid.uuid4().hex[:8]}",
+            "pack_version": 1,
+            "targets": [],
+            "stage1_items": [],
+            "stage2_items": [],
+        }
+        # V2.8.1 P0-4 fix: preserve previous tonight_speak history (first + latest up to 5) before replacing!
+        prev_ts = fprac.get("tonight_speak")
+        if isinstance(prev_ts, dict) and prev_ts.get("initial_attempt"):
+            hist = list(fprac.get("tonight_history") or [])
+            hist.append(prev_ts)
+            if len(hist) > 5:
+                hist = [hist[0]] + hist[-4:]
+            fprac["tonight_history"] = hist
+        fprac["tonight_speak"] = ts_obj
+        fsnap["practice"] = fprac
+        topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
+        conn.commit()
+        updated = topics_db.get_unit_in_conn(conn, unit_id)
+    finally:
+        conn.close()
+
+    return {"ok": True, "cached": False, "tonight_speak": ts_obj, "unit": sanitize_unit_for_client(updated)}
+
+
+def evaluate_tonight_speak(unit_id: str, body: TonightSpeakEvaluateRequest) -> dict[str, Any]:
+    """
+    V2.8.1 ④「今晚开口」:
+    - Enforces `session_id` check inside BEGIN IMMEDIATE so stale async answers NEVER pollute new prompt or stats (P0-4)
+    - Excludes blocks overlapping `feedback.original_span` from proficiency credit (P0-2)
+    - Counts as independent ONLY when `help_level < 3 and not saw_demo` (P0-2)
+    - Records verified tonight mistakes into long-term `weakness_patterns` / `weakness_events` (P1-1)
+    - Supports optional 3rd step `phase='reaction'` after partner replies to user's followup question (P1-2)
+    """
+    unit = topics_db.get_unit(unit_id)
+    if not unit:
+        raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+    snap = unit["snapshot"]
+    prac = snap.get("practice") or {}
+    ts_obj = prac.get("tonight_speak")
+    if not ts_obj:
+        raise_topic_error(409, "TONIGHT_NOT_STARTED", "请先开始今晚开口练习。", unit_id=unit_id)
+    if body.session_id and ts_obj.get("id") != body.session_id:
+        raise_topic_error(409, "STALE_TONIGHT_SESSION", "今晚开口题目已切换，旧回答已忽略。", unit_id=unit_id)
+
+    settings = storage.get_all_settings()
+    require_external_consent(settings, "llm", unit_id=unit_id, revision=unit["revision"])
+
+    level = str((snap.get("reading") or {}).get("level") or "B1+")
+    if body.phase == "reaction":
+        prev_reply = ((ts_obj.get("followup_attempt") or {}).get("feedback") or {}).get("partner_reply_en") or ts_obj.get("twist_en", "")
+        prompt_ctx = f"Partner just replied: {prev_reply}"
+    elif body.phase == "followup":
+        prompt_ctx = ts_obj.get("twist_en", "")
+    else:
+        prompt_ctx = ts_obj.get("prompt_zh", "")
+
+    res = coach.evaluate_tonight_speak_response(
+        phase=body.phase,
+        prompt_context=prompt_ctx,
+        learner_text=body.text.strip(),
+        level=level,
+        settings=settings,
+    )
+    if not res.get("ok"):
+        raise_topic_error(502, "LLM_INVALID_OUTPUT", res.get("message") or "评估失败，请重试。", retryable=True, unit_id=unit_id)
+
+    ev_data = dict(res["data"])
+    l_day = scheduler.local_day_for_tz(body.timezone)
+    personal_blocks = topics_db.list_personal_spoken_blocks()
+    error_spans = [ev_data["original_span"]] if (ev_data.get("has_fix") and ev_data.get("original_span")) else []
+    used_block_ids = coach.match_spoken_blocks_in_text(
+        body.text.strip(),
+        personal_blocks=personal_blocks,
+        exclude_error_spans=error_spans,
+    )
+    # Independent ONLY if user did NOT open English starter AND did NOT peek at the demo model!
+    is_indep = bool(body.help_level < 3 and not body.saw_demo)
+
+    attempt_rec = {
+        "text": body.text.strip(),
+        "used_voice": bool(body.used_voice),
+        "help_level": int(body.help_level),
+        "saw_demo": bool(body.saw_demo),
+        "used_block_ids": used_block_ids,
+        "feedback": ev_data,
+        "created_at": topics_db.utc_now_iso(),
+    }
+
+    conn = storage.get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        fresh = topics_db.get_unit_in_conn(conn, unit_id)
+        if not fresh:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        fsnap = json.loads(json.dumps(fresh["snapshot"]))
+        fprac = fsnap.get("practice") or {}
+        fts = fprac.get("tonight_speak") or {}
+        # Re-verify session_id inside lock BEFORE recording any stats or overwriting!
+        if not fts or (body.session_id and fts.get("id") != body.session_id):
+            raise_topic_error(409, "STALE_TONIGHT_SESSION", "今晚开口题目已切换，旧回答未写入。", unit_id=unit_id)
+
+        if used_block_ids:
+            topics_db.record_spoken_block_uses_in_conn(
+                conn,
+                used_block_ids,
+                l_day,
+                unit_id=unit_id,
+                independent=is_indep,
+                is_voice=bool(body.used_voice),
+            )
+
+        # P1-1: Record cross-topic `want_speak=1` vocab used in tonight's speech too!
+        eff_low = body.text.strip().lower()
+        recalled_vids: list[str] = []
+        ws_rows = conn.execute(
+            "SELECT id, word_key FROM reading_vocab WHERE status='to_learn' AND want_speak=1 AND unit_id!=?",
+            (unit_id,),
+        ).fetchall()
+        for vr in ws_rows:
+            wk = str(vr["word_key"] or "").strip()
+            if wk and re.search(rf"\b{re.escape(wk)}(?:s|es|ed|ing)?\b", eff_low):
+                recalled_vids.append(vr["id"])
+        if recalled_vids:
+            topics_db.record_cross_topic_vocab_recall_in_conn(conn, recalled_vids)
+
+        # P1-1: Record verified tonight speaking mistake into long-term weakness_patterns so tomorrow's chat retries it!
+        if ev_data.get("has_fix") and ev_data.get("original_span") and ev_data.get("fixed_span"):
+            orig_span = ev_data["original_span"].strip()
+            fixed_span = ev_data["fixed_span"].strip()
+            if orig_span.lower() != fixed_span.lower():
+                pkey = re.sub(r"[^a-z0-9]+", "_", fixed_span.lower()).strip("_")[:48] or "tonight_fix"
+                scheduler.record_weakness_error_in_conn(
+                    conn,
+                    unit_id=unit_id,
+                    category="collocation",
+                    pattern_key=f"tonight_{pkey}",
+                    label_zh=(ev_data.get("reason_zh") or f"{orig_span} → {fixed_span}")[:80],
+                    quote=orig_span,
+                    fix=fixed_span,
+                    local_day=l_day,
+                    source_ref=f"tonight:{fts['id']}:{body.phase}",
+                    evidence_suffix=f"ts_{fts['id']}_{body.phase}",
+                )
+
+        if body.phase == "reaction":
+            fts["reaction_attempt"] = attempt_rec
+        elif body.phase == "followup":
+            fts["followup_attempt"] = attempt_rec
+        else:
+            fts["initial_attempt"] = attempt_rec
+        fprac["tonight_speak"] = fts
+        fsnap["practice"] = fprac
+        topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
+        conn.commit()
+        updated = topics_db.get_unit_in_conn(conn, unit_id)
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "phase": body.phase,
+        "attempt": attempt_rec,
+        "tonight_speak": fts,
+        "unit": sanitize_unit_for_client(updated),
+    }

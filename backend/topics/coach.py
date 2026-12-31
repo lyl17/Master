@@ -1333,52 +1333,145 @@ _UNIVERSAL_CATALOG_LINES: str = "\n".join(
 )
 
 
-def match_spoken_blocks_in_text(text: str) -> list[str]:
-    """Detect which UNIVERSAL_SPOKEN_BLOCKS the learner genuinely used in their English text."""
-    low = re.sub(r"\s+", " ", (text or "").lower().replace("’", "'")).strip()
-    if len(low) < 4:
+def match_spoken_blocks_in_text(
+    text: str,
+    personal_blocks: list[dict[str, Any]] | None = None,
+    exclude_error_spans: list[str] | None = None,
+) -> list[str]:
+    """
+    V2.8.1: Detect which UNIVERSAL_SPOKEN_BLOCKS (and optional personal blocks) the learner genuinely used
+    in a COMPLETE, accurate English utterance:
+    - Accepts natural short spoken sentences like "How does it work?" / "It depends on the price." / "What about cash?"
+    - Rejects dangling incomplete fragments ("It depends on.", "My worry is that.")
+    - Rejects obvious malformed collocations ("depends on to ...", "depends of ...")
+    - Skips any block overlapping `exclude_error_spans` reported by an evaluator!
+    """
+    raw = (text or "").strip()
+    low = re.sub(r"\s+", " ", raw.lower().replace("’", "'")).strip()
+    # Punctuation-normalized copy for phrase matching (so "Good point, and ..." matches "good point and")
+    low_clean = re.sub(r"\s+", " ", re.sub(r"[,.;:!?]+", " ", low)).strip()
+    words_in_text = re.findall(r"[a-z]+(?:'[a-z]+)?", low_clean)
+    if len(words_in_text) < 3:
         return []
+    # Reject dangling incomplete endings like "It depends on." / "My worry is that." (but allow pronoun "for that." / "do that.")
+    if re.search(r"\b(?:on|to|if|whether|but|and|for|of|with|because|as|in)\s*[.!?]*$", low):
+        return []
+    if re.search(r"\b(?:is|was|worry is|reason is|problem is|sure|think|believe)\s+that\s*[.!?]*$", low):
+        return []
+
+    err_low_list = [
+        re.sub(r"\s+", " ", str(es or "").lower().replace("’", "'")).strip()
+        for es in (exclude_error_spans or [])
+        if str(es or "").strip()
+    ]
+
+    def _overlaps_error(anchor_str: str) -> bool:
+        if not err_low_list or not anchor_str:
+            return False
+        a_toks = [t for t in re.findall(r"[a-z']+", anchor_str) if len(t) >= 3]
+        for es in err_low_list:
+            if anchor_str in es or es in anchor_str:
+                return True
+            if a_toks and sum(1 for t in a_toks if re.search(rf"\b{re.escape(t)}\b", es)) >= min(2, len(a_toks)):
+                return True
+        return False
+
     matched: list[str] = []
     for blk in UNIVERSAL_SPOKEN_BLOCKS:
         bid = blk["id"]
-        # Build clean anchor phrases from `speak` and `phrase`
         raw_anchor = (blk.get("speak") or blk.get("phrase") or "").lower().replace("’", "'")
         raw_anchor = re.sub(r"\[[^\]]+\]", "", raw_anchor).replace("...", " ").replace("?", " ")
         raw_anchor = re.sub(r"[,.;:!]+", " ", raw_anchor)
         anchor = re.sub(r"\s+", " ", raw_anchor).strip()
+        anchor_wc = len(re.findall(r"[a-z]+(?:'[a-z]+)?", anchor))
 
         hit = False
+        err_key = anchor
+        min_wc = max(3, anchor_wc + 1)
+
         if bid == "how_long_much":
-            hit = bool(re.search(r"\bhow\s+(?:long|much)\s+(?:would|does|did|will|is|are)\b", low))
+            hit = bool(re.search(r"\bhow\s+(?:long|much)\s+(?:would|does|did|will|is|are|can)\b", low))
+            err_key = "how long"
+            min_wc = 4
         elif bid == "how_does_work":
-            hit = bool(re.search(r"\bhow\s+(?:does|do|did)\b.{1,36}\bwork\b", low))
+            hit = bool(re.search(r"\bhow\s+(?:does|do|did)\s+[a-z][a-z0-9\s'-]{0,36}\bwork\b", low))
+            err_key = "how does work"
+            min_wc = 4
         elif bid == "instead_of":
-            hit = bool(re.search(r"\binstead of\b", low))
+            hit = bool(re.search(r"\binstead of\s+[a-z]", low))
+            err_key = "instead of"
+            min_wc = 4
         elif bid == "boils_down_to":
-            hit = bool(re.search(r"\bboils?\s+down\s+to\b", low))
+            hit = bool(re.search(r"\bboils?\s+down\s+to\s+[a-z]", low))
+            err_key = "boils down to"
+            min_wc = 4
         elif bid == "plus_add":
             hit = bool(re.search(r"(?:^|[.!?]\s*)plus\b", low))
+            err_key = "plus"
+            min_wc = 4
         elif bid == "makes_sense_but":
             hit = bool(re.search(r"\bmakes?\s+sense\b", low))
+            err_key = "makes sense"
+            min_wc = 4
         elif bid == "i_get_that_but":
             hit = bool(re.search(r"\bi\s+get\s+that\b", low))
+            err_key = "i get that"
+            min_wc = 4
         elif bid == "not_sure_if":
-            hit = bool(re.search(r"\bnot\s+sure\s+(?:if|whether)\b", low))
+            hit = bool(re.search(r"\bnot\s+sure\s+(?:if|whether)\s+[a-z]", low))
+            err_key = "not sure if"
+            min_wc = 5
         elif bid == "depends_on":
-            hit = bool(re.search(r"\bdepends?\s+on\b", low))
+            # Reject obvious malformed preposition stacking like "depends on to ..." or "depends on of ..."
+            if re.search(r"\bdepends?\s+on\s+(?:to|of|for|in|at)\b", low):
+                hit = False
+            else:
+                hit = bool(re.search(r"\bdepends?\s+on\s+[a-z]", low))
+            err_key = "depends on"
+            min_wc = 4
         elif bid == "reason_is":
-            hit = bool(re.search(r"\bthe\s+reason\s+is\b", low))
+            hit = bool(re.search(r"\bthe\s+reason\s+is\s+[a-z]", low))
+            err_key = "the reason is"
+            min_wc = 5
         elif bid == "for_me_main":
-            hit = bool(re.search(r"\bthe\s+main\s+thing\s+is\b", low))
+            hit = bool(re.search(r"\bthe\s+main\s+thing\s+is\s+[a-z]", low))
+            err_key = "the main thing is"
+            min_wc = 5
         elif bid == "my_worry_is":
-            hit = bool(re.search(r"\bmy\s+worry\s+is\b", low))
+            hit = bool(re.search(r"\bmy\s+worry\s+is\s+[a-z]", low))
+            err_key = "my worry is"
+            min_wc = 5
         elif bid == "only_problem":
-            hit = bool(re.search(r"\bthe\s+only\s+problem\s+is\b", low))
+            hit = bool(re.search(r"\bthe\s+only\s+problem\s+is\s+[a-z]", low))
+            err_key = "the only problem is"
+            min_wc = 5
+        elif bid == "just_in_case":
+            hit = bool(re.search(r"\bjust in case\b", low))
+            err_key = "just in case"
+            min_wc = 4
+        elif bid == "what_about":
+            hit = bool(re.search(r"\bwhat about\s+[a-z]", low))
+            err_key = "what about"
+            min_wc = 3
+        elif bid == "why_not":
+            hit = bool(re.search(r"\bwhy not\s+[a-z]", low))
+            err_key = "why not"
+            min_wc = 3
         elif anchor:
-            hit = bool(re.search(rf"\b{re.escape(anchor)}\b", low))
+            hit = bool(re.search(rf"\b{re.escape(anchor)}\b", low_clean))
 
-        if hit:
+        if hit and len(words_in_text) >= min_wc and not _overlaps_error(err_key):
             matched.append(bid)
+
+    for pb in personal_blocks or []:
+        pbid = str(pb.get("id") or "").strip()
+        p_raw = str(pb.get("phrase") or "").lower().replace("’", "'")
+        p_core = re.sub(r"\[[^\]]+\]", "", p_raw).replace("...", " ").replace("?", " ")
+        p_core = re.sub(r"[,.;:!]+", " ", p_core)
+        p_anchor = re.sub(r"\s+", " ", p_core).strip()
+        if pbid and len(p_anchor) >= 6 and re.search(rf"\b{re.escape(p_anchor)}\b", low_clean) and not _overlaps_error(p_anchor):
+            matched.append(pbid)
+
     return matched
 _DEFAULT_FALLBACK_BLOCK_IDS: tuple[str, ...] = (
     "makes_sense_but",
@@ -1411,6 +1504,7 @@ def generate_turn_scaffold(
     reading_excerpt: str,
     settings: dict[str, str],
     prev_unused_chunk_ids: list[str] | None = None,
+    personal_favorite_blocks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Generate the upgraded 2-part pure-reference RPG toolbox for an opening coach turn (Turn 0):
@@ -1461,7 +1555,12 @@ Return ONLY this JSON object:
 }}"""
 
     def _validate(d: dict[str, Any] | None) -> tuple[bool, str]:
-        sc = _sanitize_turn_scaffold(d, article_unknown_words, carry_over_ids=carry_ids)
+        sc = _sanitize_turn_scaffold(
+            d,
+            article_unknown_words,
+            carry_over_ids=carry_ids,
+            personal_favorite_blocks=personal_favorite_blocks,
+        )
         if not sc or (len(sc["chunks"]) < 2 and len(sc["words"]) < 3):
             return False, "语块或词库数量不足"
         d.clear()
@@ -2011,6 +2110,7 @@ def _sanitize_turn_scaffold(
     raw: Any,
     article_unknown_words: list[dict[str, str]] | None = None,
     carry_over_ids: list[str] | None = None,
+    personal_favorite_blocks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """
     Validate & normalize the 2-part pure-reference turn scaffold:
@@ -2026,6 +2126,27 @@ def _sanitize_turn_scaffold(
     chunks_out: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_p: set[str] = set()
+
+    # V2.8.1: Guarantee slot #1 for user's favorited personal spoken blocks (e.g. "I would hold off on ...")
+    for pb in (personal_favorite_blocks or [])[:1]:
+        pbid = str(pb.get("id") or "").strip()
+        p_phrase = str(pb.get("phrase") or "").strip()
+        if pbid and p_phrase and pbid not in seen_ids:
+            seen_ids.add(pbid)
+            seen_p.add(p_phrase.lower())
+            chunks_out.append(
+                {
+                    "id": pbid,
+                    "move": pb.get("move") or "custom",
+                    "tag_zh": pb.get("source_note") or "我的常用",
+                    "phrase": p_phrase,
+                    "speak": re.sub(r"\[[^\]]+\]|\.\.\.", "", p_phrase).strip() or p_phrase,
+                    "meaning_zh": str(pb.get("meaning_zh") or "个人收藏表达")[:48],
+                    "tip_zh": str(pb.get("source_note") or "你收藏的常用说法")[:48],
+                    "example_en": str(pb.get("example_en") or "")[:120],
+                    "carry_over": True,
+                }
+            )
 
     # 1. Preferred v2 path: curated universal block IDs
     raw_cids = raw.get("chunk_ids")
@@ -2174,6 +2295,7 @@ def generate_coach_question(
     possible_recitation: bool = False,
     article_unknown_words: list[dict[str, str]] | None = None,
     prev_unused_chunk_ids: list[str] | None = None,
+    personal_favorite_blocks: list[dict[str, Any]] | None = None,
     level: str = "B1+",
 ) -> dict[str, Any]:
     """
@@ -2415,6 +2537,7 @@ Return ONLY this JSON object:
                     d.get("scaffold"),
                     article_unknown_words,
                     carry_over_ids=[cid for cid in (prev_unused_chunk_ids or []) if cid in UNIVERSAL_BLOCKS_BY_ID][:2],
+                    personal_favorite_blocks=personal_favorite_blocks,
                 )
             )
             return True, ""
@@ -3608,8 +3731,9 @@ def generate_targeted_practice_pack(
         )
     art_words = [w["word"] for w in (article_unknown_words or [])[:8] if w.get("word")]
     n_turns = len(turn_summaries)
-    target_cap = min(10, max(4, n_turns))
-    s1_desired = min(14, max(6, min(target_cap, 7) * 2))
+    # V2.8: Keep default daytime pack light & focused (top 2-4 highest-value mistakes, 3-6 Stage-1 drills); user can always click '+3 专练' for more!
+    target_cap = min(5, max(2, n_turns))
+    s1_desired = min(6, max(3, min(target_cap, 3) * 2))
     s2_desired = min(8, max(3, target_cap))
 
     sys_inst = (
@@ -4009,23 +4133,18 @@ def generate_evening_speaking_script(
     word_tier = _simple_word_tier_rule(level)
 
     sys_inst = (
-        "You are an American English speaking coach turning today's reading, conversation, and practiced collocations "
-        "into ONE natural, first-person 25-30 second spoken mini-talk (5-6 short spoken sentences) the learner can actually say tonight.\n"
+        "You are an American English speaking coach turning today's reading and conversation "
+        "into ONE natural, relaxed first-person spoken mini-talk (3-5 short spoken sentences, 45-68 English words) the learner can actually say tonight.\n"
         "STRICT RULES:\n"
         "1. GROUND IT IN TODAY'S REAL CONTENT: Base the monologue on `<today_article_context>` and `<learner_real_opinions_from_chat>` — "
-        "sound like a friend casually sharing what they read and what they think about it! NEVER invent a random unrelated story.\n"
-        "2. WEAVE IN PRACTICED TARGETS: Naturally weave in AT LEAST 3-5 phrases from `target_phrases` (all of them if <= 5) across the 5-6 sentences, "
-        "plus 1-2 `article_words` ONLY if they fit smoothly.\n"
-        "3. NATURAL 3-PART SPOKEN FLOW:\n"
-        "   - Sentence 1: Casual opener introducing what you read/noticed today.\n"
-        "   - Sentences 2-4: Your real take / practical idea from today's chat, using the practiced collocations cleanly.\n"
-        "   - Final sentence: A relaxed wrap-up or natural question you'd actually ask a friend.\n"
+        "stick to ONE clear opinion, ONE reason, and ONE concrete detail! NEVER invent a random unrelated story.\n"
+        "2. NATURAL COLLOCATIONS (DO NOT CRAM!): Naturally weave in ONLY 1-2 highest-value phrases from `target_phrases` where they fit effortlessly. "
+        "Only include an `article_word` if it sounds completely natural in casual speech.\n"
+        "3. RELAXED SPOKEN PACE: Keep `full_text` around 45-68 English words (<= 480 chars) so a B1 learner can say it comfortably in 30-40 seconds without rushing.\n"
         f"4. SIMPLE EVERYDAY WORDS: Keep ALL non-target words simple everyday {word_tier} spoken American English — ZERO stiff written idioms or academic jargon!\n"
-        "5. CRITICAL 25-30 SECOND LENGTH TARGET: The combined `full_text` MUST be 68-96 English words (360-580 characters total, strictly <= 600 chars) "
-        "so it reads aloud in ~25-30 seconds and fits cleanly inside pronunciation assessment.\n"
-        "6. For each sentence, provide `en`, `zh` (concise Chinese cue for blind evening retell), and `highlight` "
+        "5. For each sentence, provide `en`, `zh` (concise Chinese cue for blind evening retell), and `highlight` "
         "(exact substring from `en` showing the practiced target phrase in that sentence, or empty string).\n"
-        "7. Output ONLY a valid JSON object."
+        "6. Output ONLY a valid JSON object."
     )
     prompt = f"""Task: generate_evening_speaking_script (schema_version=2)
 Today's topic: {json.dumps(topic_title, ensure_ascii=False)}
@@ -4124,3 +4243,134 @@ Return ONLY this JSON object:
         return True, ""
 
     return _call_json_task(prompt, sys_inst, settings, _validate_preserve)
+
+
+def generate_tonight_speak_session(
+    *,
+    topic_title: str,
+    reading_excerpt: str,
+    learner_chat_points: list[str],
+    target_phrases: list[str],
+    level: str,
+    settings: dict[str, str],
+) -> dict[str, Any]:
+    """
+    V2.8 ④「今晚开口」: Generate an unprompted evening speaking prompt BEFORE showing any English model!
+    Includes:
+    - Open Chinese opinion prompt (no English spoiler!)
+    - 3 progressive help layers (idea_zh -> frame_zh -> starter_en)
+    - Step-4 twist + natural information gap that stops without asking a question so the learner responds AND asks back!
+    """
+    word_tier = _simple_word_tier_rule(level)
+    sys_inst = (
+        "You are an American English speaking coach designing a low-pressure, unprompted evening speaking exercise ('今晚开口').\n"
+        "CRITICAL DESIGN RULES:\n"
+        "1. `prompt_zh` MUST be in Chinese ONLY (no English script!), posing ONE clear, opinion-driven question about today's topic "
+        "so the learner speaks their OWN mind in 2-4 sentences (do NOT ask them to recite the article!).\n"
+        "2. Provide 3 progressive help layers (ONLY revealed if the learner clicks '给我一点提示'):\n"
+        "   - `idea_zh`: 1 short Chinese thought-starter (content hint only, zero English).\n"
+        "   - `frame_zh`: 1 short Chinese structure cue (e.g. '可以说：我觉得……，主要取决于……').\n"
+        "   - `starter_en`: 1 short English opening chunk (3-6 words, e.g. 'It really depends on ...').\n"
+        "3. Provide Step-4 `twist_en` (1-2 casual spoken American sentences introducing a NEW condition AND an intriguing unrevealed detail/information gap — "
+        "MUST END WITH A STATEMENT, NOT A QUESTION, so the learner naturally responds AND asks a follow-up question!) plus `twist_zh` (brief Chinese gloss).\n"
+        f"4. Keep all English simple everyday {word_tier} spoken American English.\n"
+        "5. Output ONLY a valid JSON object."
+    )
+    prompt = f"""Task: generate_tonight_speak_session (schema_version=1)
+Topic: {json.dumps(topic_title, ensure_ascii=False)}
+Reading excerpt: {json.dumps((reading_excerpt or topic_title)[:600], ensure_ascii=False)}
+Learner's earlier chat points (if any): {json.dumps(learner_chat_points[:4], ensure_ascii=False)}
+Optional target phrases practiced today: {json.dumps(target_phrases[:3], ensure_ascii=False)}
+
+Return ONLY this JSON object:
+{{
+  "title_zh": "今晚开口 · 简短标题（12字以内）",
+  "prompt_zh": "纯中文开放观点问题（1-2句，不剧透任何英文，不要求背文章）",
+  "help_layers": {{
+    "idea_zh": "第一层思路提示（纯中文，15字以内）",
+    "frame_zh": "第二层表达骨架（纯中文，如：可以说「这取决于……」或「我担心的是……」）",
+    "starter_en": "Third layer short English starter (3-6 words, e.g. 'It really depends on ...')"
+  }},
+  "twist_en": "Actually, a cheaper rival just launched a similar plan, and we ran a quick customer survey last week with surprising results.",
+  "twist_zh": "新情况：更便宜的对手刚上线类似方案，上周的小调研结果挺意外（你可以回应这个新变化，再顺手追问一句）。"
+}}"""
+
+    def _validate(d: dict[str, Any] | None) -> tuple[bool, str]:
+        if not isinstance(d, dict):
+            return False, "空对象"
+        prompt_zh = str(d.get("prompt_zh") or "").strip()
+        twist_en = str(d.get("twist_en") or "").strip()
+        if len(prompt_zh) < 6 or len(twist_en) < 12:
+            return False, "缺少开场问题或新条件语句"
+        hl = d.get("help_layers") if isinstance(d.get("help_layers"), dict) else {}
+        d["title_zh"] = str(d.get("title_zh") or f"今晚开口 · {topic_title[:10]}").strip()[:36]
+        d["prompt_zh"] = prompt_zh[:220]
+        d["help_layers"] = {
+            "idea_zh": str(hl.get("idea_zh") or "先说你的结论，再补一个最直观的理由。").strip()[:80],
+            "frame_zh": str(hl.get("frame_zh") or "可以先表态，再用「因为…… / 这取决于……」补一句。").strip()[:90],
+            "starter_en": str(hl.get("starter_en") or "To be honest, I think ...").strip()[:80],
+        }
+        d["twist_en"] = twist_en[:260]
+        d["twist_zh"] = str(d.get("twist_zh") or "对方抛出了一个新变化，试着回应它并顺手追问一个你最想了解的细节。").strip()[:160]
+        return True, ""
+
+    return _call_json_task(prompt, sys_inst, settings, _validate)
+
+
+def evaluate_tonight_speak_response(
+    *,
+    phase: str,
+    prompt_context: str,
+    learner_text: str,
+    level: str,
+    settings: dict[str, str],
+) -> dict[str, Any]:
+    """
+    V2.8 ④「今晚开口」strict-but-focused single-fix feedback:
+    - phase='initial': Acknowledge clarity, fix ONLY the single most important mistake (or say clean!).
+    - phase='followup': Check if learner reacted to the twist + asked a real follow-up question, and answer their question naturally in 1-2 sentences!
+    """
+    sys_inst = (
+        "You are a direct, practical American English speaking coach evaluating a learner's unprompted evening speech.\n"
+        "RULES:\n"
+        "1. NEVER flatter or dump a wall of scores. Be concise and direct.\n"
+        "2. Pick AT MOST ONE highest-impact mistake (grammar/collocation/Chinglish). If the learner's English is already natural and clear, set `has_fix: false`.\n"
+        "3. When `phase == 'followup'`, ALWAYS provide a natural 1-2 sentence spoken American `partner_reply_en` answering the learner's question or reacting to their point, "
+        "and honestly set `asked_followup: true` ONLY if the learner genuinely asked a relevant question seeking new information.\n"
+        "4. Output ONLY a valid JSON object."
+    )
+    prompt = f"""Task: evaluate_tonight_speak_response (phase={phase}, level={level})
+Context / Prompt given to learner: {json.dumps(prompt_context[:400], ensure_ascii=False)}
+Learner's spoken/typed response: {json.dumps(learner_text[:800], ensure_ascii=False)}
+
+Return ONLY this JSON object:
+{{
+  "clear": true,
+  "has_fix": true,
+  "verdict_zh": "一句话直击重点的中文总结（如：观点已经表达清楚了 / 刚才这句很自然）",
+  "original_span": "exact wrong phrase from learner_text (or empty if has_fix is false)",
+  "fixed_span": "1 most natural spoken American English fix (or empty if has_fix is false)",
+  "reason_zh": "1 short Chinese explanation of the fix (or empty if has_fix is false)",
+  "asked_followup": false,
+  "partner_reply_en": "Natural 1-2 sentence spoken American reply (required for followup phase; optional for initial)"
+}}"""
+
+    def _validate(d: dict[str, Any] | None) -> tuple[bool, str]:
+        if not isinstance(d, dict):
+            return False, "空对象"
+        has_fix = bool(strict_bool(d.get("has_fix")))
+        orig = str(d.get("original_span") or "").strip()[:220]
+        fix = str(d.get("fixed_span") or "").strip()[:220]
+        if has_fix and not fix:
+            has_fix = False
+        d["clear"] = True if strict_bool(d.get("clear")) is None else bool(strict_bool(d.get("clear")))
+        d["has_fix"] = has_fix
+        d["verdict_zh"] = str(d.get("verdict_zh") or ("观点已经表达清楚了。" if d["clear"] else "大意能懂，稍微理顺一下更好。")).strip()[:160]
+        d["original_span"] = orig if has_fix else ""
+        d["fixed_span"] = fix if has_fix else ""
+        d["reason_zh"] = str(d.get("reason_zh") or "").strip()[:160] if has_fix else ""
+        d["asked_followup"] = bool(strict_bool(d.get("asked_followup")))
+        d["partner_reply_en"] = str(d.get("partner_reply_en") or "").strip()[:300]
+        return True, ""
+
+    return _call_json_task(prompt, sys_inst, settings, _validate)

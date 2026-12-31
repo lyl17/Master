@@ -16,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Plus,
   Sparkles,
   Square,
   Star,
@@ -115,19 +116,58 @@ function wordUsedInChat(word: string, allLearnerTextLower: string): boolean {
 
 function chunkUsedInChat(ch: TurnScaffoldChunk, allLearnerTextLower: string): boolean {
   if (!allLearnerTextLower) return false;
+  const low = allLearnerTextLower.replace(/’/g, "'").replace(/\s+/g, " ").trim();
+  const bid = ch.id || "";
+  // V2.8: Mirror backend slot-replacement regexes 1:1 so "How does the new plan work?" lights up identically!
+  if (bid === "how_long_much") return /\bhow\s+(?:long|much)\s+(?:would|does|did|will|is|are)\b/.test(low);
+  if (bid === "how_does_work") return /\bhow\s+(?:does|do|did)\b.{1,40}\bwork\b/.test(low);
+  if (bid === "instead_of") return /\binstead of\b/.test(low);
+  if (bid === "boils_down_to") return /\bboils?\s+down\s+to\b/.test(low);
+  if (bid === "plus_add") return /(?:^|[.!?]\s*)plus\b/.test(low);
+  if (bid === "makes_sense_but") return /\bmakes?\s+sense\b/.test(low);
+  if (bid === "i_get_that_but") return /\bi\s+get\s+that\b/.test(low);
+  if (bid === "not_sure_if") return /\bnot\s+sure\s+(?:if|whether)\b/.test(low);
+  if (bid === "depends_on") {
+    if (/\bdepends?\s+on\s+(?:to|of|for|in|at)\b/.test(low)) return false;
+    return /\bdepends?\s+on\s+[a-z]/.test(low);
+  }
+  if (bid === "reason_is") return /\bthe\s+reason\s+is\b/.test(low);
+  if (bid === "for_me_main") return /\bthe\s+main\s+thing\s+is\b/.test(low);
+  if (bid === "my_worry_is") return /\bmy\s+worry\s+is\b/.test(low);
+  if (bid === "only_problem") return /\bthe\s+only\s+problem\s+is\b/.test(low);
+
   const rawCore = (ch.speak || ch.phrase || "")
     .replace(/\[[^\]]+\]/g, " ")
     .replace(/\.\.\./g, " ")
-    .replace(/[?,!]/g, " ")
+    .replace(/[?,!.;:]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
   if (!rawCore) return false;
-  if (rawCore.split(" ").length >= 2 && allLearnerTextLower.includes(rawCore)) return true;
-  // Also match key multi-word stems like "instead of", "as long as", "just in case", "what if we"
+  if (rawCore.split(" ").length >= 2 && new RegExp(`\\b${rawCore.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(low)) {
+    return true;
+  }
   const firstTwo = rawCore.split(" ").slice(0, 3).join(" ");
-  if (firstTwo.length >= 7 && firstTwo.includes(" ") && allLearnerTextLower.includes(firstTwo)) return true;
+  if (firstTwo.length >= 6 && firstTwo.includes(" ") && low.includes(firstTwo)) return true;
   return false;
+}
+
+function maskPhraseForStage2(phrase: string): string {
+  // Mask one key content word (>3 letters) to create a gentle active-recall cloze: "My ______ is that ..."
+  const tokens = phrase.split(/(\s+)/);
+  let masked = false;
+  const skip = new Set(["that", "this", "with", "from", "have", "what", "could", "would", "should", "there", "really", "always", "might"]);
+  return tokens
+    .map((tok) => {
+      if (masked) return tok;
+      const clean = tok.replace(/[^a-zA-Z]/g, "").toLowerCase();
+      if (clean.length >= 4 && !skip.has(clean) && !tok.includes("[")) {
+        masked = true;
+        return tok.replace(/[a-zA-Z]+/, "______");
+      }
+      return tok;
+    })
+    .join("");
 }
 
 function renderUniversalPhrase(phrase: string) {
@@ -213,10 +253,44 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
   const [activeHint, setActiveHint] = useState<{ starter: string; note_zh: string } | null>(null);
   const [finishing, setFinishing] = useState(false);
 
-  // Intent-categorized spoken blocks catalog + live proficiency + favorites + inline micro-example expand
+  // Intent-categorized spoken blocks catalog + live proficiency + favorites + progressive hint fading + personal capture
   const [spokenBlocks, setSpokenBlocks] = useState<SpokenBlockItem[]>([]);
   const [scaffoldTab, setScaffoldTab] = useState<string>("recommended");
   const [expandedBlockKey, setExpandedBlockKey] = useState<string | null>(null);
+  const [revealedBlockIds, setRevealedBlockIds] = useState<Record<string, boolean>>({});
+  const [expandAllRec, setExpandAllRec] = useState(false);
+  const [quickPhraseInput, setQuickPhraseInput] = useState("");
+  const [savingQuickPhrase, setSavingQuickPhrase] = useState(false);
+  const [savedPolishTurns, setSavedPolishTurns] = useState<Record<string, boolean>>({});
+  const [editingSaveTurnId, setEditingSaveTurnId] = useState<string | null>(null);
+  const [editingSavePhrase, setEditingSavePhrase] = useState("");
+
+  const suggestReusablePrefix = (fullSentence: string): string => {
+    const clean = fullSentence.trim().replace(/[.!?]+$/, "");
+    const words = clean.split(/\s+/);
+    if (words.length <= 6) return clean;
+    return `${words.slice(0, 5).join(" ")} ...`;
+  };
+
+  const handleSavePersonalPhrase = async (phrase: string, meaningZh = "", exampleEn = "", sourceNote = "今日想用") => {
+    const clean = phrase.trim();
+    if (clean.length < 3 || savingQuickPhrase) return;
+    setSavingQuickPhrase(true);
+    try {
+      await topicsApi.createPersonalSpokenBlock({
+        phrase: clean,
+        meaning_zh: meaningZh,
+        example_en: exampleEn,
+        source_note: sourceNote,
+      });
+      setQuickPhraseInput("");
+      loadSpokenBlocks();
+    } catch (err) {
+      onError(err);
+    } finally {
+      setSavingQuickPhrase(false);
+    }
+  };
 
   const loadSpokenBlocks = () => {
     topicsApi
@@ -447,11 +521,12 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
     setSending(true);
     setActiveHint(null);
     try {
+      const revealedList = Object.keys(revealedBlockIds).filter((k) => revealedBlockIds[k]);
       const turnRes = await topicsApi.createTurn(
         cur.id,
         draftId
-          ? { question_id: qId, draft_id: draftId, edited: cleaned, scaffold_visible: showScaffold }
-          : { question_id: qId, text: cleaned, scaffold_visible: showScaffold },
+          ? { question_id: qId, draft_id: draftId, edited: cleaned, scaffold_visible: showScaffold, revealed_block_ids: revealedList }
+          : { question_id: qId, text: cleaned, scaffold_visible: showScaffold, revealed_block_ids: revealedList },
         cur.revision,
         `daily-turn-${cur.id}-${qId}-${Date.now()}`
       );
@@ -459,6 +534,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
       onUnitUpdated(updated);
       setTextInput("");
       setChatDraftText("");
+      setRevealedBlockIds({});
       // Refresh spoken block proficiency counts live after each learner turn!
       loadSpokenBlocks();
 
@@ -748,26 +824,65 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                 </div>
               )}
 
+              {/* Quick 1-line capture inside Favorites tab (for Busuu / Gemini phrases!) */}
+              {scaffoldTab === "favorites" && (
+                <div className="flex items-center gap-1.5 rounded-xl border border-amber-200/80 bg-amber-50/50 p-2">
+                  <input
+                    type="text"
+                    value={quickPhraseInput}
+                    onChange={(e) => setQuickPhraseInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && quickPhraseInput.trim()) {
+                        e.preventDefault();
+                        void handleSavePersonalPhrase(quickPhraseInput, "来自 Busuu / 日常积累", "", "今日想用");
+                      }
+                    }}
+                    placeholder="＋ 今天想试着用的一句话（如 I'm getting used to ...）"
+                    className="studio-input flex-1 bg-white px-2.5 py-1.5 text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingQuickPhrase || quickPhraseInput.trim().length < 3}
+                    onClick={() => void handleSavePersonalPhrase(quickPhraseInput, "来自 Busuu / 日常积累", "", "今日想用")}
+                    className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg bg-sky-600 px-2.5 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    <Plus className="h-3 w-3" />
+                    存入
+                  </button>
+                </div>
+              )}
+
               {displayedBlocks.length === 0 ? (
                 <div className="rounded-xl bg-slate-50 px-3 py-4 text-center text-xs text-slate-400">
                   {scaffoldTab === "favorites"
-                    ? "还没有收藏句式——点任意句式右上角的 ☆ 即可收藏，之后聊新话题会自动优先推荐给你。"
+                    ? "还没有收藏句式——点任意句式右上角的 ☆ 或在上方直接写一句今天想用的表达，之后新话题会自动优先推荐给你。"
                     : "正在加载该意图句式…"}
                 </div>
               ) : (
                 <div className="max-h-[42vh] space-y-1.5 overflow-y-auto pr-0.5">
-                  {displayedBlocks.map((ch) => {
+                  {(scaffoldTab === "recommended" && !expandAllRec ? displayedBlocks.slice(0, 4) : displayedBlocks).map((ch) => {
                     const usedPast = chunkUsedInChat(ch, allLearnerTextLower);
                     const typingNow = !usedPast && liveTypingLower.length >= 4 && chunkUsedInChat(ch, liveTypingLower);
                     const isLit = usedPast || typingNow;
                     const stat = ch.id ? spokenBlockById[ch.id] : undefined;
                     const isExpanded = expandedBlockKey === ch.key;
                     const score = stat?.mastery_score ?? 0;
+                    const hintStage = stat?.hint_stage || "full";
+                    const isRevealed = Boolean(ch.id && revealedBlockIds[ch.id]);
+                    const showIntentOnly = !isLit && !isRevealed && (hintStage === "intent_only" || hintStage === "retired");
+                    const showMasked = !isLit && !isRevealed && hintStage === "masked";
 
                     return (
                       <div
                         key={ch.key}
-                        onClick={() => setExpandedBlockKey(isExpanded ? null : ch.key)}
+                        onClick={() => {
+                          const nextOpen = !isExpanded;
+                          setExpandedBlockKey(nextOpen ? ch.key : null);
+                          // V2.8.1: Expanding a masked/intent-only block exposes its example/tip -> record hint reveal!
+                          if (nextOpen && ch.id && (showMasked || showIntentOnly)) {
+                            setRevealedBlockIds((prev) => ({ ...prev, [ch.id!]: true }));
+                          }
+                        }}
                         className={`group cursor-pointer rounded-xl px-2.5 py-2 text-xs transition ${
                           usedPast
                             ? "bg-emerald-50/85 ring-1 ring-emerald-300/90"
@@ -789,42 +904,87 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                             {usedPast ? "✓ 已用出" : typingNow ? "✨ 正在用" : ch.tag_zh}
                           </span>
                           <div className="min-w-0 flex-1 leading-snug">
-                            <div lang="en" className={`font-semibold ${isLit ? "text-emerald-950" : "text-slate-900"}`}>
-                              {renderUniversalPhrase(ch.phrase)}
-                            </div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                              <span>{ch.meaning_zh}</span>
-                              {stat && stat.used_count > 0 && (
-                                <span
-                                  className="inline-flex items-center gap-0.5 text-[10px] text-slate-400"
-                                  title={`熟练度：${stat.mastery_label_zh}（累计用出 ${stat.used_count} 次 · 跨 ${stat.distinct_days} 天）`}
+                            {showIntentOnly ? (
+                              <div className="space-y-1">
+                                <div className="font-semibold text-slate-800">
+                                  我想表达：{ch.meaning_zh}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (ch.id) setRevealedBlockIds((prev) => ({ ...prev, [ch.id!]: true }));
+                                  }}
+                                  className="text-[10.5px] font-medium text-sky-700 hover:underline"
                                 >
-                                  {[1, 2, 3].map((dot) => (
+                                  先试试自己说 · 看起手式 ↓
+                                </button>
+                              </div>
+                            ) : showMasked ? (
+                              <div className="space-y-0.5">
+                                <div lang="en" className="font-semibold text-slate-900">
+                                  {renderUniversalPhrase(maskPhraseForStage2(ch.phrase))}
+                                </div>
+                                <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                                  <span>{ch.meaning_zh}</span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (ch.id) setRevealedBlockIds((prev) => ({ ...prev, [ch.id!]: true }));
+                                    }}
+                                    className="text-[10px] font-medium text-sky-700 hover:underline"
+                                  >
+                                    显示完整表达
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <div lang="en" className={`font-semibold ${isLit ? "text-emerald-950" : "text-slate-900"}`}>
+                                  {renderUniversalPhrase(ch.phrase)}
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                                  <span>{ch.meaning_zh}</span>
+                                  {stat && stat.used_count > 0 && (
                                     <span
-                                      key={dot}
-                                      className={`inline-block h-1.5 w-1.5 rounded-full ${
-                                        score >= dot ? "bg-emerald-500" : "bg-slate-200"
-                                      }`}
-                                    />
-                                  ))}
-                                </span>
-                              )}
-                            </div>
+                                      className="inline-flex items-center gap-0.5 text-[10px] text-slate-400"
+                                      title={`熟练度：${stat.mastery_label_zh}（独立口语 ${stat.voice_days || 0}/3 天）`}
+                                    >
+                                      {[1, 2, 3, 4].map((dot) => (
+                                        <span
+                                          key={dot}
+                                          className={`inline-block h-1.5 w-1.5 rounded-full ${
+                                            score >= dot ? "bg-emerald-500" : "bg-slate-200"
+                                          }`}
+                                        />
+                                      ))}
+                                    </span>
+                                  )}
+                                </div>
+                              </>
+                            )}
                           </div>
 
                           <div className="flex shrink-0 items-center gap-0.5">
-                            <button
-                              type="button"
-                              aria-label="听发音"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                audioFocus.speakBrowser(`sc-ch:${ch.key}`, ch.speak);
-                              }}
-                              className="grid h-6 w-6 place-items-center rounded-md text-slate-400 hover:bg-white hover:text-sky-600"
-                              title="听美式发音"
-                            >
-                              <Volume2 className="h-3 w-3" />
-                            </button>
+                            {!showIntentOnly && (
+                              <button
+                                type="button"
+                                aria-label="听发音"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  // V2.8.1: Playing audio of a masked block also reveals target English -> record hint reveal!
+                                  if (ch.id && showMasked) {
+                                    setRevealedBlockIds((prev) => ({ ...prev, [ch.id!]: true }));
+                                  }
+                                  audioFocus.speakBrowser(`sc-ch:${ch.key}`, ch.speak);
+                                }}
+                                className="grid h-6 w-6 place-items-center rounded-md text-slate-400 hover:bg-white hover:text-sky-600"
+                                title="听美式发音"
+                              >
+                                <Volume2 className="h-3 w-3" />
+                              </button>
+                            )}
                             {ch.id && (
                               <button
                                 type="button"
@@ -875,7 +1035,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                             )}
                             {stat && (
                               <div className="text-[10px] text-slate-400">
-                                熟练度：<span className="font-semibold text-slate-600">{stat.mastery_label_zh}</span> · 累计用出 {stat.used_count} 次（跨 {stat.distinct_days}/3 天达标）
+                                熟练度：<span className="font-semibold text-slate-600">{stat.mastery_label_zh}</span> · 独立口语 {stat.voice_days || 0}/3 天（累计 {stat.used_count} 次）
                               </div>
                             )}
                           </div>
@@ -883,6 +1043,15 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                       </div>
                     );
                   })}
+                  {scaffoldTab === "recommended" && displayedBlocks.length > 4 && (
+                    <button
+                      type="button"
+                      onClick={() => setExpandAllRec((v) => !v)}
+                      className="w-full py-1 text-center text-[11px] font-medium text-slate-400 hover:text-sky-700"
+                    >
+                      {expandAllRec ? "收起多余推荐 ↑" : `展开全部 ${displayedBlocks.length} 条推荐 ↓`}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1161,15 +1330,30 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11px] font-semibold text-sky-700">句型与语法微调 · 保留你的骨架</span>
-                          <button
-                            type="button"
-                            onClick={() => audioFocus.speakBrowser(`pol-fix:${t.id}`, polish.minimal_fix)}
-                            className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-sky-700"
-                            title="听正确读法"
-                          >
-                            <Volume2 className="h-3 w-3" />
-                            听读法
-                          </button>
+                          <div className="flex items-center gap-2.5">
+                            <button
+                              type="button"
+                              disabled={Boolean(savedPolishTurns[t.id])}
+                              onClick={() => {
+                                setEditingSaveTurnId(editingSaveTurnId === t.id ? null : t.id);
+                                setEditingSavePhrase(suggestReusablePrefix(polish.minimal_fix));
+                              }}
+                              className="inline-flex items-center gap-0.5 text-[11px] text-amber-600 hover:underline disabled:text-emerald-600"
+                              title="提取可复用句式存进我的常用表达"
+                            >
+                              <Star className={`h-3 w-3 ${savedPolishTurns[t.id] ? "fill-current" : ""}`} />
+                              {savedPolishTurns[t.id] ? "已存常用" : "存为常用"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => audioFocus.speakBrowser(`pol-fix:${t.id}`, polish.minimal_fix)}
+                              className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-sky-700"
+                              title="听正确读法"
+                            >
+                              <Volume2 className="h-3 w-3" />
+                              听读法
+                            </button>
+                          </div>
                         </div>
                         {polish.diff && polish.diff.length > 0 ? (
                           <div lang="en" className="text-[13px] leading-relaxed text-slate-800">
@@ -1181,6 +1365,45 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                           </div>
                         )}
                         {polish.note_zh && <p className="text-[11px] text-slate-500">{polish.note_zh}</p>}
+                        {editingSaveTurnId === t.id && !savedPolishTurns[t.id] && (
+                          <div className="mt-2 rounded-xl border border-amber-200/80 bg-amber-50/50 p-2.5 space-y-1.5">
+                            <div className="text-[10.5px] font-semibold text-amber-900">
+                              调整可复用句式骨架（留白处用 ... 表示）
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={editingSavePhrase}
+                                onChange={(e) => setEditingSavePhrase(e.target.value)}
+                                className="studio-input flex-1 bg-white px-2.5 py-1 text-xs"
+                              />
+                              <button
+                                type="button"
+                                disabled={savingQuickPhrase || editingSavePhrase.trim().length < 3}
+                                onClick={() => {
+                                  setSavedPolishTurns((prev) => ({ ...prev, [t.id]: true }));
+                                  setEditingSaveTurnId(null);
+                                  void handleSavePersonalPhrase(
+                                    editingSavePhrase,
+                                    polish.note_zh || "来自对话微调",
+                                    polish.minimal_fix,
+                                    "对话收藏"
+                                  );
+                                }}
+                                className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                              >
+                                保存
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingSaveTurnId(null)}
+                                className="text-[11px] text-slate-400 hover:text-slate-700"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

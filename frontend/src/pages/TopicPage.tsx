@@ -764,6 +764,12 @@ export const TopicPage: React.FC<TopicPageProps> = ({
             handleUnitReady(u);
             setView("reading");
           }}
+          onStartDirectChat={(u) => {
+            handleUnitReady(u);
+            setDailyChatPreferTyping(true);
+            setDailySubTab("chat");
+            setView("chat");
+          }}
           onOpenArticleUnit={(id) => void openUnit(id, "reading")}
           onOpenEveningUnit={(id) => {
             setReviewFocusId("evening_full");
@@ -877,9 +883,9 @@ export const TopicPage: React.FC<TopicPageProps> = ({
               </button>
               <button
                 type="button"
-                disabled={lCount === 0}
+                disabled={lCount === 0 && !hasReading && !(unit.snapshot.source?.raw_text || "").trim()}
                 onClick={() => goTab("evening")}
-                title={lCount === 0 ? "先聊几句，再把高频搭配串成晚间口语短文" : "把今天练熟的搭配串成 4 句大白话，晚上开口练"}
+                title="不看范文先自己开口说，也可以直接粘贴 30s 口语文本练习"
                 className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 sm:px-3 ${
                   activeTab === "evening"
                     ? "bg-sky-600 text-white shadow-xs"
@@ -887,8 +893,8 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                 }`}
               >
                 <Moon className="h-3.5 w-3.5" />
-                <span className="sm:hidden">晚练</span>
-                <span className="hidden sm:inline">{hasReading ? "4. 晚间短文" : "3. 晚间短文"}</span>
+                <span className="sm:hidden">今晚开口</span>
+                <span className="hidden sm:inline">{hasReading ? "4. 今晚开口" : "3. 今晚开口"}</span>
               </button>
             </nav>
           </div>

@@ -231,25 +231,72 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     }
   };
 
+  const activeGroup: "footprint" | "my_english" | "reports" =
+    section === "blocks" || section === "vocab" || section === "expressions"
+      ? "my_english"
+      : section === "weekly" || section === "habits"
+      ? "reports"
+      : "footprint";
+
+  const SUB_PILLS: Record<"footprint" | "my_english" | "reports", [LibrarySection, string][]> = {
+    footprint: [
+      ["topics", "主题记录"],
+      ["history", "历史练习"],
+      ["materials", "材料库"],
+    ],
+    my_english: [
+      ["blocks", "句式熟练度"],
+      ["vocab", "待学生词"],
+      ["expressions", "表达与顽固错因"],
+    ],
+    reports: [
+      ["weekly", "每周周报"],
+      ["habits", "发音档案"],
+    ],
+  };
+
   return (
-    <div className="space-y-4">
+    <div className="mx-auto max-w-[1160px] space-y-4">
+      {/* V2.8: Shrink 8 top-level tabs into 3 clean primary groups */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="studio-title">材料与记录</h1>
-        <div className="studio-segments" aria-label="浏览内容">
-          {([
-            ["topics", "主题记录"],
-            ["blocks", "句式熟练度"],
-            ["vocab", "待学生词"],
-            ["expressions", "表达库"],
-            ["weekly", "每周周报"],
-            ["materials", "材料库"],
-            ["history", "历史练习"],
-            ["habits", "发音档案"],
-          ] as const).map(([id, label]) => (
-            <button key={id} type="button" aria-pressed={section === id} onClick={() => setSection(id)}
-              className="text-slate-600 hover:text-slate-900">{label}</button>
+        <h1 className="studio-title">记录</h1>
+        <div className="studio-segments" aria-label="记录分类">
+          {(
+            [
+              ["footprint", "学习足迹", "topics"],
+              ["my_english", "我的英语", "blocks"],
+              ["reports", "学习报告", "weekly"],
+            ] as const
+          ).map(([gid, label, defaultSec]) => (
+            <button
+              key={gid}
+              type="button"
+              aria-pressed={activeGroup === gid}
+              onClick={() => setSection(defaultSec)}
+              className="text-slate-600 hover:text-slate-900"
+            >
+              {label}
+            </button>
           ))}
         </div>
+      </div>
+
+      {/* Subtle secondary pills inside the active group */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {SUB_PILLS[activeGroup].map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setSection(id)}
+            className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+              section === id
+                ? "bg-sky-600 text-white shadow-xs"
+                : "bg-white text-slate-600 ring-1 ring-slate-200 hover:text-slate-900"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
       {notice && (
         <div role="status" className="studio-toast flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2.5 text-xs font-medium text-emerald-700 shadow-lg">

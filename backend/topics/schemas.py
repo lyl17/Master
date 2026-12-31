@@ -175,7 +175,30 @@ class AddUnknownWordsRequest(BaseModel):
 
 
 class PatchVocabRequest(BaseModel):
-    status: Literal["to_learn", "mastered"]
+    status: Literal["to_learn", "mastered"] | None = None
+    want_speak: bool | None = None
+
+
+class CreatePersonalBlockRequest(BaseModel):
+    phrase: str = Field(..., min_length=3, max_length=120)
+    meaning_zh: str = Field(default="", max_length=120)
+    example_en: str = Field(default="", max_length=240)
+    source_note: str = Field(default="", max_length=80)
+    move: str = Field(default="custom", max_length=24)
+
+
+class TonightSpeakStartRequest(BaseModel):
+    force: bool = False
+
+
+class TonightSpeakEvaluateRequest(BaseModel):
+    phase: Literal["initial", "followup", "reaction"] = "initial"
+    session_id: str | None = Field(default=None, max_length=64)
+    text: str = Field(..., min_length=1, max_length=2000)
+    used_voice: bool = False
+    help_level: int = Field(default=0, ge=0, le=4)
+    saw_demo: bool = False
+    timezone: str = Field(default="Asia/Shanghai", max_length=64)
 
 
 class RehearsalPromptsRequest(BaseModel):
@@ -226,6 +249,7 @@ class CreateTurnRequest(BaseModel):
     edited: str | None = None
     help_requested: bool = False
     scaffold_visible: bool = False
+    revealed_block_ids: list[str] = Field(default_factory=list)
     timezone: str = "Asia/Shanghai"
 
 
@@ -313,6 +337,13 @@ class PracticeCheckRequest(BaseModel):
 
 class PracticeEveningScriptRequest(BaseModel):
     force: bool = False
+    pack_id: str | None = None
+    timezone: str = "Asia/Shanghai"
+
+
+class CustomEveningScriptRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    title_zh: str | None = Field(default=None, max_length=80)
     pack_id: str | None = None
     timezone: str = "Asia/Shanghai"
 

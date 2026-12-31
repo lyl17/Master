@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from backend import main as app_main
 from backend.db import storage, topics as topics_db
 from backend.plugins import article_search, azure_tts, groq_asr, llm_client
-from backend.topics import coach, reading, scheduler
+from backend.topics import coach, reading, scheduler, service as topic_service
 
 
 def _make_wav_bytes(duration_sec: float = 1.2, freq: float = 220.0, sr: int = 16000) -> bytes:
@@ -3825,7 +3825,7 @@ class MasterV2TestSuite(unittest.TestCase):
         self.assertEqual(ud["org_status"], "ok")
         self.assertAlmostEqual(ud["org_month_cost_usd"], 1.2345, places=4)
 
-    # ---- Spoken Blocks Intent Catalog, Favorites, Automatic Usage Tracking & 3-Day Proficiency ----
+    # ---- V2.8 Spoken Blocks Credible Mastery, Personal Blocks, Want-Speak Vocab & ④ Tonight Speak ----
     def test_spoken_blocks_intent_favorites_and_proficiency(self) -> None:
         self._enable_mock_keys()
 
@@ -3838,13 +3838,24 @@ class MasterV2TestSuite(unittest.TestCase):
         self.assertEqual(len(d0["moves"]), 5)
         self.assertTrue(all(it.get("example_en") for it in d0["items"]))
 
-        # 2) Toggle favorite persists in DB
+        # 2) Toggle favorite & create personal block
         rf = self.client.post("/api/spoken-blocks/boils_down_to/favorite")
         self.assertEqual(rf.status_code, 200)
         self.assertTrue(rf.json()["is_favorite"])
         self.assertIn("boils_down_to", topics_db.list_favorite_unmastered_block_ids(limit=4))
 
-        # 3) Using spoken blocks in chat automatically updates proficiency in SQLite
+        rp = self.client.post(
+            "/api/spoken-blocks/personal",
+            json={"phrase": "I'm not sure it's worth ...", "meaning_zh": "不确定值不值得", "source_note": "对话收藏"},
+        )
+        self.assertEqual(rp.status_code, 200)
+        pb_id = rp.json()["item"]["id"]
+
+        # 3) Incomplete fragment "It depends on." MUST be rejected!
+        self.assertEqual(coach.match_spoken_blocks_in_text("It depends on."), [])
+        self.assertIn("how_does_work", coach.match_spoken_blocks_in_text("How does the new plan work for teams?"))
+
+        # 4) Assisted typing with prompt visible across 3 days NEVER promotes past 'assisted' (会借用)
         u = self.client.post("/api/topics", json={"kind": "paste", "input": "Moat discussion.", "title": "Blocks"}).json()
         uid = u["id"]
         q_llm = {"ok": True, "provider": "gemini", "model": "gemini-3.8-flash", "text": json.dumps({"reply": "What matters most here?", "purpose": "followup"})}
@@ -3854,30 +3865,343 @@ class MasterV2TestSuite(unittest.TestCase):
 
         t_res = self.client.post(
             f"/api/topics/{uid}/turns",
-            json={"question_id": q_id, "text": "To be honest, it really boils down to trust and execution."},
+            json={
+                "question_id": q_id,
+                "text": "To be honest, it really boils down to trust and execution.",
+                "scaffold_visible": True,
+                "revealed_block_ids": ["boils_down_to", "to_be_honest"],
+            },
         )
         self.assertEqual(t_res.status_code, 200, t_res.text)
         used_ids = t_res.json()["turn"].get("used_block_ids", [])
         self.assertIn("to_be_honest", used_ids)
         self.assertIn("boils_down_to", used_ids)
 
-        r1 = self.client.get("/api/spoken-blocks").json()
-        by_id = {b["id"]: b for b in r1["items"]}
-        self.assertEqual(by_id["boils_down_to"]["used_count"], 1)
-        self.assertEqual(by_id["boils_down_to"]["mastery_level"], "learning")
-
-        # 4) Using across 3 distinct days promotes to mastered
         conn = storage.get_conn()
         try:
-            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-29")
-            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-30")
+            # Even 2 more assisted days MUST stay at 'assisted'
+            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-29", unit_id=uid, independent=False, is_voice=False)
+            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-30", unit_id=uid, independent=False, is_voice=False)
+            conn.commit()
+        finally:
+            conn.close()
+        r1 = self.client.get("/api/spoken-blocks").json()
+        by_id = {b["id"]: b for b in r1["items"]}
+        self.assertEqual(by_id["boils_down_to"]["mastery_level"], "assisted")
+        self.assertIn(pb_id, by_id)
+
+        # 5) Independent voice usage across 3 distinct days & 2 topics promotes to 'mastered' (已内化)
+        conn = storage.get_conn()
+        try:
+            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-29", unit_id=uid, independent=True, is_voice=True)
+            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-30", unit_id="u_other_topic", independent=True, is_voice=True)
+            topics_db.record_spoken_block_uses_in_conn(conn, ["boils_down_to"], "2026-12-31", unit_id="u_other_topic", independent=True, is_voice=True)
             conn.commit()
         finally:
             conn.close()
         r2 = self.client.get("/api/spoken-blocks").json()
         by_id2 = {b["id"]: b for b in r2["items"]}
         self.assertEqual(by_id2["boils_down_to"]["mastery_level"], "mastered")
-        self.assertGreaterEqual(r2["summary"]["mastered"], 1)
+
+        # 6) ④ Tonight Speak works on a read-only unit (0 chat turns!)
+        u_read = self.client.post("/api/topics", json={"kind": "paste", "input": "Netflix raised prices again after strong growth.", "title": "Netflix"}).json()
+        ruid = u_read["id"]
+        ts_start_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "title_zh": "今晚开口 · Netflix 涨价",
+                "prompt_zh": "如果你是 Netflix 的长期股东，你支持它再次涨价吗？说说你的判断和理由。",
+                "help_layers": {
+                    "idea_zh": "想想涨价后多少老用户会流失。",
+                    "frame_zh": "可以说「我觉得可以，但这取决于……」",
+                    "starter_en": "It really depends on ...",
+                },
+                "twist_en": "Actually, a cheaper rival just launched a similar plan, and our survey last week had surprising results.",
+                "twist_zh": "对手刚推出更便宜方案，上周调研结果挺意外。",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ts_start_llm):
+            r_ts = self.client.post(f"/api/topics/{ruid}/tonight/start", json={"force": False})
+        self.assertEqual(r_ts.status_code, 200, r_ts.text)
+        self.assertIn("Netflix", r_ts.json()["tonight_speak"]["prompt_zh"])
+
+        ts_eval_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "clear": True, "has_fix": True, "verdict_zh": "观点很清楚。",
+                "original_span": "depends of", "fixed_span": "depends on",
+                "reason_zh": "depend 固定搭配 on。", "asked_followup": True,
+                "partner_reply_en": "Over 40% of respondents said they would stay if ad-free quality stays high.",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ts_eval_llm):
+            r_ev1 = self.client.post(
+                f"/api/topics/{ruid}/tonight/evaluate",
+                json={"phase": "initial", "text": "I think it depends of how many users leave.", "used_voice": True, "help_level": 0},
+            )
+            r_ev2 = self.client.post(
+                f"/api/topics/{ruid}/tonight/evaluate",
+                json={"phase": "followup", "text": "In that case, what did the survey actually find?", "used_voice": True, "help_level": 0},
+            )
+        self.assertEqual(r_ev1.status_code, 200, r_ev1.text)
+        self.assertEqual(r_ev2.status_code, 200, r_ev2.text)
+        self.assertTrue(r_ev2.json()["attempt"]["feedback"]["asked_followup"])
+        self.assertIn("40%", r_ev2.json()["attempt"]["feedback"]["partner_reply_en"])
+
+    # ---- V2.8.1 Regression Suite: All P0/P1 Learning-Loop Fixes ----
+    def test_V281_learning_loop_fixes(self) -> None:
+        self._enable_mock_keys()
+
+        # 1) ALL 35 UNIVERSAL_SPOKEN_BLOCKS self-examples MUST match their own ID!
+        unmatched = []
+        for blk in coach.UNIVERSAL_SPOKEN_BLOCKS:
+            hits = coach.match_spoken_blocks_in_text(blk["example_en"])
+            if blk["id"] not in hits:
+                unmatched.append((blk["id"], blk["example_en"], hits))
+        self.assertEqual(unmatched, [], f"Self-examples failed to match: {unmatched}")
+
+        # Short natural spoken utterances match; incomplete / malformed collocations rejected!
+        self.assertIn("how_does_work", coach.match_spoken_blocks_in_text("How does it work?"))
+        self.assertIn("depends_on", coach.match_spoken_blocks_in_text("It depends on the price."))
+        self.assertEqual(coach.match_spoken_blocks_in_text("It depends on."), [])
+        self.assertNotIn("depends_on", coach.match_spoken_blocks_in_text("It depends on to our customers."))
+
+        # 2) Topic A (3 voice days) + Topic B (typed only) MUST stay at 'spoken', NOT 'mastered'!
+        conn = storage.get_conn()
+        try:
+            topics_db.record_spoken_block_uses_in_conn(conn, ["depends_on"], "2026-12-28", unit_id="u_A", independent=True, is_voice=True)
+            topics_db.record_spoken_block_uses_in_conn(conn, ["depends_on"], "2026-12-29", unit_id="u_A", independent=True, is_voice=True)
+            topics_db.record_spoken_block_uses_in_conn(conn, ["depends_on"], "2026-12-30", unit_id="u_A", independent=True, is_voice=True)
+            # Topic B typed only!
+            topics_db.record_spoken_block_uses_in_conn(conn, ["depends_on"], "2026-12-31", unit_id="u_B", independent=True, is_voice=False)
+            conn.commit()
+        finally:
+            conn.close()
+        st_map = topics_db.get_all_spoken_block_stats()
+        self.assertEqual(st_map["depends_on"]["mastery_level"], "spoken")
+
+        # 3) Evening script includes tonight_speak.initial_attempt even with 0 daytime chat turns,
+        #    AND tonight mistake records into weakness_events, AND stale session_id returns 409, AND phase='reaction' works!
+        u_read = self.client.post("/api/topics", json={"kind": "paste", "input": "A software company wants to raise prices again.", "title": "Price Hike"}).json()
+        ruid = u_read["id"]
+        ts1_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "title_zh": "今晚开口 · 涨价判断",
+                "prompt_zh": "你支持这家公司现在涨价吗？",
+                "help_layers": {"idea_zh": "想想客户流失", "frame_zh": "取决于……", "starter_en": "It depends on ..."},
+                "twist_en": "We ran a quick survey last week and the results were surprising.",
+                "twist_zh": "上周调研结果很意外。",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ts1_llm):
+            r_ts1 = self.client.post(f"/api/topics/{ruid}/tonight/start", json={"force": False})
+        self.assertEqual(r_ts1.status_code, 200)
+        ts1_id = r_ts1.json()["tonight_speak"]["id"]
+
+        ev_err_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "clear": True, "has_fix": True, "verdict_zh": "大意清楚，改一处介词。",
+                "original_span": "depends on to", "fixed_span": "depends on",
+                "reason_zh": "depend on 后直接接名词或从句，不加 to。", "asked_followup": True,
+                "partner_reply_en": "Half of our users said they might switch.",
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ev_err_llm):
+            r_init = self.client.post(
+                f"/api/topics/{ruid}/tonight/evaluate",
+                json={
+                    "phase": "initial",
+                    "session_id": ts1_id,
+                    "text": "I would wait until September because retail sales are stronger and it depends on to users.",
+                    "used_voice": True,
+                    "help_level": 0,
+                    "saw_demo": False,
+                },
+            )
+        self.assertEqual(r_init.status_code, 200, r_init.text)
+        # Error span 'depends on to' must NOT award depends_on credit!
+        self.assertNotIn("depends_on", r_init.json()["attempt"]["used_block_ids"])
+        # Verified tonight mistake MUST enter weakness_events!
+        conn = storage.get_conn()
+        try:
+            wk_ev = conn.execute("SELECT * FROM weakness_events WHERE unit_id = ?", (ruid,)).fetchall()
+        finally:
+            conn.close()
+        self.assertGreaterEqual(len(wk_ev), 1)
+
+        # Evening script generation MUST receive the September opinion from tonight_speak.initial_attempt!
+        captured_prompts: list[str] = []
+        ev_script_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "title_zh": "今晚 30 秒口语示范",
+                "context_zh": "基于你的 September 观点",
+                "used_phrases": [],
+                "sentences": [
+                    {"en": "I would actually wait until September before raising prices again.", "zh": "我会等到九月再涨价。", "highlight": ""},
+                    {"en": "Retail sales are usually much stronger then, so fewer customers will leave.", "zh": "九月零售旺季，客户流失会少很多。", "highlight": ""},
+                    {"en": "It really depends on how sensitive users are right now.", "zh": "主要看用户现在对价格有多敏感。", "highlight": ""},
+                ],
+            }),
+        }
+        def _capture_ev(prompt: str, *args, **kwargs):
+            captured_prompts.append(prompt)
+            return ev_script_llm
+
+        with mock.patch("backend.plugins.llm_client.generate_text", side_effect=_capture_ev):
+            r_es = self.client.post(f"/api/topics/{ruid}/practice/evening-script", json={"force": True})
+        self.assertEqual(r_es.status_code, 200, r_es.text)
+        self.assertTrue(any("September" in p for p in captured_prompts))
+
+        # Reaction 3rd step works!
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ev_err_llm):
+            r_react = self.client.post(
+                f"/api/topics/{ruid}/tonight/evaluate",
+                json={"phase": "reaction", "session_id": ts1_id, "text": "In that case, I would hold off for now.", "used_voice": True, "help_level": 0},
+            )
+        self.assertEqual(r_react.status_code, 200, r_react.text)
+        self.assertIsNotNone(r_react.json()["tonight_speak"].get("reaction_attempt"))
+
+        # Force new prompt archives previous session into tonight_history AND rejects stale session_id with 409!
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ts1_llm):
+            r_ts2 = self.client.post(f"/api/topics/{ruid}/tonight/start", json={"force": True})
+        self.assertEqual(r_ts2.status_code, 200)
+        self.assertGreaterEqual(len(r_ts2.json()["unit"]["snapshot"]["practice"].get("tonight_history") or []), 1)
+        r_stale = self.client.post(
+            f"/api/topics/{ruid}/tonight/evaluate",
+            json={"phase": "initial", "session_id": ts1_id, "text": "Late stale answer.", "used_voice": True, "help_level": 0},
+        )
+        self.assertEqual(r_stale.status_code, 409)
+        self.assertEqual(r_stale.json()["detail"]["code"], "STALE_TONIGHT_SESSION")
+
+        # 4) Personal favorite block enters new-topic scaffold AND cross-topic want_speak=1 vocab increments recall!
+        rp = self.client.post("/api/spoken-blocks/personal", json={"phrase": "I would hold off on ...", "meaning_zh": "先观望"}).json()
+        pb_id = rp["item"]["id"]
+        conn = storage.get_conn()
+        try:
+            conn.execute(
+                """
+                INSERT INTO reading_vocab (id, word, word_key, zh, unit_id, added_day, status, want_speak, created_at, updated_at)
+                VALUES ('v_switch_1', 'switch', 'switch', '切换', ?, '2026-12-30', 'to_learn', 1, '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')
+                """,
+                (ruid,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        u_new = self.client.post("/api/topics", json={"kind": "paste", "input": "AI data center capex debate.", "title": "AI Capex"}).json()
+        nuid = u_new["id"]
+        q_new_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "reply": "Would you invest in AI infrastructure now?",
+                "purpose": "followup",
+                "scaffold": {"chunk_ids": ["to_be_honest", "my_worry_is"], "words": [{"word": "switch", "zh": "切换", "from_article": True}]},
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=q_new_llm):
+            u_q = self.client.post(f"/api/topics/{nuid}/questions", json={"daily_mode": True}).json()
+        last_coach = u_q["snapshot"]["chat"]["turns"][-1]
+        sc_chunk_ids = [c.get("id") for c in (last_coach.get("scaffold") or {}).get("chunks") or []]
+        self.assertIn(pb_id, sc_chunk_ids)
+
+        # Learner uses `switch` in new topic -> increments recalled_count!
+        t_sw = self.client.post(
+            f"/api/topics/{nuid}/turns",
+            json={"question_id": last_coach["id"], "text": "I would hold off on buying because users might switch fast."},
+        )
+        self.assertEqual(t_sw.status_code, 200)
+        conn = storage.get_conn()
+        try:
+            rc = conn.execute("SELECT recalled_count FROM reading_vocab WHERE id='v_switch_1'").fetchone()["recalled_count"]
+        finally:
+            conn.close()
+        self.assertEqual(rc, 1)
+
+    # ---- V2.8.1 Workflow Connectors: Custom 30s Spoken Script Paste + Direct Paste-to-Chat ----
+    def test_V281_custom_evening_script_and_direct_paste_chat(self) -> None:
+        self._enable_mock_keys()
+
+        # 1) Direct paste-to-chat (Chinese + English Gemini summary, 0 LLM calls on create & NO /prepare call!)
+        gemini_summary = "今天看了 Gemini 总结的微软云业务分析：Azure AI capex is surging, raising margin questions."
+        with mock.patch("backend.plugins.llm_client.generate_text") as m_create_llm:
+            u_direct = self.client.post(
+                "/api/topics",
+                json={"kind": "paste", "input": gemini_summary, "title": "微软云业务分析", "daily_entry": "article"},
+            ).json()
+            self.assertEqual(m_create_llm.call_count, 0)
+        duid = u_direct["id"]
+        self.assertEqual(u_direct["snapshot"]["source"]["raw_text"], gemini_summary)
+
+        captured_q_prompts: list[str] = []
+        q_open_llm = {
+            "ok": True, "provider": "gemini", "model": "gemini-3.8-flash",
+            "text": json.dumps({
+                "reply": "You just read about Azure's AI spending surge. Are you worried about margins?",
+                "purpose": "opening",
+                "scaffold": {"chunk_ids": ["my_worry_is", "depends_on"], "words": [{"word": "margin", "zh": "利润率"}]},
+            }),
+        }
+        def _cap_q(prompt: str, *args, **kwargs):
+            captured_q_prompts.append(prompt)
+            return q_open_llm
+
+        with mock.patch("backend.plugins.llm_client.generate_text", side_effect=_cap_q):
+            r_open = self.client.post(f"/api/topics/{duid}/questions", json={"daily_mode": True})
+        self.assertEqual(r_open.status_code, 200, r_open.text)
+        # Verbatim pasted Gemini summary MUST reach the LLM prompt even without reading!
+        self.assertTrue(any("Azure AI capex is surging" in p for p in captured_q_prompts))
+
+        # 2) Custom 30s spoken English script paste (0 LLM calls!)
+        custom_30s = (
+            "To be honest, I'm not worried about the short-term margin dip. "
+            "It really depends on whether enterprise customers keep renewing their AI contracts. "
+            "If switching costs stay high, the spending should pay off."
+        )
+        with mock.patch("backend.plugins.llm_client.generate_text") as m_llm:
+            r_custom = self.client.put(
+                f"/api/topics/{duid}/practice/evening-script/custom",
+                json={"text": custom_30s, "title_zh": "我的微软 30s 观点"},
+            )
+            self.assertEqual(m_llm.call_count, 0)
+        self.assertEqual(r_custom.status_code, 200, r_custom.text)
+        es = r_custom.json()["evening_script"]
+        self.assertEqual(es["source"], "custom")
+        self.assertEqual(len(es["sentences"]), 3)
+        self.assertEqual(es["sentences"][0]["id"], "es_1")
+        self.assertGreaterEqual(es["word_count"], 25)
+
+        # Speakable text resolver resolves both full script & single sentence for TTS/Studio!
+        fresh_u = topics_db.get_unit(duid)
+        full_resolved, _ = topic_service._resolve_speakable_text(fresh_u["snapshot"], "evening_full", "evening_script")
+        sent1_resolved, _ = topic_service._resolve_speakable_text(fresh_u["snapshot"], "es_1", "evening_script")
+        self.assertIn("switching costs", full_resolved)
+        self.assertIn("margin dip", sent1_resolved)
+
+        # Validation guards: >700 chars -> 422, <5 words -> 422, stale pack_id -> 409
+        r_long = self.client.put(
+            f"/api/topics/{duid}/practice/evening-script/custom",
+            json={"text": "word " * 160},
+        )
+        self.assertEqual(r_long.status_code, 422)
+        self.assertEqual(r_long.json()["detail"]["code"], "CUSTOM_SCRIPT_TOO_LONG")
+
+        r_short = self.client.put(
+            f"/api/topics/{duid}/practice/evening-script/custom",
+            json={"text": "Too short."},
+        )
+        self.assertEqual(r_short.status_code, 422)
+        self.assertEqual(r_short.json()["detail"]["code"], "CUSTOM_SCRIPT_TOO_SHORT")
+
+        r_stale_pk = self.client.put(
+            f"/api/topics/{duid}/practice/evening-script/custom",
+            json={"text": custom_30s, "pack_id": "pk_wrong_stale"},
+        )
+        self.assertEqual(r_stale_pk.status_code, 409)
+        self.assertEqual(r_stale_pk.json()["detail"]["code"], "STALE_PRACTICE_PACK")
 
 
 if __name__ == "__main__":
