@@ -12,7 +12,7 @@ from fastapi import UploadFile
 from backend.core.audio_utils import convert_to_wav16k, get_audio_duration, validate_audio_quality
 from backend.core.reference_service import analyze_material_reference_safe, create_material_from_wav_in_conn
 from backend.db import storage, topics as topics_db
-from backend.plugins import article_search, azure_tts, elevenlabs_tts, groq_asr
+from backend.plugins import article_search, azure_tts, elevenlabs_tts, gemini_tts, groq_asr
 from backend.topics import coach, daily_catalog, reading, scheduler
 from backend.topics.schemas import (
     AddUnknownWordsRequest,
@@ -22,6 +22,7 @@ from backend.topics.schemas import (
     CreateTransferRequest,
     CreateTurnRequest,
     CustomEveningScriptRequest,
+    ChatAssistRequest,
     DayPackRequest,
     DismissEventRequest,
     ExposureRequest,
@@ -82,6 +83,14 @@ def get_external_consent(settings: dict[str, str] | None = None) -> dict[str, An
     }
 
 
+def _prefer_openai_settings(settings: dict[str, str]) -> dict[str, str]:
+    """Prefer OpenAI (user's selected OpenAI model) for text chat, scaffold, polish & Help-Me co-pilot."""
+    out = dict(settings)
+    if (out.get("openai_api_key") or "").strip():
+        out["llm_provider"] = "openai"
+    return out
+
+
 def has_external_consent(settings: dict[str, str], scope: str) -> bool:
     c = get_external_consent(settings)
     if not c["acknowledged"]:
@@ -103,7 +112,7 @@ def require_external_consent(
     if has_external_consent(settings, scope):
         return
     scope_info = {
-        "llm": (settings.get("llm_provider") or "gemini", "文章正文、对话文本或学习指令"),
+        "llm": (settings.get("llm_provider") or "openai", "文章正文、对话文本或学习指令"),
         "asr": ("Groq Whisper", "当前一段语音录音（WAV）"),
         "tts": ("Azure Speech TTS", "当前选中的英文整句文本"),
         "search": (settings.get("search_provider") or "search", "精简的主题检索关键词与时间窗口"),
@@ -173,7 +182,9 @@ def _capabilities() -> dict[str, Any]:
         "asr_ready": cfg["asr_ready"],
         "azure_ready": cfg["azure"],
         "elevenlabs_ready": cfg.get("elevenlabs", False),
+        "gemini_tts_ready": cfg.get("gemini", False),
         "tts_provider": pub["values"].get("tts_provider") or "auto",
+        "gemini_tts_voice": pub["values"].get("gemini_tts_voice") or gemini_tts.DEFAULT_VOICE,
         "default_voice": pub["values"].get("tts_voice") or azure_tts.DEFAULT_VOICE,
         "coach_auto_play": pub["values"].get("coach_auto_play") == "1",
         "external_consent": consent,
@@ -1332,7 +1343,7 @@ def create_question(unit_id: str, body: QuestionRequest, if_match: str | None, i
         turns=turns,
         focus_chunks=focus_chunks,
         due_expressions=due_exprs,
-        settings=settings,
+        settings=_prefer_openai_settings(settings) if is_daily_mode else settings,
         turn_mode=turn_mode,
         due_weaknesses=due_weaknesses,
         is_closing_reply=is_closing,
@@ -1830,6 +1841,28 @@ def create_learner_turn(
         if cross_topic_recalled_vids:
             topics_db.record_cross_topic_vocab_recall_in_conn(conn, cross_topic_recalled_vids)
 
+        # Sanitize & deduplicate pre-send Tab Help-Me rescues so Stage-3 consolidation remembers them!
+        assist_rescues_clean: list[dict[str, str]] = []
+        seen_rescue_keys: set[tuple[str, str]] = set()
+        for ar in (body.assist_rescues or [])[:12]:
+            after_txt = (ar.after or "").strip()[:160]
+            if not after_txt:
+                continue
+            before_txt = (ar.before or "").strip()[:120]
+            rkey = (ar.kind, after_txt.lower())
+            if rkey in seen_rescue_keys:
+                continue
+            seen_rescue_keys.add(rkey)
+            assist_rescues_clean.append(
+                {
+                    "kind": ar.kind,
+                    "before": before_txt,
+                    "after": after_txt,
+                    "reason_zh": (ar.reason_zh or "").strip()[:160],
+                }
+            )
+        rescue_after_joined = " ".join(x["after"].lower() for x in assist_rescues_clean)
+
         turn_id = f"t_{uuid.uuid4().hex[:8]}"
         now_iso = topics_db.utc_now_iso()
         l_day = scheduler.local_day_for_tz(body.timezone)
@@ -1844,6 +1877,8 @@ def create_learner_turn(
                 # Independent ONLY if user did NOT have full English revealed for this block this turn
                 # (either scaffold was hidden, OR block was in masked/intent_only/retired stage and NOT revealed!)
                 if bid in revealed_set:
+                    is_indep = False
+                elif rescue_after_joined and bid in coach.UNIVERSAL_BLOCKS_BY_ID and coach.UNIVERSAL_BLOCKS_BY_ID[bid].get("speak", "").lower() in rescue_after_joined:
                     is_indep = False
                 elif not body.scaffold_visible:
                     is_indep = True
@@ -1872,6 +1907,7 @@ def create_learner_turn(
             "help_requested": help_requested,
             "raw_help_requested": raw_has_zh_help,
             "scaffold_visible": bool(body.scaffold_visible),
+            "assist_rescues": assist_rescues_clean,
             "used_vocab_words": used_vocab_words,
             "used_block_ids": used_block_ids,
             "asr_disputed": asr_disputed,
@@ -2640,21 +2676,29 @@ def _resolve_tts_plan(
     variant: str,
     settings: dict[str, str],
     requested_voice: str | None,
+    requested_provider: str | None = None,
 ) -> dict[str, Any]:
     """
     Single source of truth for TTS provider routing, consent target disclosure, and drill cache key!
     Ensures consent dialog, actual execution, and drill reuse ALWAYS agree 100%.
     """
-    provider_pref = (settings.get("tts_provider") or "auto").strip().lower()
+    req_prov = (requested_provider or "").strip().lower()
+    provider_pref = req_prov if req_prov in ("gemini_tts", "elevenlabs", "azure") else (settings.get("tts_provider") or "auto").strip().lower()
+    gem_key = (settings.get("gemini_api_key") or "").strip()
     el_key = (settings.get("elevenlabs_api_key") or "").strip()
     az_ok = bool(settings.get("azure_speech_key") and settings.get("azure_speech_region"))
+    gem_voice = (settings.get("gemini_tts_voice") or gemini_tts.DEFAULT_VOICE).strip()
+    gem_model = (settings.get("gemini_tts_model") or gemini_tts.DEFAULT_MODEL).strip()
     el_voice = (settings.get("elevenlabs_voice_id") or elevenlabs_tts.DEFAULT_VOICE_ID).strip()
     el_model = (settings.get("elevenlabs_model_id") or elevenlabs_tts.DEFAULT_MODEL_ID).strip()
     az_voice = (requested_voice or settings.get("tts_voice") or azure_tts.DEFAULT_VOICE).strip()
 
     primary: str | None = None
     fallback: str | None = None
-    if provider_pref == "azure":
+    if provider_pref == "gemini_tts":
+        primary = "gemini_tts" if gem_key else None
+        # Allow graceful fallback ONLY when not explicitly forced via settings="gemini_tts" with no fallback? Keep strict when explicit!
+    elif provider_pref == "azure":
         primary = "azure" if az_ok else None
     elif provider_pref == "elevenlabs":
         primary = "elevenlabs" if el_key else None
@@ -2666,13 +2710,20 @@ def _resolve_tts_plan(
         )
         if want_el:
             primary = "elevenlabs"
-            fallback = "azure" if az_ok else None
+            fallback = "azure" if az_ok else ("gemini_tts" if gem_key else None)
         elif az_ok:
             primary = "azure"
+            fallback = "gemini_tts" if gem_key else None
+        elif gem_key:
+            primary = "gemini_tts"
         elif el_key:
             primary = "elevenlabs"
 
-    if primary == "elevenlabs":
+    if primary == "gemini_tts":
+        target_label = f"Google Gemini 3.8 TTS（{gem_model} · {gem_voice}）"
+        effective_voice = gem_voice
+        effective_model = gem_model
+    elif primary == "elevenlabs":
         target_label = "ElevenLabs TTS（异常时回退 Azure Speech）" if fallback == "azure" else "ElevenLabs TTS"
         effective_voice = el_voice
         effective_model = el_model
@@ -2681,8 +2732,12 @@ def _resolve_tts_plan(
         effective_voice = az_voice
         effective_model = "azure_neural"
     else:
-        target_label = "Azure Speech TTS" if provider_pref == "azure" else "ElevenLabs / Azure TTS"
-        effective_voice = az_voice if provider_pref == "azure" else el_voice
+        target_label = (
+            "Google Gemini 3.8 TTS"
+            if provider_pref == "gemini_tts"
+            else ("Azure Speech TTS" if provider_pref == "azure" else "Gemini / ElevenLabs / Azure TTS")
+        )
+        effective_voice = gem_voice if provider_pref == "gemini_tts" else (az_voice if provider_pref == "azure" else el_voice)
         effective_model = ""
 
     if variant == "evening_script":
@@ -2697,6 +2752,8 @@ def _resolve_tts_plan(
         "fallback": fallback,
         "voice": effective_voice,
         "model_id": effective_model,
+        "gem_voice": gem_voice,
+        "gem_model": gem_model,
         "az_voice": az_voice,
         "el_voice": el_voice,
         "el_model": el_model,
@@ -2713,23 +2770,47 @@ def _synthesize_topic_tts(
     requested_voice: str | None,
     rate: float,
     plan: dict[str, Any] | None = None,
+    requested_provider: str | None = None,
 ) -> dict[str, Any]:
     """Execute TTS strictly according to `_resolve_tts_plan`."""
-    p = plan or _resolve_tts_plan(text=text, variant=variant, settings=settings, requested_voice=requested_voice)
+    p = plan or _resolve_tts_plan(
+        text=text,
+        variant=variant,
+        settings=settings,
+        requested_voice=requested_voice,
+        requested_provider=requested_provider,
+    )
     primary = p["primary"]
     fallback = p["fallback"]
     if not primary:
-        pref = (settings.get("tts_provider") or "auto").strip().lower()
+        pref = (requested_provider or settings.get("tts_provider") or "auto").strip().lower()
         msg = (
-            "当前策略为「仅使用 Azure Speech」，但尚未配置 Azure Speech Key / Region。"
-            if pref == "azure"
+            "当前策略为「Gemini 3.8 TTS」，但尚未配置 Gemini API Key。"
+            if pref == "gemini_tts"
             else (
-                "当前策略为「仅使用 ElevenLabs」，但尚未配置 ElevenLabs API Key。"
-                if pref == "elevenlabs"
-                else "尚未配置 ElevenLabs 或 Azure Speech 语音合成密钥，请前往设置页填写。"
+                "当前策略为「仅使用 Azure Speech」，但尚未配置 Azure Speech Key / Region。"
+                if pref == "azure"
+                else (
+                    "当前策略为「仅使用 ElevenLabs」，但尚未配置 ElevenLabs API Key。"
+                    if pref == "elevenlabs"
+                    else "尚未配置 Gemini、ElevenLabs 或 Azure Speech 语音合成密钥，请前往设置页填写。"
+                )
             )
         )
         return {"ok": False, "code": "TTS_UNCONFIGURED", "retryable": False, "message": msg}
+
+    if primary == "gemini_tts":
+        gem_res = gemini_tts.synthesize_speech(
+            text=text,
+            api_key=settings.get("gemini_api_key", ""),
+            output_dir=storage.AUDIO_DIR,
+            voice=p["gem_voice"],
+            model_id=p["gem_model"],
+        )
+        if gem_res.get("ok"):
+            return gem_res
+        if fallback != "azure" and fallback != "elevenlabs":
+            return gem_res
 
     el_err: dict[str, Any] | None = None
     if primary == "elevenlabs":
@@ -2744,10 +2825,21 @@ def _synthesize_topic_tts(
         if el_res.get("ok"):
             return el_res
         el_err = el_res
+        if fallback == "gemini_tts":
+            gem_fb = gemini_tts.synthesize_speech(
+                text=text,
+                api_key=settings.get("gemini_api_key", ""),
+                output_dir=storage.AUDIO_DIR,
+                voice=p["gem_voice"],
+                model_id=p["gem_model"],
+            )
+            if gem_fb.get("ok"):
+                return gem_fb
+            return el_err
         if fallback != "azure":
             return el_res
 
-    max_c = 700 if variant == "evening_script" else azure_tts.MAX_SENTENCE_CHARS
+    max_c = 1200 if variant == "evening_script" else azure_tts.MAX_SENTENCE_CHARS
     az_res = azure_tts.synthesize_sentence(
         text=text,
         speech_key=settings.get("azure_speech_key", ""),
@@ -2762,6 +2854,16 @@ def _synthesize_topic_tts(
         az_res["model_id"] = "azure_neural"
         az_res.setdefault("word_timings", [])
         return az_res
+    if fallback == "gemini_tts":
+        gem_fb2 = gemini_tts.synthesize_speech(
+            text=text,
+            api_key=settings.get("gemini_api_key", ""),
+            output_dir=storage.AUDIO_DIR,
+            voice=p["gem_voice"],
+            model_id=p["gem_model"],
+        )
+        if gem_fb2.get("ok"):
+            return gem_fb2
     return el_err or az_res
 
 
@@ -2777,6 +2879,7 @@ def synthesize_topic_speech(unit_id: str, body: SpeechRequest) -> dict[str, Any]
         variant=body.variant,
         settings=settings,
         requested_voice=body.voice,
+        requested_provider=body.provider,
     )
     if plan["primary"]:
         require_external_consent(
@@ -2795,6 +2898,7 @@ def synthesize_topic_speech(unit_id: str, body: SpeechRequest) -> dict[str, Any]
         requested_voice=body.voice,
         rate=body.rate,
         plan=plan,
+        requested_provider=body.provider,
     )
     if not res.get("ok"):
         status = 503 if res.get("code") == "TTS_UNCONFIGURED" else (422 if res.get("code") in ("TEXT_TOO_LONG", "INVALID_VOICE", "INVALID_RATE") else 502)
@@ -2827,7 +2931,7 @@ def synthesize_topic_speech(unit_id: str, body: SpeechRequest) -> dict[str, Any]
         "audio_id": audio_meta["audio_id"],
         "audio_url": f"/api/topics/{unit_id}/audio/{audio_meta['audio_id']}",
         "voice": res["voice"],
-        "rate": res["rate"],
+        "rate": res.get("rate", body.rate),
         "cached": res["cached"],
         "duration_sec": res["duration_sec"],
         "text": text,
@@ -2874,6 +2978,7 @@ def create_topic_drill(
             variant=body.variant,
             settings=settings,
             requested_voice=body.voice,
+            requested_provider=body.provider,
         )
 
         # P1-08 fix: match existing drill reuse against ACTUAL (provider, model_id, voice, rate, text)!
@@ -5047,7 +5152,7 @@ def generate_unit_turn_scaffold(unit_id: str, body: ScaffoldRequest) -> dict[str
         level=level,
         article_unknown_words=art_words,
         reading_excerpt=reading_excerpt,
-        settings=settings,
+        settings=_prefer_openai_settings(settings),
         personal_favorite_blocks=personal_favs,
     )
     if not res.get("ok"):
@@ -5108,7 +5213,7 @@ def polish_unit_turn(unit_id: str, turn_id: str) -> dict[str, Any]:
         coach_question=coach_q_text,
         level=level,
         scaffold_chunks=scaffold_chunks,
-        settings=settings,
+        settings=_prefer_openai_settings(settings),
     )
     if not res.get("ok"):
         raise_topic_error(502, "LLM_INVALID_OUTPUT", "微调生成失败，请重试。", retryable=True, unit_id=unit_id)
@@ -5131,6 +5236,54 @@ def polish_unit_turn(unit_id: str, turn_id: str) -> dict[str, Any]:
         conn.close()
 
     return {"ok": True, "cached": False, "turn_id": turn_id, "polish": polish_obj}
+
+
+def assist_chat_input(unit_id: str, body: ChatAssistRequest) -> dict[str, Any]:
+    """
+    Live always-available 'Help Me' chat co-pilot (prefers OpenAI model from Settings).
+    Handles empty draft (reply starters), half-typed English (live grammar tip + continuations),
+    and Chinese / mixed Chinese-English drafts (idiomatic spoken rescue chunks + natural sentence).
+    """
+    conn = storage.get_conn()
+    try:
+        unit = topics_db.get_unit_in_conn(conn, unit_id)
+        if not unit:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        snap = unit["snapshot"]
+        turns = (snap.get("chat") or {}).get("turns") or []
+        coach_turns = [t for t in turns if t.get("role") == "coach"]
+        target_coach = None
+        if body.question_id:
+            target_coach = next((t for t in coach_turns if t.get("id") == body.question_id), None)
+        if not target_coach and coach_turns:
+            target_coach = coach_turns[-1]
+        coach_last = str((target_coach or {}).get("text") or "")
+        level = str((snap.get("reading") or {}).get("level") or "B1+")
+    finally:
+        conn.close()
+
+    settings = _prefer_openai_settings(storage.get_all_settings())
+    if not (settings.get("gemini_api_key") or settings.get("openai_api_key")):
+        raise_topic_error(503, "LLM_UNCONFIGURED", "尚未配置文本模型，无法启动实时 Help Me 联想。", unit_id=unit_id)
+    require_external_consent(settings, "llm", unit_id=unit_id)
+
+    res = coach.assist_chat_draft(
+        topic_title=unit["title"],
+        coach_last_reply=coach_last,
+        recent_turns=turns[-6:],
+        draft=body.draft,
+        level=level,
+        settings=settings,
+    )
+    if not res.get("ok"):
+        raise_topic_error(502, "LLM_INVALID_OUTPUT", "实时联想暂时失败，请稍后重试。", retryable=True, unit_id=unit_id)
+
+    return {
+        "ok": True,
+        "provider": res.get("provider") or settings.get("llm_provider") or "openai",
+        "model": res.get("model") or settings.get("openai_model") or "",
+        "assist": res["data"],
+    }
 
 
 # ---- V2.6 Progressive Targeted Mistake Drills & Evening Spoken Script ----
@@ -5261,9 +5414,11 @@ def start_targeted_practice(unit_id: str, body: PracticeStartRequest) -> dict[st
         fsnap["practice"] = practice_obj
         topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
 
-        # P0-05 fix: ONLY record VERIFIED mistakes tied to a real learner turn_id (`source_ref=turn:{tid}`)!
+        # P0-05 fix: ONLY record VERIFIED mistakes OR real Tab-rescued struggles tied to a real learner turn_id (`source_ref=turn:{tid}`)!
         for tgt in targets_to_record:
-            if not tgt.get("verified_mistake") or not tgt.get("wrong_example") or not tgt.get("source_turn_id"):
+            if not tgt.get("verified_mistake") or not tgt.get("source_turn_id"):
+                continue
+            if not tgt.get("wrong_example") and not tgt.get("from_tab_assist"):
                 continue
             cat = tgt.get("category") or "collocation"
             if cat == "pattern":
@@ -5541,6 +5696,32 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
                 "unit": sanitize_unit_for_client(unit),
             }
 
+        # Collect recently used speaking framework IDs across recent units + current unit (for anti-repetition rotation!)
+        recent_fw_ids: list[str] = []
+        cur_ev_fw = str((prac.get("evening_script") or {}).get("framework_id") or "").strip()
+        if cur_ev_fw:
+            recent_fw_ids.append(cur_ev_fw)
+        recent_rows = conn.execute(
+            "SELECT snapshot_json FROM topic_units WHERE id != ? AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 6",
+            (unit_id,),
+        ).fetchall()
+        for rr in recent_rows:
+            try:
+                rs = json.loads(rr["snapshot_json"] or "{}")
+                rfw = str(((rs.get("practice") or {}).get("evening_script") or {}).get("framework_id") or "").strip()
+                if rfw and rfw not in recent_fw_ids:
+                    recent_fw_ids.append(rfw)
+            except Exception:
+                continue
+
+        # Also extract phrases rescued via Tab during daytime chat!
+        tab_rescued_phrases: list[str] = []
+        for lt in active_learner_turns:
+            for ar in lt.get("assist_rescues") or []:
+                af = str((ar or {}).get("after") or "").strip()
+                if af and af not in tab_rescued_phrases:
+                    tab_rescued_phrases.append(af)
+
         targets = prac.get("targets") or []
         # P1-02 fix: ONLY take verified PASSED Stage-2 sentences!
         mastered_sents: list[str] = []
@@ -5608,6 +5789,10 @@ def generate_practice_evening_script(unit_id: str, body: PracticeEveningScriptRe
         settings=settings,
         reading_excerpt=reading_excerpt,
         learner_chat_points=learner_chat_points,
+        duration_tier=body.duration_tier,
+        preferred_framework_id=body.framework_id,
+        recent_framework_ids=recent_fw_ids,
+        tab_rescued_phrases=tab_rescued_phrases,
     )
     if not res.get("ok"):
         raise_topic_error(502, "LLM_INVALID_OUTPUT", "生成晚间口语短文失败，请重试。", retryable=True, unit_id=unit_id)
@@ -6055,5 +6240,162 @@ def evaluate_tonight_speak(unit_id: str, body: TonightSpeakEvaluateRequest) -> d
         "phase": body.phase,
         "attempt": attempt_rec,
         "tonight_speak": fts,
+        "unit": sanitize_unit_for_client(updated),
+    }
+
+
+def explain_chat_turn_deep(unit_id: str, turn_id: str) -> dict[str, Any]:
+    """
+    On-demand rich private-coach deep explanation for any learner chat turn's correction:
+    explains Chinese vs Native thinking, 3-tier idiomatic upgrades (casual / polite / native),
+    and 1-2 lookalike contrast memory cards. Cached onto the turn inside unit snapshot.
+    """
+    from backend.core.gemini_coach import _extract_json
+
+    unit = topics_db.get_unit(unit_id)
+    if not unit:
+        raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+
+    snap = unit.get("snapshot") or {}
+    turns = (snap.get("chat") or {}).get("turns") or []
+    target_idx = -1
+    target_turn: dict[str, Any] | None = None
+    prev_coach_text = ""
+    for i, t in enumerate(turns):
+        if t.get("role") == "coach" and t.get("text"):
+            prev_coach_text = str(t.get("text") or "")
+        if t.get("id") == turn_id and t.get("role") == "learner":
+            target_idx = i
+            target_turn = t
+            break
+
+    if not target_turn:
+        raise_topic_error(404, "TURN_NOT_FOUND", "未找到该条学习者发言。", unit_id=unit_id)
+
+    if isinstance(target_turn.get("deep_explain"), dict) and target_turn["deep_explain"].get("native_mindset_zh"):
+        return {
+            "ok": True,
+            "cached": True,
+            "deep_explain": target_turn["deep_explain"],
+            "unit": sanitize_unit_for_client(unit),
+        }
+
+    settings = storage.get_all_settings()
+    if not (settings.get("openai_api_key") or settings.get("gemini_api_key")):
+        raise_topic_error(400, "LLM_UNCONFIGURED", "请先在插件设置配置 OpenAI 或 Gemini API Key。", unit_id=unit_id)
+
+    learner_text = str(target_turn.get("edited") or target_turn.get("raw") or target_turn.get("text") or "").strip()
+    mp = target_turn.get("micro_polish") or {}
+    minimal_fix = str(mp.get("minimal_fix") or learner_text).strip()
+    short_note = str(mp.get("note_zh") or "").strip()
+
+    prompt = f"""你是一位极擅长把英语“讲透、讲活、讲得有画面感”的美式口语私教。
+学习者刚才在聊《{unit.get('title') or '日常话题'}》时说了下面这句话，并看到了简短纠错；现在他点击了「讲透这句」，希望彻底搞懂**为什么母语者这样说、换个场景怎么自然套用**。
+
+- 对方刚问的问题：{prev_coach_text[:220] or '（日常聊天）'}
+- 学习者原话：{learner_text}
+- 最小修正版：{minimal_fix}
+- 简短提示：{short_note or '无'}
+
+请严格只输出一个 ```json 代码块（大白话、接地气、不要堆砌晦涩语法术语）：
+```json
+{{
+  "native_mindset_zh": "2-3 句大白话讲清“中式直译思维 vs 英语母语者脑子里的画面”，让人瞬间豁然开朗",
+  "key_rule_zh": "1-2 句最值得记住的可迁移规律或高频搭配用法（带 1 个短例句）",
+  "upgrades": [
+    {{
+      "tier": "safe",
+      "label_zh": "保底自然版（最贴近你原话）",
+      "en": "顺着学习者原意微调后的自然英文整句",
+      "zh": "对应中文意思",
+      "when_zh": "适合什么场合 / 为什么顺口"
+    }},
+    {{
+      "tier": "casual",
+      "label_zh": "朋友随口聊版（美剧高频）",
+      "en": "美国人日常聊天最常脱口而出的地道说法",
+      "zh": "对应中文意思",
+      "when_zh": "适合日常聊天 / 怎么轻松接话"
+    }},
+    {{
+      "tier": "polished",
+      "label_zh": "进阶地道版（表达更有层次）",
+      "en": "更细腻、有说服力的地道表达",
+      "zh": "对应中文意思",
+      "when_zh": "适合深度讨论或职场表达"
+    }}
+  ],
+  "contrast_pairs": [
+    {{
+      "wrong_or_confused": "容易搞混的错误写法或近似表达（如 used to do）",
+      "right_or_target": "正确/目标表达（如 be used to doing）",
+      "diff_zh": "一句话点破区别 + 1 个生活反差例句"
+    }}
+  ]
+}}
+```"""
+
+    res = llm_client.generate_text(
+        prompt,
+        settings,
+        system_instruction="你是极具画面感的美式英语私教，擅长用大白话把语法搭配和母语思维讲透。严格只输出合法 JSON。",
+    )
+    if not res.get("ok"):
+        raise_topic_error(502, "LLM_INVALID_OUTPUT", res.get("message") or "深度讲解生成失败，请重试。", retryable=True, unit_id=unit_id)
+
+    parsed = _extract_json(res.get("text", "")) or {}
+    upgrades = []
+    for u in (parsed.get("upgrades") or [])[:3]:
+        if isinstance(u, dict) and str(u.get("en") or "").strip():
+            upgrades.append(
+                {
+                    "tier": str(u.get("tier") or "safe").strip(),
+                    "label_zh": str(u.get("label_zh") or "地道说法").strip(),
+                    "en": str(u.get("en") or "").strip(),
+                    "zh": str(u.get("zh") or "").strip(),
+                    "when_zh": str(u.get("when_zh") or "").strip(),
+                }
+            )
+    contrasts = []
+    for c in (parsed.get("contrast_pairs") or [])[:2]:
+        if isinstance(c, dict) and (c.get("diff_zh") or c.get("right_or_target")):
+            contrasts.append(
+                {
+                    "wrong_or_confused": str(c.get("wrong_or_confused") or "").strip(),
+                    "right_or_target": str(c.get("right_or_target") or "").strip(),
+                    "diff_zh": str(c.get("diff_zh") or "").strip(),
+                }
+            )
+
+    deep_data = {
+        "native_mindset_zh": str(parsed.get("native_mindset_zh") or short_note or "英语更习惯直接用核心动词+介词把画面说清楚。").strip(),
+        "key_rule_zh": str(parsed.get("key_rule_zh") or "").strip(),
+        "upgrades": upgrades,
+        "contrast_pairs": contrasts,
+        "model": str(res.get("model") or ""),
+    }
+
+    conn = storage.get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        fresh = topics_db.get_unit_in_conn(conn, unit_id)
+        if not fresh:
+            raise_topic_error(404, "UNIT_NOT_FOUND", "主题单元不存在。", unit_id=unit_id)
+        fsnap = json.loads(json.dumps(fresh["snapshot"]))
+        fturns = (fsnap.get("chat") or {}).get("turns") or []
+        for ft in fturns:
+            if ft.get("id") == turn_id:
+                ft["deep_explain"] = deep_data
+                break
+        topics_db.update_unit_in_conn(conn, unit_id, fresh["revision"], snapshot=fsnap, bump_revision=False)
+        conn.commit()
+        updated = topics_db.get_unit_in_conn(conn, unit_id)
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "cached": False,
+        "deep_explain": deep_data,
         "unit": sanitize_unit_for_client(updated),
     }

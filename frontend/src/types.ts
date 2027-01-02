@@ -586,3 +586,152 @@ export interface VoiceCoachDemoResponse {
   mode: "bilingual" | "english";
   cached: boolean;
 }
+
+export type PronunciationDiagramKind =
+  | "u_lax"
+  | "ae_open"
+  | "th_tongue"
+  | "r_curl"
+  | "dark_l"
+  | "unreleased_stop"
+  | "flap_t"
+  | "pitch_wave"
+  | "weak_form"
+  | "";
+
+export interface VoiceReviewFocusPoint {
+  tag_zh: string;
+  title_zh: string;
+  how_zh: string;
+  demo_en?: string;
+  diagram_kind?: PronunciationDiagramKind;
+  l1_trap_zh?: string;
+  practice_words?: string[];
+  mnemonic_zh?: string;
+}
+
+export interface AudioLessonChapter {
+  index: number;
+  title_zh: string;
+  tag_zh: string;
+  focus_en?: string;
+  key_points_zh: string[];
+  diagram_kind?: PronunciationDiagramKind;
+  spoken_script: string;
+  start_sec?: number;
+  end_sec?: number;
+}
+
+export interface MaterialAudioLesson {
+  ok?: boolean;
+  cached?: boolean;
+  id?: number;
+  material_id: number;
+  provider: VoiceReviewProvider;
+  llm_model?: string;
+  tts_model?: string;
+  tts_voice?: string;
+  audio_url: string;
+  duration_sec: number;
+  title_zh: string;
+  overview_zh: string;
+  chapters: AudioLessonChapter[];
+  full_script: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface MaterialAudioLessonsResponse {
+  ok: boolean;
+  exists: boolean;
+  default_provider: VoiceReviewProvider;
+  lessons: {
+    openai: MaterialAudioLesson | null;
+    gemini: MaterialAudioLesson | null;
+  };
+}
+
+export interface TimeMachineTake {
+  session_id: number;
+  material_id: number;
+  material_title: string;
+  audio_url: string;
+  duration_sec: number;
+  accuracy: number | null;
+  fluency: number | null;
+  prosody: number | null;
+  pitch_range_st: number | null;
+  issues_count: number;
+  created_at: string;
+}
+
+export interface TimeMachinePair {
+  kind: "same_material" | "journey_span";
+  material_id: number;
+  material_title: string;
+  takes_count: number;
+  before: TimeMachineTake;
+  after: TimeMachineTake;
+  delta_accuracy: number | null;
+  delta_prosody: number | null;
+}
+
+export interface TimeMachineResponse {
+  ok: boolean;
+  ready: boolean;
+  total_takes: number;
+  distinct_days: number;
+  pair: TimeMachinePair | null;
+  same_material_pairs: TimeMachinePair[];
+  highlights_zh: string[];
+}
+
+export type VoiceReviewProvider = "openai" | "gemini";
+
+export interface SessionVoiceReview {
+  ok: boolean;
+  exists?: boolean;
+  cached?: boolean;
+  note_id?: number;
+  starred?: boolean;
+  provider?: VoiceReviewProvider;
+  audio_url: string;
+  duration_sec?: number;
+  llm_model?: string;
+  tts_model?: string;
+  tts_voice?: string;
+  headline_zh: string;
+  strength_zh?: string;
+  focus_points: VoiceReviewFocusPoint[];
+  skip_note_zh?: string;
+  spoken_script: string;
+}
+
+export interface VoiceReviewArchiveItem {
+  id: number;
+  session_id: number;
+  material_id: number;
+  material_title: string;
+  provider: VoiceReviewProvider;
+  llm_model: string;
+  tts_voice: string;
+  audio_url: string;
+  duration_sec: number;
+  headline_zh: string;
+  strength_zh: string;
+  focus_points: VoiceReviewFocusPoint[];
+  skip_note_zh: string;
+  spoken_script: string;
+  starred: boolean;
+  created_at: string;
+}
+
+export interface SessionVoiceReviewsResponse {
+  ok: boolean;
+  exists: boolean;
+  default_provider: VoiceReviewProvider;
+  reviews: {
+    openai: SessionVoiceReview | null;
+    gemini: SessionVoiceReview | null;
+  };
+}

@@ -103,7 +103,7 @@ def generate_text(
     When allow_fallback=False (e.g. connectivity tests), strictly tests the requested provider.
     Optional `audio_parts`: list of (wav_bytes, mime_type, label) tuples for Gemini native audio diagnosis.
     """
-    provider = (settings.get("llm_provider") or "gemini").lower()
+    provider = (settings.get("llm_provider") or "openai").lower()
     gemini_key = settings.get("gemini_api_key") or ""
     openai_key = settings.get("openai_api_key") or ""
 

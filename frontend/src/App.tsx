@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AudioWaveform, BookOpenText, FolderPlus, Library, MoreHorizontal, Settings, SlidersHorizontal } from "lucide-react";
+import { AudioWaveform, BookOpenText, FolderPlus, Headphones, Library, MoreHorizontal, Settings, SlidersHorizontal } from "lucide-react";
 import { api } from "./api";
 import { topicsApi } from "./api/topics";
 import type { Material, PracticeSession, PublicSettings } from "./types";
@@ -8,8 +8,9 @@ import { TopicPage } from "./pages/TopicPage";
 import { StudioPage } from "./pages/StudioPage";
 import { LibraryPage, type LibrarySection } from "./pages/LibraryPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { EpubReaderPage } from "./pages/EpubReaderPage";
 
-type Page = "topics" | "studio" | "library" | "settings";
+type Page = "topics" | "epub" | "studio" | "library" | "settings";
 
 export default function App() {
   const [page, setPage] = useState<Page>("topics");
@@ -234,18 +235,18 @@ export default function App() {
 
   return (
     <div className="min-h-screen">
-      {/* V2.5 streamlined top nav: 今天 | 记录 | ⋯ */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xl">
+      {/* V2.5 streamlined top nav: 今天 | 听读 | 记录 | ⋯ */}
+      <header className="sticky top-0 z-30 border-b border-[#e5e8ee] bg-white/95 backdrop-blur-xl">
         <div className="mx-auto flex h-14 max-w-[1160px] items-center justify-between gap-2 px-4 sm:px-6">
           <button
             type="button"
             onClick={handleGoToday}
             className="flex items-center gap-2.5 text-left"
           >
-            <div className="grid size-8 place-items-center rounded-[10px] bg-sky-600 text-white">
+            <div className="grid size-8 place-items-center rounded-[10px] bg-[#1d5fd1] text-white">
               <AudioWaveform className="size-5" />
             </div>
-            <span className="text-[15px] font-semibold tracking-tight text-slate-900">Master</span>
+            <span className="text-[15px] font-semibold tracking-tight text-[#142037]">Master</span>
           </button>
 
           <nav aria-label="主导航" className="flex h-full items-center gap-1 sm:gap-3">
@@ -255,8 +256,8 @@ export default function App() {
               onClick={handleGoToday}
               className={`inline-flex h-full items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition ${
                 page === "topics" && !topicFullMode
-                  ? "border-sky-600 text-sky-700"
-                  : "border-transparent text-slate-500 hover:text-slate-900"
+                  ? "border-[#1d5fd1] text-[#174eb0]"
+                  : "border-transparent text-slate-500 hover:text-[#142037]"
               }`}
             >
               <BookOpenText className="h-4 w-4" />
@@ -265,12 +266,26 @@ export default function App() {
 
             <button
               type="button"
+              aria-current={page === "epub" ? "page" : undefined}
+              onClick={() => navigate("epub")}
+              className={`inline-flex h-full items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition ${
+                page === "epub"
+                  ? "border-[#1d5fd1] text-[#174eb0]"
+                  : "border-transparent text-slate-500 hover:text-[#142037]"
+              }`}
+            >
+              <Headphones className="h-4 w-4" />
+              听读
+            </button>
+
+            <button
+              type="button"
               aria-current={page === "library" ? "page" : undefined}
               onClick={() => navigate("library")}
               className={`inline-flex h-full items-center gap-1.5 border-b-2 px-3 text-sm font-medium transition ${
                 page === "library"
-                  ? "border-sky-600 text-sky-700"
-                  : "border-transparent text-slate-500 hover:text-slate-900"
+                  ? "border-[#1d5fd1] text-[#174eb0]"
+                  : "border-transparent text-slate-500 hover:text-[#142037]"
               }`}
             >
               <Library className="h-4 w-4" />
@@ -285,15 +300,15 @@ export default function App() {
                 onClick={() => setMoreMenuOpen((v) => !v)}
                 className={`inline-flex h-9 w-9 items-center justify-center rounded-xl transition ${
                   isMoreActive
-                    ? "bg-sky-50 text-sky-700"
-                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    ? "bg-[#eaf2ff] text-[#174eb0]"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-[#142037]"
                 }`}
               >
                 <MoreHorizontal className="h-5 w-5" />
               </button>
 
               {moreMenuOpen && (
-                <div className="absolute right-0 top-11 z-40 w-56 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl">
+                <div className="absolute right-0 top-11 z-40 w-60 rounded-2xl border border-[#e5e8ee] bg-white p-1.5 shadow-lg">
                   <button
                     type="button"
                     onClick={() => {
@@ -303,40 +318,40 @@ export default function App() {
                       setPage("topics");
                       window.scrollTo(0, 0);
                     }}
-                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium transition ${
                       page === "topics" && topicFullMode
-                        ? "bg-sky-50 text-sky-800"
+                        ? "bg-[#eaf2ff] text-[#174eb0]"
                         : "text-slate-700 hover:bg-slate-50"
                     }`}
                   >
-                    <FolderPlus className="h-4 w-4 text-sky-600" />
+                    <FolderPlus className="h-4 w-4 text-[#1d5fd1]" />
                     <div>
                       <div>用自己的材料 / 完整练习</div>
-                      <div className="text-[11px] font-normal text-slate-400">粘贴文章、播客或专项训练</div>
+                      <div className="text-[12px] font-normal text-slate-500">粘贴文章、播客或专项训练</div>
                     </div>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => navigate("studio")}
-                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
-                      page === "studio" ? "bg-sky-50 text-sky-800" : "text-slate-700 hover:bg-slate-50"
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium transition ${
+                      page === "studio" ? "bg-[#eaf2ff] text-[#174eb0]" : "text-slate-700 hover:bg-slate-50"
                     }`}
                   >
                     <SlidersHorizontal className="h-4 w-4 text-slate-600" />
                     <div>
                       <div>美音精修工作台</div>
-                      <div className="text-[11px] font-normal text-slate-400">双轨对比、唇舌指导与切片</div>
+                      <div className="text-[12px] font-normal text-slate-500">双轨对比、唇舌指导与切片</div>
                     </div>
                   </button>
 
-                  <div className="my-1 border-t border-slate-100" />
+                  <div className="my-1 border-t border-[#e5e8ee]" />
 
                   <button
                     type="button"
                     onClick={() => navigate("settings")}
-                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
-                      page === "settings" ? "bg-sky-50 text-sky-800" : "text-slate-700 hover:bg-slate-50"
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium transition ${
+                      page === "settings" ? "bg-[#eaf2ff] text-[#174eb0]" : "text-slate-700 hover:bg-slate-50"
                     }`}
                   >
                     <Settings className="h-4 w-4 text-slate-600" />
@@ -393,6 +408,8 @@ export default function App() {
             }}
           />
         )}
+
+        {page === "epub" && <EpubReaderPage />}
 
         {page === "studio" && (
           <StudioPage

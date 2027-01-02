@@ -242,6 +242,13 @@ class TranscribeDraftRequest(BaseModel):
     language_mode: Literal["auto", "mixed", "en", "zh"] = "auto"
 
 
+class AssistRescueItem(BaseModel):
+    kind: Literal["inline_fix", "phrase_rescue"] = "inline_fix"
+    before: str = Field(default="", max_length=120)
+    after: str = Field(..., min_length=1, max_length=160)
+    reason_zh: str = Field(default="", max_length=160)
+
+
 class CreateTurnRequest(BaseModel):
     question_id: str
     draft_id: str | None = None
@@ -250,6 +257,7 @@ class CreateTurnRequest(BaseModel):
     help_requested: bool = False
     scaffold_visible: bool = False
     revealed_block_ids: list[str] = Field(default_factory=list)
+    assist_rescues: list[AssistRescueItem] = Field(default_factory=list, max_length=12)
     timezone: str = "Asia/Shanghai"
 
 
@@ -286,6 +294,12 @@ class HintRequest(BaseModel):
     timezone: str = "Asia/Shanghai"
 
 
+class ChatAssistRequest(BaseModel):
+    draft: str = Field(default="", max_length=1200)
+    question_id: str | None = None
+    timezone: str = "Asia/Shanghai"
+
+
 class ReviewRequest(BaseModel):
     chat_version: int | None = None
     strict_audit: bool = True
@@ -296,6 +310,7 @@ class SpeechRequest(BaseModel):
     source_id: str
     variant: Literal["original", "minimal", "natural", "confirmed_alt", "example", "sentence", "coach", "day_demo", "evening_script"] = "minimal"
     voice: str = "en-US-AriaNeural"
+    provider: Literal["auto", "gemini_tts", "elevenlabs", "azure"] | None = None
     rate: float = 1.0
     confirmed: bool = False
 
@@ -304,6 +319,7 @@ class CreateDrillRequest(BaseModel):
     source_id: str
     variant: Literal["original", "minimal", "natural", "confirmed_alt", "example", "evening_script"] = "minimal"
     voice: str = "en-US-AriaNeural"
+    provider: Literal["auto", "gemini_tts", "elevenlabs", "azure"] | None = None
     rate: float = 1.0
     confirmed: bool = False
 
@@ -338,6 +354,8 @@ class PracticeCheckRequest(BaseModel):
 class PracticeEveningScriptRequest(BaseModel):
     force: bool = False
     pack_id: str | None = None
+    duration_tier: Literal["30s", "45s", "60s"] = "30s"
+    framework_id: str | None = Field(default=None, max_length=40)
     timezone: str = "Asia/Shanghai"
 
 

@@ -22,13 +22,17 @@ import {
   Star,
   Volume2,
   Wand2,
+  X,
 } from "lucide-react";
 import { topicsApi } from "../../api/topics";
 import type { AudioFocusController } from "../../hooks/useAudioFocus";
 import type {
+  ChatAssistResult,
+  DayPackVocabItem,
   DrillVariant,
   SpokenBlockItem,
   TopicUnit,
+  TurnDeepExplain,
   TurnMicroPolish,
   TurnScaffold,
   TurnScaffoldChunk,
@@ -253,6 +257,35 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
   const [activeHint, setActiveHint] = useState<{ starter: string; note_zh: string } | null>(null);
   const [finishing, setFinishing] = useState(false);
 
+  // Live always-on "Help Me" co-pilot (auto-triggers on pause or Tab / Help me click)
+  const [autoAssist, setAutoAssist] = useState(false);
+  const [assistLoading, setAssistLoading] = useState(false);
+  const [assistData, setAssistData] = useState<ChatAssistResult | null>(null);
+  const [assistModelTag, setAssistModelTag] = useState<string>("");
+  const [assistShowFullRef, setAssistShowFullRef] = useState(false);
+  const [inlineFixNotice, setInlineFixNotice] = useState<string | null>(null);
+  const [expandedPolishIds, setExpandedPolishIds] = useState<Record<string, boolean>>({});
+  const [deepExplainingIds, setDeepExplainingIds] = useState<Record<string, boolean>>({});
+  const [localDeepExplains, setLocalDeepExplains] = useState<Record<string, TurnDeepExplain>>({});
+  const [expandedDeepIds, setExpandedDeepIds] = useState<Record<string, boolean>>({});
+  const [savedUpgradeKeys, setSavedUpgradeKeys] = useState<Record<string, boolean>>({});
+  const assistGenRef = useRef(0);
+  const lastAssistedDraftRef = useRef<string>("__init__");
+  const pendingRescuesRef = useRef<
+    { kind: "inline_fix" | "phrase_rescue"; before?: string; after: string; reason_zh?: string }[]
+  >([]);
+  const shownAssistsThisTurnRef = useRef<ChatAssistResult[]>([]);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Click-to-explain any word inside an AI partner bubble
+  const [bubbleWordLookup, setBubbleWordLookup] = useState<{
+    turnId: string;
+    word: string;
+    loading: boolean;
+    item?: DayPackVocabItem;
+    error?: string;
+  } | null>(null);
+
   // Intent-categorized spoken blocks catalog + live proficiency + favorites + progressive hint fading + personal capture
   const [spokenBlocks, setSpokenBlocks] = useState<SpokenBlockItem[]>([]);
   const [scaffoldTab, setScaffoldTab] = useState<string>("recommended");
@@ -348,22 +381,34 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
     unitRef.current = unit;
   }, [unit]);
 
-  // Safety guard: auto-open Turn 0 if chat has 0 turns
-  const triggerInitialOpening = async () => {
+  // Safety guard: auto-open Turn 0 so the AI ALWAYS greets & starts the topic first!
+  const triggerInitialOpening = async (forceFreshKey = false) => {
     const cur = unitRef.current;
     if (!cur || fetchingCoach || (cur.snapshot.chat.turns || []).length > 0) return;
     setFetchingCoach(true);
     try {
       const packId = cur.snapshot.daily?.pack?.id;
-      const openingId = packId ? `pack_${packId}` : cur.snapshot.reading ? "open_article_generic_v1" : "open_dentist_v1";
+      const hasContext = Boolean(
+        cur.snapshot.reading?.text ||
+          (cur.snapshot.source?.raw_text || "").trim() ||
+          (cur.snapshot.source?.input || "").trim()
+      );
+      const opts = packId
+        ? { openingId: `pack_${packId}`, dailyMode: true }
+        : hasContext
+        ? { dailyMode: true }
+        : { openingId: "open_dentist_v1", dailyMode: true };
+      const idemKey = forceFreshKey
+        ? `daily-auto-open-${cur.id}-r${cur.revision}-${Date.now()}`
+        : `daily-auto-open-${cur.id}-r${cur.revision}`;
       const nextUnit = await topicsApi.createQuestion(
         cur.id,
         null,
         cur.revision,
-        `daily-auto-open-${cur.id}`,
+        idemKey,
         "mixed",
         false,
-        { openingId, dailyMode: true }
+        opts
       );
       onUnitUpdated(nextUnit);
     } catch (err) {
@@ -376,10 +421,11 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
   useEffect(() => {
     if (step !== "chat") return;
     if (turns.length > 0) return;
-    if (openingAttemptedRef.current === unit.id) return;
-    openingAttemptedRef.current = unit.id;
-    void triggerInitialOpening();
-  }, [step, unit.id, turns.length]);
+    const attemptSig = `${unit.id}:r${unit.revision}`;
+    if (openingAttemptedRef.current === attemptSig) return;
+    openingAttemptedRef.current = attemptSig;
+    void triggerInitialOpening(false);
+  }, [step, unit.id, unit.revision, turns.length]);
 
   // Auto-load (or upgrade legacy v1) 2-part universal reference toolbox for latest coach turn
   useEffect(() => {
@@ -522,11 +568,65 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
     setActiveHint(null);
     try {
       const revealedList = Object.keys(revealedBlockIds).filter((k) => revealedBlockIds[k]);
+      // Collect BOTH clicked Tab rescues AND Tab suggestions the user manually typed into the final message!
+      const collectedRescues: {
+        kind: "inline_fix" | "phrase_rescue";
+        before?: string;
+        after: string;
+        reason_zh?: string;
+      }[] = [...pendingRescuesRef.current];
+      const cleanedLow = cleaned.toLowerCase();
+      for (const shown of shownAssistsThisTurnRef.current) {
+        if (shown.inline_fix?.fixed_span) {
+          const fx = shown.inline_fix.fixed_span.trim();
+          if (fx.length >= 2 && cleanedLow.includes(fx.toLowerCase())) {
+            collectedRescues.push({
+              kind: "inline_fix",
+              before: shown.inline_fix.wrong_span,
+              after: fx,
+              reason_zh: shown.inline_fix.reason_zh || "",
+            });
+          }
+        }
+        for (const ph of shown.phrases || []) {
+          const pe = (ph.en || "").replace(/\.\.\./g, "").trim();
+          if (pe.length >= 4 && cleanedLow.includes(pe.toLowerCase())) {
+            collectedRescues.push({
+              kind: "phrase_rescue",
+              before: "",
+              after: pe,
+              reason_zh: ph.zh || "",
+            });
+          }
+        }
+      }
+      const dedupRescues: typeof collectedRescues = [];
+      const seenR = new Set<string>();
+      for (const item of collectedRescues) {
+        const k = `${item.kind}::${item.after.trim().toLowerCase()}`;
+        if (!item.after.trim() || seenR.has(k)) continue;
+        seenR.add(k);
+        dedupRescues.push(item);
+      }
+
       const turnRes = await topicsApi.createTurn(
         cur.id,
         draftId
-          ? { question_id: qId, draft_id: draftId, edited: cleaned, scaffold_visible: showScaffold, revealed_block_ids: revealedList }
-          : { question_id: qId, text: cleaned, scaffold_visible: showScaffold, revealed_block_ids: revealedList },
+          ? {
+              question_id: qId,
+              draft_id: draftId,
+              edited: cleaned,
+              scaffold_visible: showScaffold,
+              revealed_block_ids: revealedList,
+              assist_rescues: dedupRescues,
+            }
+          : {
+              question_id: qId,
+              text: cleaned,
+              scaffold_visible: showScaffold,
+              revealed_block_ids: revealedList,
+              assist_rescues: dedupRescues,
+            },
         cur.revision,
         `daily-turn-${cur.id}-${qId}-${Date.now()}`
       );
@@ -535,6 +635,8 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
       setTextInput("");
       setChatDraftText("");
       setRevealedBlockIds({});
+      pendingRescuesRef.current = [];
+      shownAssistsThisTurnRef.current = [];
       // Refresh spoken block proficiency counts live after each learner turn!
       loadSpokenBlocks();
 
@@ -591,6 +693,26 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
     }
   };
 
+  const handleDeepExplainTurn = async (turnId: string, existing?: TurnDeepExplain | null) => {
+    if (existing) {
+      setExpandedDeepIds((prev) => ({ ...prev, [turnId]: !prev[turnId] }));
+      return;
+    }
+    if (deepExplainingIds[turnId]) return;
+    setDeepExplainingIds((prev) => ({ ...prev, [turnId]: true }));
+    setExpandedDeepIds((prev) => ({ ...prev, [turnId]: true }));
+    try {
+      const res = await topicsApi.deepExplainTurn(unit.id, turnId);
+      setLocalDeepExplains((prev) => ({ ...prev, [turnId]: res.deep_explain }));
+      if (res.unit) onUnitUpdated(res.unit);
+    } catch (err) {
+      setExpandedDeepIds((prev) => ({ ...prev, [turnId]: false }));
+      onError(err);
+    } finally {
+      setDeepExplainingIds((prev) => ({ ...prev, [turnId]: false }));
+    }
+  };
+
   const handlePolishSingleTurn = async (turnId: string) => {
     if (polishingTurnIds[turnId]) return;
     await runPolishTurn(unit.id, turnId, false);
@@ -603,6 +725,149 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
     } catch (err) {
       onError(err);
     }
+  };
+
+  const runChatAssist = async (draftOverride?: string, silent = false) => {
+    if (!latestCoach || sending || fetchingCoach) return;
+    const targetDraft = (draftOverride !== undefined ? draftOverride : textInput).trim();
+    const myGen = ++assistGenRef.current;
+    lastAssistedDraftRef.current = `${latestCoach.id}::${targetDraft}`;
+    setAssistLoading(true);
+    try {
+      const res = await topicsApi.assistChat(unitRef.current.id, {
+        draft: targetDraft,
+        question_id: latestCoach.id,
+      });
+      if (myGen !== assistGenRef.current) return;
+      setAssistData(res.assist);
+      shownAssistsThisTurnRef.current = [...shownAssistsThisTurnRef.current.slice(-5), res.assist];
+      setAssistModelTag(res.model || "");
+      setAssistShowFullRef(res.assist.mode === "mixed_rescue");
+    } catch (err) {
+      if (myGen !== assistGenRef.current) return;
+      if (!silent) onError(err);
+    } finally {
+      if (myGen === assistGenRef.current) setAssistLoading(false);
+    }
+  };
+
+  // Surgical 1-click inline replacement: replaces ONLY `wrong_span` -> `fixed_span` while keeping user's sentence!
+  const handleApplyInlineFix = (wrongSpan: string, fixedSpan: string, reasonZh = "") => {
+    const idx = textInput.toLowerCase().indexOf(wrongSpan.toLowerCase());
+    if (idx < 0) return;
+    const before = textInput.slice(0, idx);
+    const after = textInput.slice(idx + wrongSpan.length);
+    const needSpaceBefore = before.length > 0 && !/\s$/.test(before) && /^[A-Za-z]/.test(fixedSpan);
+    const needSpaceAfter = after.length > 0 && !/^[\s.,!?;:]/.test(after) && /[A-Za-z]$/.test(fixedSpan);
+    const nextText = `${before}${needSpaceBefore ? " " : ""}${fixedSpan}${needSpaceAfter ? " " : ""}${after}`;
+    setTextInput(nextText);
+    pendingRescuesRef.current.push({
+      kind: "inline_fix",
+      before: wrongSpan,
+      after: fixedSpan,
+      reason_zh: reasonZh,
+    });
+    lastAssistedDraftRef.current = `${latestCoach?.id || ""}::${nextText.trim()}`;
+    setAssistData((prev) => (prev ? { ...prev, inline_fix: null } : null));
+    setInlineFixNotice(`已修正：${wrongSpan} → ${fixedSpan}`);
+    window.setTimeout(() => setInlineFixNotice(null), 2600);
+    textareaRef.current?.focus();
+  };
+
+  const handleAppendChunk = (chunkEn: string, chunkZh = "") => {
+    const clean = chunkEn.replace(/\.\.\./g, "").trim();
+    if (!clean) return;
+    const cur = textInput;
+    const needsSpace = cur.length > 0 && !/\s$/.test(cur);
+    const next = `${cur}${needsSpace ? " " : ""}${clean} `;
+    setTextInput(next);
+    pendingRescuesRef.current.push({
+      kind: "phrase_rescue",
+      before: "",
+      after: clean,
+      reason_zh: chunkZh,
+    });
+    textareaRef.current?.focus();
+  };
+
+  // Clear live assist when coach advances to a new turn
+  useEffect(() => {
+    assistGenRef.current += 1;
+    setAssistData(null);
+    setAssistLoading(false);
+    lastAssistedDraftRef.current = "__init__";
+    pendingRescuesRef.current = [];
+    shownAssistsThisTurnRef.current = [];
+  }, [latestCoach?.id]);
+
+  // Optional auto-assist (off by default — Tab is the primary trigger; when enabled, waits a calm 2.5s pause)
+  useEffect(() => {
+    if (!autoAssist || !typingMode || !latestCoach || sending || fetchingCoach || composing) return;
+    const trimmed = textInput.trim();
+    if (!trimmed) return;
+    const hasZh = /[\u4e00-\u9fff]/.test(trimmed);
+    if (!hasZh && trimmed.length < 10) return;
+    const sig = `${latestCoach.id}::${trimmed}`;
+    if (sig === lastAssistedDraftRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      void runChatAssist(trimmed, true);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [textInput, autoAssist, typingMode, latestCoach?.id, sending, fetchingCoach, composing]);
+
+  const handleExplainCoachWord = async (turnId: string, word: string, fullLine: string) => {
+    const clean = word.replace(/^[^A-Za-z'-]+|[^A-Za-z'-]+$/g, "").trim();
+    if (!clean) return;
+    setBubbleWordLookup({ turnId, word: clean, loading: true });
+    try {
+      const res = await topicsApi.explainWord(unit.id, {
+        word: clean,
+        sentence: fullLine,
+        level: unit.snapshot.reading?.level || "B1+",
+      });
+      setBubbleWordLookup({ turnId, word: clean, loading: false, item: res.item });
+    } catch (err) {
+      setBubbleWordLookup({
+        turnId,
+        word: clean,
+        loading: false,
+        error: err instanceof Error ? err.message : "暂无法查询该词",
+      });
+    }
+  };
+
+  const renderClickableCoachText = (turnId: string, text: string) => {
+    const tokens = text.split(/([A-Za-z][A-Za-z'-]*)/g);
+    return tokens.map((tok, idx) => {
+      if (/^[A-Za-z][A-Za-z'-]*$/.test(tok)) {
+        const isPicked =
+          bubbleWordLookup &&
+          bubbleWordLookup.turnId === turnId &&
+          bubbleWordLookup.word.toLowerCase() === tok.toLowerCase();
+        return (
+          <span
+            key={idx}
+            role="button"
+            tabIndex={0}
+            onClick={() => void handleExplainCoachWord(turnId, tok, text)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                void handleExplainCoachWord(turnId, tok, text);
+              }
+            }}
+            className={`cursor-pointer rounded px-0.5 transition hover:bg-sky-100 hover:text-sky-900 ${
+              isPicked ? "bg-amber-100 text-amber-950 underline decoration-amber-400" : ""
+            }`}
+          >
+            {tok}
+          </span>
+        );
+      }
+      return <React.Fragment key={idx}>{tok}</React.Fragment>;
+    });
   };
 
   const handleRequestHint = async () => {
@@ -765,47 +1030,44 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
     const scaffoldPanelNode = showRightPanel && latestCoach ? (
       <aside
         aria-label="本轮通用句式与词库参考"
-        className="rounded-2xl border border-sky-200/80 bg-white p-4 shadow-xs lg:sticky lg:top-20 lg:max-h-[calc(100vh-108px)] lg:overflow-y-auto"
+        className="studio-card p-5 lg:sticky lg:top-20 lg:max-h-[calc(100vh-108px)] lg:overflow-y-auto"
       >
-        <div className="mb-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-            <Sparkles className="h-3.5 w-3.5 text-sky-600" />
-            口语表达零件库
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[14px] font-semibold text-slate-900">
+            <Sparkles className="h-4 w-4 text-sky-600" />
+            表达参考库
           </div>
           {fetchingCoach || loadingScaffoldFor === latestCoach.id ? (
-            <span className="inline-flex items-center gap-1 text-[11px] text-sky-600">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              刷新中…
+            <span className="inline-flex items-center gap-1 text-xs text-sky-700">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              更新中…
             </span>
           ) : (
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] text-slate-400">点卡片看例句 · 自己手敲</span>
-              {scaffoldTab === "recommended" && (
-                <button
-                  type="button"
-                  onClick={handleRefreshScaffold}
-                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-100 hover:text-sky-700"
-                  title="重新生成本轮通用零件与简单词"
-                >
-                  <RefreshCw className="h-2.5 w-2.5" />
-                  换一批
-                </button>
-              )}
-            </div>
+            scaffoldTab === "recommended" && (
+              <button
+                type="button"
+                onClick={handleRefreshScaffold}
+                className="btn-tertiary px-2 text-xs"
+                title="重新生成本轮通用零件与简单词"
+              >
+                <RefreshCw className="h-3 w-3" />
+                换一批
+              </button>
+            )
           )}
         </div>
 
-        {/* Scrollable Intent Category Pill Strip */}
-        <div className="mb-3 flex items-center gap-1 overflow-x-auto pb-1">
+        {/* Clean Segmented Intent Strip */}
+        <div className="mb-3.5 flex items-center gap-1 overflow-x-auto pb-1">
           {INTENT_TABS.map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setScaffoldTab(t.id)}
-              className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+              className={`shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                 scaffoldTab === t.id
-                  ? "bg-sky-600 text-white shadow-xs"
-                  : "bg-slate-100/90 text-slate-600 hover:bg-slate-200/80"
+                  ? "bg-[#eaf2ff] font-semibold text-[#174eb0]"
+                  : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
               }`}
             >
               {t.label}
@@ -1149,36 +1411,31 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
 
     return (
       <div className={`mx-auto pb-8 ${showRightPanel ? "max-w-[1160px]" : "max-w-[820px]"}`}>
-        {/* Top bar (compact action strip when unified workspace bar is shown above) */}
+        {/* Top bar (compact single-line status + secondary/tertiary actions) */}
         {hideTopBar ? (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-            <span className="text-xs text-slate-500">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[13px] text-slate-500">
               {learnerTurns.length > 0
-                ? `已聊 ${learnerTurns.length} 轮 · 每发一句自动查句型语法`
-                : "看着右侧通用零件与简单词，轻松聊几句即可"}
+                ? `已聊 ${learnerTurns.length} 轮 · 写到卡壳或想先检查表达时按 Tab 呼出 Help me`
+                : "像和朋友聊天一样直接回复，卡词可中英混打，按 Tab 随时呼出 Help me"}
             </span>
             <div className="flex items-center gap-2">
               {!chatLockedOrEnded && (
                 <button
                   type="button"
                   onClick={() => setShowScaffold((v) => !v)}
-                  className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium transition ${
-                    showScaffold
-                      ? "bg-sky-50 text-sky-700 ring-1 ring-sky-200/80"
-                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                  }`}
-                  title={showScaffold ? "隐藏右侧语块与词库（纯脱稿练习）" : "显示右侧语块与词库参考"}
+                  className="btn-tertiary"
+                  title={showScaffold ? "收起右侧参考库" : "展开右侧参考库"}
                 >
                   {showScaffold ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                  <span className="hidden lg:inline">{showScaffold ? "右侧参考已开" : "脱稿模式"}</span>
-                  <span className="lg:hidden">{showScaffold ? "看参考" : "脱稿模式"}</span>
+                  <span>{showScaffold ? "参考库已开" : "展开参考库"}</span>
                 </button>
               )}
               {learnerTurns.length > 0 && (
                 <button
                   type="button"
                   onClick={() => handleEnterFixStep()}
-                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white shadow-xs hover:bg-sky-700"
+                  className="btn-secondary"
                 >
                   去错点巩固
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -1242,25 +1499,102 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
             if (t.role === "coach") {
               const pKey = `daily-coach:${t.id}`;
               const isPlaying = audioFocus.playingKey === pKey;
+              const isLatestCoachTurn = latestCoach?.id === t.id;
+              const turnIdeas = isLatestCoachTurn ? activeScaffold?.ideas || [] : [];
+              const wordCard = bubbleWordLookup && bubbleWordLookup.turnId === t.id ? bubbleWordLookup : null;
               return (
-                <div key={t.id} className="flex justify-start">
-                  <div className="max-w-[90%] rounded-2xl rounded-tl-md border border-slate-200 bg-white px-4 py-3.5 shadow-xs">
-                    <p lang="en" className="text-[16px] leading-relaxed text-slate-900">
-                      {lineText}
+                <div key={t.id} className="bubble-enter flex flex-col items-start gap-2.5">
+                  <div className="max-w-[92%] rounded-2xl rounded-tl-md border border-[#e5e8ee] bg-white px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                    <p lang="en" className="text-[16px] leading-[1.72] text-[#142037]">
+                      {renderClickableCoachText(t.id, lineText)}
                     </p>
-                    <div className="mt-2 flex items-center gap-2">
+                    <div className="mt-2.5 flex flex-wrap items-center gap-3">
                       <button
                         type="button"
                         onClick={() => playCoachLine(t.id, lineText)}
-                        className={`inline-flex items-center gap-1 text-[11px] font-medium ${
-                          isPlaying ? "text-sky-700" : "text-slate-400 hover:text-sky-700"
-                        }`}
+                        className={`btn-tertiary -ml-2 px-2 text-xs ${isPlaying ? "text-sky-700" : ""}`}
                       >
                         <Volume2 className="h-3.5 w-3.5" />
                         {isPlaying ? "播放中…" : "重播"}
                       </button>
+                      <span className="text-xs text-slate-400">点句中生词可直接查释义</span>
                     </div>
+
+                    {wordCard && (
+                      <div className="copilot-tray-enter mt-3 rounded-xl bg-[#f8f9fb] px-3.5 py-2.5 text-[13px] text-slate-800 ring-1 ring-[#e5e8ee]">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span lang="en" className="font-semibold text-slate-900">
+                              {wordCard.word}
+                            </span>
+                            {wordCard.item?.ipa && (
+                              <span className="font-ipa text-xs text-sky-700">{wordCard.item.ipa}</span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => audioFocus.speakBrowser(`bw:${wordCard.word}`, wordCard.word)}
+                              className="btn-tertiary h-7 min-h-0 px-1.5"
+                              title="听发音"
+                            >
+                              <Volume2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setBubbleWordLookup(null)}
+                            className="btn-tertiary h-7 min-h-0 px-1.5"
+                            aria-label="关闭查词"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        {wordCard.loading ? (
+                          <div className="mt-1 inline-flex items-center gap-1.5 text-xs text-slate-500">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                            正在查释义…
+                          </div>
+                        ) : wordCard.error ? (
+                          <div className="mt-1 text-xs text-rose-700">{wordCard.error}</div>
+                        ) : wordCard.item ? (
+                          <div className="mt-1 space-y-1 text-xs">
+                            {wordCard.item.zh && <div className="font-semibold text-slate-900">{wordCard.item.zh}</div>}
+                            {wordCard.item.simple_en && (
+                              <div lang="en" className="leading-relaxed text-slate-600">
+                                {wordCard.item.simple_en}
+                              </div>
+                            )}
+                            {wordCard.item.example_en && (
+                              <div lang="en" className="text-sky-800">
+                                e.g. {wordCard.item.example_en}
+                              </div>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+                    )}
                   </div>
+
+                  {/* Calm white talking-angle chips for the latest coach turn */}
+                  {isLatestCoachTurn && !chatLockedOrEnded && turnIdeas.length > 0 && (
+                    <div className="flex max-w-[92%] flex-wrap gap-2">
+                      {turnIdeas.map((idea, i) => (
+                        <button
+                          key={`${t.id}-idea-${i}`}
+                          type="button"
+                          onClick={() => void runChatAssist(idea.angle_zh, false)}
+                          className="rounded-xl border border-[#e5e8ee] bg-white px-3 py-2 text-left transition hover:border-sky-300 hover:bg-[#f8fbff]"
+                          title="点一下让 Help me 展开这个角度的地道表达"
+                        >
+                          <div className="text-xs font-semibold text-slate-800">{idea.angle_zh}</div>
+                          {idea.keywords.length > 0 && (
+                            <div lang="en" className="mt-0.5 text-xs text-slate-500">
+                              {idea.keywords.join(" · ")}
+                            </div>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               );
             }
@@ -1269,18 +1603,23 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
             const lKey = `daily-learner:${t.id}`;
             const polish = t.micro_polish || localPolishes[t.id] || null;
             const isPolishing = Boolean(polishingTurnIds[t.id]);
+            const isPolishExpanded = Boolean(expandedPolishIds[t.id]);
+            const deepExplain = t.deep_explain || localDeepExplains[t.id] || null;
+            const isDeepExplaining = Boolean(deepExplainingIds[t.id]);
+            const isDeepExpanded = Boolean(expandedDeepIds[t.id]);
             const reusedWords = t.used_vocab_words || [];
 
             return (
-              <div key={t.id} className="flex flex-col items-end gap-1.5">
-                <div className="max-w-[90%] rounded-2xl rounded-tr-md bg-sky-600 px-4 py-3 text-white shadow-xs">
-                  <p lang="en" className="text-[15px] leading-relaxed">
+              <div key={t.id} className="bubble-enter flex flex-col items-end gap-1.5">
+                {/* Soft mist-blue user bubble (low eye-strain, Apple/Linear clarity) */}
+                <div className="max-w-[90%] rounded-2xl rounded-tr-md border border-[#cfe0fb] bg-[#eaf2ff] px-4 py-3 text-[#0f2447]">
+                  <p lang="en" className="text-[15.5px] leading-[1.68]">
                     {lineText}
                   </p>
-                  <div className="mt-1.5 flex flex-wrap items-center justify-end gap-3 text-[11px]">
+                  <div className="mt-1.5 flex flex-wrap items-center justify-end gap-2 text-xs">
                     {reusedWords.length > 0 && (
-                      <span className="inline-flex items-center gap-1 rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-sky-50">
-                        <Sparkles className="h-2.5 w-2.5" />
+                      <span className="inline-flex items-center gap-1 rounded-md bg-white/75 px-2 py-0.5 text-[11.5px] font-medium text-emerald-700">
+                        <Sparkles className="h-3 w-3" />
                         用到了 {reusedWords.map((w) => w.word).join("、")}
                       </span>
                     )}
@@ -1288,7 +1627,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                       <button
                         type="button"
                         onClick={() => audioFocus.playUrl(lKey, t.audio_url!)}
-                        className="inline-flex items-center gap-1 text-sky-100 hover:text-white"
+                        className="btn-tertiary h-7 min-h-0 px-2 text-xs text-[#194e9f]"
                       >
                         <Play className="h-3 w-3 fill-current" />
                         回听
@@ -1298,112 +1637,269 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                       <button
                         type="button"
                         onClick={() => void handlePolishSingleTurn(t.id)}
-                        className="inline-flex items-center gap-1 text-sky-100 hover:text-white"
+                        className="btn-tertiary h-7 min-h-0 px-2 text-xs text-[#194e9f]"
                         title="检查句型结构与基础语法（保留你的表达骨架）"
                       >
                         <Wand2 className="h-3 w-3" />
-                        检查语法
+                        微调检查
                       </button>
                     )}
                   </div>
                 </div>
 
-                {/* Live checking indicator while automatic grammar check runs */}
+                {/* Live checking indicator */}
                 {!polish && isPolishing && (
-                  <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/80 bg-white px-3 py-1.5 text-[11px] text-slate-500 shadow-xs">
+                  <div className="inline-flex items-center gap-1.5 px-2 py-1 text-xs text-slate-400">
                     <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
-                    正在检查句型与语法…
+                    正在轻度微调…
                   </div>
                 )}
 
-                {/* Automatic inline surgical syntax & grammar check card (preserves learner skeleton!) */}
+                {/* Calm Post-Send Feedback: quiet 1-line natural phrasing by default, full diff & private-coach deep explain on demand! */}
                 {polish && (
-                  <div className="max-w-[90%] rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs shadow-xs">
+                  <div className="max-w-[90%] rounded-xl border border-[#e5e8ee] bg-white px-3.5 py-2.5 text-[13px]">
                     {polish.already_clean ? (
-                      <div className="flex items-center gap-1.5 font-medium text-emerald-700">
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                        <span>
-                          句型与语法自然。{polish.note_zh ? <span className="font-normal text-slate-500"> {polish.note_zh}</span> : null}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-emerald-700">
+                        <span className="flex items-center gap-1.5">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            表达自然地道。{polish.note_zh ? <span className="font-normal text-slate-500"> {polish.note_zh}</span> : null}
+                          </span>
                         </span>
+                        <button
+                          type="button"
+                          disabled={isDeepExplaining}
+                          onClick={() => void handleDeepExplainTurn(t.id, deepExplain)}
+                          className="btn-tertiary h-7 min-h-0 px-2 text-xs text-[#174eb0]"
+                        >
+                          {isDeepExplaining ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3 w-3" />
+                          )}
+                          {isDeepExpanded && deepExplain ? "收起详讲" : "拓宽地道说法"}
+                        </button>
                       </div>
                     ) : (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-semibold text-sky-700">句型与语法微调 · 保留你的骨架</span>
-                          <div className="flex items-center gap-2.5">
-                            <button
-                              type="button"
-                              disabled={Boolean(savedPolishTurns[t.id])}
-                              onClick={() => {
-                                setEditingSaveTurnId(editingSaveTurnId === t.id ? null : t.id);
-                                setEditingSavePhrase(suggestReusablePrefix(polish.minimal_fix));
-                              }}
-                              className="inline-flex items-center gap-0.5 text-[11px] text-amber-600 hover:underline disabled:text-emerald-600"
-                              title="提取可复用句式存进我的常用表达"
-                            >
-                              <Star className={`h-3 w-3 ${savedPolishTurns[t.id] ? "fill-current" : ""}`} />
-                              {savedPolishTurns[t.id] ? "已存常用" : "存为常用"}
-                            </button>
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                          <div className="min-w-0 flex-1">
+                            <span className="mr-1.5 text-xs font-semibold text-sky-700">更自然说法</span>
+                            <span lang="en" className="font-medium text-slate-900">
+                              {polish.minimal_fix}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
                             <button
                               type="button"
                               onClick={() => audioFocus.speakBrowser(`pol-fix:${t.id}`, polish.minimal_fix)}
-                              className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-sky-700"
-                              title="听正确读法"
+                              className="btn-tertiary h-7 min-h-0 px-2 text-xs"
+                              title="听地道读法"
                             >
-                              <Volume2 className="h-3 w-3" />
+                              <Volume2 className="h-3.5 w-3.5" />
                               听读法
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedPolishIds((prev) => ({ ...prev, [t.id]: !prev[t.id] }))
+                              }
+                              className="btn-tertiary h-7 min-h-0 px-2 text-xs text-sky-700"
+                            >
+                              {isPolishExpanded ? "收起对比" : "展开对比"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeepExplaining}
+                              onClick={() => void handleDeepExplainTurn(t.id, deepExplain)}
+                              title="展开母语思维详讲 + 3 种语气地道升级 + 易混对比记忆卡"
+                              className="btn-tertiary h-7 min-h-0 px-2 text-xs font-semibold text-[#174eb0]"
+                            >
+                              {isDeepExplaining ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Sparkles className="h-3 w-3" />
+                              )}
+                              {isDeepExpanded && deepExplain ? "收起详讲" : "讲透这句"}
                             </button>
                           </div>
                         </div>
-                        {polish.diff && polish.diff.length > 0 ? (
-                          <div lang="en" className="text-[13px] leading-relaxed text-slate-800">
-                            {renderPunctuationAwareDiff(polish.diff)}
-                          </div>
-                        ) : (
-                          <div lang="en" className="text-[13px] font-medium text-slate-900">
-                            {polish.minimal_fix}
-                          </div>
-                        )}
-                        {polish.note_zh && <p className="text-[11px] text-slate-500">{polish.note_zh}</p>}
-                        {editingSaveTurnId === t.id && !savedPolishTurns[t.id] && (
-                          <div className="mt-2 rounded-xl border border-amber-200/80 bg-amber-50/50 p-2.5 space-y-1.5">
-                            <div className="text-[10.5px] font-semibold text-amber-900">
-                              调整可复用句式骨架（留白处用 ... 表示）
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <input
-                                type="text"
-                                value={editingSavePhrase}
-                                onChange={(e) => setEditingSavePhrase(e.target.value)}
-                                className="studio-input flex-1 bg-white px-2.5 py-1 text-xs"
-                              />
+
+                        {isPolishExpanded && (
+                          <div className="copilot-tray-enter space-y-2 border-t border-[#edf0f5] pt-2">
+                            {polish.diff && polish.diff.length > 0 && (
+                              <div lang="en" className="rounded-lg bg-[#f8f9fb] px-3 py-2 text-[13.5px] leading-relaxed text-slate-800">
+                                {renderPunctuationAwareDiff(polish.diff)}
+                              </div>
+                            )}
+                            {polish.note_zh && (
+                              <p className="text-xs leading-relaxed text-slate-600">{polish.note_zh}</p>
+                            )}
+                            <div className="flex items-center justify-end">
                               <button
                                 type="button"
-                                disabled={savingQuickPhrase || editingSavePhrase.trim().length < 3}
+                                disabled={Boolean(savedPolishTurns[t.id])}
                                 onClick={() => {
-                                  setSavedPolishTurns((prev) => ({ ...prev, [t.id]: true }));
-                                  setEditingSaveTurnId(null);
-                                  void handleSavePersonalPhrase(
-                                    editingSavePhrase,
-                                    polish.note_zh || "来自对话微调",
-                                    polish.minimal_fix,
-                                    "对话收藏"
-                                  );
+                                  setEditingSaveTurnId(editingSaveTurnId === t.id ? null : t.id);
+                                  setEditingSavePhrase(suggestReusablePrefix(polish.minimal_fix));
                                 }}
-                                className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                                className="btn-tertiary h-7 min-h-0 px-2 text-xs text-amber-700 disabled:text-emerald-700"
                               >
-                                保存
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingSaveTurnId(null)}
-                                className="text-[11px] text-slate-400 hover:text-slate-700"
-                              >
-                                取消
+                                <Star className={`h-3.5 w-3.5 ${savedPolishTurns[t.id] ? "fill-current" : ""}`} />
+                                {savedPolishTurns[t.id] ? "已存为常用" : "存为常用句式"}
                               </button>
                             </div>
+
+                            {editingSaveTurnId === t.id && !savedPolishTurns[t.id] && (
+                              <div className="rounded-xl bg-[#f8f9fb] p-2.5 space-y-2 ring-1 ring-[#e5e8ee]">
+                                <div className="text-xs font-medium text-slate-700">
+                                  调整可复用句式骨架（留白处用 ... 表示）
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={editingSavePhrase}
+                                    onChange={(e) => setEditingSavePhrase(e.target.value)}
+                                    className="studio-input flex-1 bg-white px-3 py-1.5 text-xs"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={savingQuickPhrase || editingSavePhrase.trim().length < 3}
+                                    onClick={() => {
+                                      setSavedPolishTurns((prev) => ({ ...prev, [t.id]: true }));
+                                      setEditingSaveTurnId(null);
+                                      void handleSavePersonalPhrase(
+                                        editingSavePhrase,
+                                        polish.note_zh || "来自对话微调",
+                                        polish.minimal_fix,
+                                        "对话收藏"
+                                      );
+                                    }}
+                                    className="btn-primary min-h-[32px] px-3 text-xs"
+                                  >
+                                    保存
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingSaveTurnId(null)}
+                                    className="btn-tertiary"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
+                      </div>
+                    )}
+
+                    {/* Private-Coach Deep Explanation Drawer (Native Mindset + 3-Tier Upgrades + Contrast Memory Cards) */}
+                    {isDeepExpanded && (
+                      <div className="copilot-tray-enter mt-2.5 space-y-2.5 border-t border-[#dce9ff] bg-[#f8fbff] -mx-3.5 -mb-2.5 rounded-b-xl px-3.5 py-3">
+                        {isDeepExplaining && !deepExplain ? (
+                          <div className="flex items-center gap-2 text-xs text-[#174eb0]">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            私教正在拆解母语思维与 3 种地道说法…
+                          </div>
+                        ) : deepExplain ? (
+                          <>
+                            <div className="space-y-1">
+                              <div className="text-[11px] font-semibold text-[#174eb0]">母语者脑子里的画面</div>
+                              <p className="text-xs leading-relaxed text-slate-700">{deepExplain.native_mindset_zh}</p>
+                              {deepExplain.key_rule_zh && (
+                                <p className="text-xs leading-relaxed text-slate-600">
+                                  <span className="font-semibold text-slate-800">可迁移规律：</span>
+                                  {deepExplain.key_rule_zh}
+                                </p>
+                              )}
+                            </div>
+
+                            {deepExplain.upgrades && deepExplain.upgrades.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="text-[11px] font-semibold text-slate-500">三种地道说法阶梯</div>
+                                {deepExplain.upgrades.map((up, uIdx) => {
+                                  const uKey = `${t.id}:up:${uIdx}`;
+                                  const isSaved = Boolean(savedUpgradeKeys[uKey]);
+                                  return (
+                                    <div
+                                      key={uKey}
+                                      className="rounded-lg bg-white px-3 py-2 ring-1 ring-slate-200/80"
+                                    >
+                                      <div className="flex items-start justify-between gap-2">
+                                        <div className="min-w-0 flex-1">
+                                          <span className="rounded bg-[#eef4ff] px-1.5 py-0.5 text-[10px] font-semibold text-[#174eb0]">
+                                            {up.label_zh}
+                                          </span>
+                                          <div lang="en" className="mt-1 text-[13px] font-medium text-slate-900">
+                                            {up.en}
+                                          </div>
+                                          {up.zh && <div className="mt-0.5 text-[11.5px] text-slate-500">{up.zh}</div>}
+                                          {up.when_zh && (
+                                            <div className="mt-0.5 text-[11px] text-slate-400">{up.when_zh}</div>
+                                          )}
+                                        </div>
+                                        <div className="flex shrink-0 items-center gap-1">
+                                          <button
+                                            type="button"
+                                            onClick={() => audioFocus.speakBrowser(uKey, up.en)}
+                                            className="btn-tertiary h-7 min-h-0 px-1.5 text-xs"
+                                            title="听发音"
+                                          >
+                                            <Volume2 className="h-3.5 w-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isSaved || savingQuickPhrase}
+                                            onClick={() => {
+                                              setSavedUpgradeKeys((prev) => ({ ...prev, [uKey]: true }));
+                                              void handleSavePersonalPhrase(
+                                                suggestReusablePrefix(up.en),
+                                                up.zh || up.label_zh,
+                                                up.en,
+                                                "私教详讲收藏"
+                                              );
+                                            }}
+                                            className="btn-tertiary h-7 min-h-0 px-1.5 text-[11px] text-amber-700 disabled:text-emerald-700"
+                                            title="存为个人常用句式"
+                                          >
+                                            <Star className={`h-3 w-3 ${isSaved ? "fill-current" : ""}`} />
+                                            {isSaved ? "已存" : "存"}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {deepExplain.contrast_pairs && deepExplain.contrast_pairs.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="text-[11px] font-semibold text-slate-500">易混对比记忆卡</div>
+                                {deepExplain.contrast_pairs.map((cp, cIdx) => (
+                                  <div
+                                    key={cIdx}
+                                    className="rounded-lg bg-white px-3 py-2 text-xs ring-1 ring-amber-200/80"
+                                  >
+                                    <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                                      {cp.wrong_or_confused && (
+                                        <span lang="en" className="rounded bg-rose-50 px-1.5 py-0.5 text-rose-700">
+                                          易混：{cp.wrong_or_confused}
+                                        </span>
+                                      )}
+                                      <span className="text-slate-400">vs</span>
+                                      <span lang="en" className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-800">
+                                        地道：{cp.right_or_target}
+                                      </span>
+                                    </div>
+                                    <div className="mt-1 leading-relaxed text-slate-600">{cp.diff_zh}</div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        ) : null}
                       </div>
                     )}
                   </div>
@@ -1414,23 +1910,23 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
 
           {turns.length === 0 && !fetchingCoach && (
             <div className="studio-card p-6 text-center">
-              <p className="text-sm text-slate-600">对话还没开场，点击下方按钮立即开始这段对话。</p>
+              <p className="text-sm text-slate-600">刚才开场连接有点慢，点一下让对方马上跟你打招呼开聊。</p>
               <button
                 type="button"
-                onClick={() => void triggerInitialOpening()}
-                className="mt-4 inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white hover:bg-sky-700"
+                onClick={() => void triggerInitialOpening(true)}
+                className="btn-primary mt-4"
               >
                 <RefreshCw className="h-4 w-4" />
-                开始对话
+                重新开场
               </button>
             </div>
           )}
 
           {fetchingCoach && (
             <div className="flex justify-start">
-              <div className="inline-flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
-                {turns.length === 0 ? "正在准备对话开场…" : "对方正在回应并刷新本轮语块词库…"}
+              <div className="inline-flex items-center gap-2 rounded-2xl border border-[#e5e8ee] bg-white px-4 py-3 text-xs text-slate-600">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1d5fd1]" />
+                {turns.length === 0 ? "对方正在结合文章向你打招呼并开启话题…" : "对方正在回应并刷新本轮语块词库…"}
               </div>
             </div>
           )}
@@ -1530,64 +2026,272 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
               <div ref={tailRef} />
             </div>
 
-            {/* Sticky bottom input bar aligned cleanly to the chat column */}
-            {!chatLockedOrEnded && (
+            {/* Unified Sticky Composer + Live Help-Me Co-pilot Dock (appears once AI greets & opens the topic) */}
+            {!chatLockedOrEnded && turns.length > 0 && (
               <div
-                className="sticky bottom-3 z-30 rounded-2xl border border-slate-200 bg-white/95 p-3 shadow-lg backdrop-blur"
-                style={{ paddingBottom: "max(12px, env(safe-area-inset-bottom))" }}
+                className="composer-dock sticky bottom-3 z-30 overflow-hidden"
+                style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
               >
                 {voice.error && (
-                  <div role="alert" className="mb-2 rounded-lg bg-rose-50 px-3 py-1.5 text-xs text-rose-700">
+                  <div role="alert" className="border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700">
                     {voice.error}
                   </div>
                 )}
 
+                {inlineFixNotice && (
+                  <div role="status" className="copilot-tray-enter flex items-center gap-1.5 border-b border-emerald-200/80 bg-[#eef9f1] px-4 py-2 text-xs font-medium text-[#15803d]">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>{inlineFixNotice}</span>
+                  </div>
+                )}
+
                 {typingMode ? (
-                  <div className="flex items-end gap-2">
-                    <textarea
-                      rows={2}
-                      value={textInput}
-                      onChange={(e) => setTextInput(e.target.value)}
-                      onCompositionStart={() => setComposing(true)}
-                      onCompositionEnd={() => setComposing(false)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey && !composing && textInput.trim()) {
-                          e.preventDefault();
-                          void handleSendChatTurn(textInput);
-                        }
-                      }}
-                      placeholder="看着右侧语块和词库，自己打一句回复或追问（Enter 发送，想聊几轮都行）…"
-                      className="studio-input flex-1 px-3.5 py-2.5 text-sm"
-                    />
-                    <button
-                      type="button"
-                      disabled={sending || fetchingCoach || !textInput.trim()}
-                      onClick={() => void handleSendChatTurn(textInput)}
-                      className="inline-flex min-h-[44px] items-center gap-1 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                    >
-                      {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                      发送
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTypingMode(false)}
-                      className="studio-action min-h-[44px] text-xs"
-                      title="切到语音开口说"
-                    >
-                      <Mic className="h-3.5 w-3.5" />
-                      语音
-                    </button>
+                  <div>
+                    {/* Integrated Top Co-pilot Tray (shares the same outer border — zero floating clutter!) */}
+                    {(assistLoading || assistData) && (
+                      <div className="copilot-tray-enter border-b border-[#edf0f5] bg-[#f8f9fb] px-4 py-3 text-[13px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                            {assistLoading ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                            ) : (
+                              <Sparkles className="h-3.5 w-3.5 text-sky-600" />
+                            )}
+                            <span>
+                              {assistLoading
+                                ? "Help me 正在组织表达…"
+                                : assistData?.mode === "mixed_rescue"
+                                ? "Help me · 中英混打救急"
+                                : assistData?.mode === "continue"
+                                ? "Help me · 续写与即时语法"
+                                : "Help me · 起手思路"}
+                            </span>
+                            {assistModelTag && !assistLoading && (
+                              <span className="font-mono text-[11px] font-normal text-slate-400">
+                                {assistModelTag}
+                              </span>
+                            )}
+                          </div>
+                          {assistData && (
+                            <button
+                              type="button"
+                              onClick={() => setAssistData(null)}
+                              className="btn-tertiary h-7 min-h-0 px-1.5"
+                              aria-label="收起提示"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        {assistData && (
+                          <div className="mt-2.5 space-y-2.5">
+                            {/* Surgical 1-Click Live Fix Row (replaces ONLY wrong_span / stuck Chinese!) */}
+                            {assistData.inline_fix && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#fef7e6] px-3 py-2 text-xs text-slate-800">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="h-2 w-2 rounded-full bg-amber-500" />
+                                  <span className="text-slate-500 line-through">{assistData.inline_fix.wrong_span}</span>
+                                  <span className="text-slate-400">→</span>
+                                  <span lang="en" className="font-semibold text-slate-950">
+                                    {assistData.inline_fix.fixed_span}
+                                  </span>
+                                  {assistData.inline_fix.reason_zh && (
+                                    <span className="text-slate-500">（{assistData.inline_fix.reason_zh}）</span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleApplyInlineFix(
+                                      assistData.inline_fix!.wrong_span,
+                                      assistData.inline_fix!.fixed_span,
+                                      assistData.inline_fix!.reason_zh || ""
+                                    )
+                                  }
+                                  className="btn-secondary min-h-[28px] px-2.5 text-xs font-semibold text-[#174eb0]"
+                                >
+                                  只改这处
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Calm 1-line grammar/direction note */}
+                            {assistData.quick_tip_zh && !assistData.inline_fix && (
+                              <div className="text-xs leading-relaxed text-slate-600">{assistData.quick_tip_zh}</div>
+                            )}
+
+                            {/* Spoken Chunk Chips (click text to hear, + icon to append chunk) */}
+                            {assistData.phrases.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {assistData.phrases.map((ph, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="inline-flex items-center overflow-hidden rounded-lg border border-[#dfe5ee] bg-white text-xs"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => audioFocus.speakBrowser(`hlp-ph:${idx}`, ph.en)}
+                                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-left hover:bg-[#f5f8fc]"
+                                      title="点击听发音"
+                                    >
+                                      <Volume2 className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+                                      <span lang="en" className="font-semibold text-slate-900">
+                                        {ph.en}
+                                      </span>
+                                      {ph.zh && <span className="text-slate-500">{ph.zh}</span>}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAppendChunk(ph.en, ph.zh || "")}
+                                      className="border-l border-[#edf0f5] px-2 py-1.5 text-slate-400 hover:bg-[#eaf2ff] hover:text-[#174eb0]"
+                                      title="插入这个词块到输入框"
+                                      aria-label={`插入 ${ph.en}`}
+                                    >
+                                      <Plus className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Collapsible Natural Full Sentence Reference */}
+                            {assistData.natural_sentence && (
+                              <div className="rounded-xl bg-white px-3 py-2 ring-1 ring-[#e5e8ee]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setAssistShowFullRef((v) => !v)}
+                                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900"
+                                  >
+                                    {assistShowFullRef ? (
+                                      <ChevronUp className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <ChevronDown className="h-3.5 w-3.5" />
+                                    )}
+                                    完整自然口语参考
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      audioFocus.speakBrowser("hlp-nat", assistData.natural_sentence)
+                                    }
+                                    className="btn-tertiary h-7 min-h-0 px-2 text-xs"
+                                  >
+                                    <Volume2 className="h-3.5 w-3.5" />
+                                    听读法
+                                  </button>
+                                </div>
+                                {assistShowFullRef && (
+                                  <div className="mt-1.5 space-y-0.5">
+                                    <div lang="en" className="text-[14px] leading-relaxed text-slate-900">
+                                      {assistData.natural_sentence}
+                                    </div>
+                                    {assistData.natural_zh && (
+                                      <div className="text-xs text-slate-500">{assistData.natural_zh}</div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Seamless Borderless Textarea */}
+                    <div className="px-4 pt-3 pb-2">
+                      <textarea
+                        ref={textareaRef}
+                        rows={2}
+                        value={textInput}
+                        onChange={(e) => setTextInput(e.target.value)}
+                        onCompositionStart={() => setComposing(true)}
+                        onCompositionEnd={() => setComposing(false)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Tab" && !composing) {
+                            e.preventDefault();
+                            void runChatAssist(textInput, false);
+                            return;
+                          }
+                          if (e.key === "Escape" && assistData) {
+                            e.preventDefault();
+                            setAssistData(null);
+                            return;
+                          }
+                          if (e.key === "Enter" && !e.shiftKey && !composing && textInput.trim()) {
+                            e.preventDefault();
+                            setAssistData(null);
+                            void handleSendChatTurn(textInput);
+                          }
+                        }}
+                        placeholder="直接用英文聊；卡词可中英混打（如 we will 赶上这个趋势），按 Tab 呼出 Help me 检查与提示…"
+                        className="w-full resize-none border-0 bg-transparent text-[15px] leading-[1.6] text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                      />
+                    </div>
+
+                    {/* Unified 3-Tier Bottom Toolbar (Tertiary Voice · Secondary Help me · Primary Send) */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#f0f2f6] bg-[#fcfcfd] px-3.5 py-2">
+                      <div className="flex items-center gap-3 text-xs text-slate-500">
+                        <span className="inline-flex items-center gap-1">
+                          按 <kbd className="kbd font-mono text-[10px]">Tab</kbd> 呼出提示与局部纠错
+                        </span>
+                        <label className="hidden cursor-pointer items-center gap-1.5 text-slate-400 hover:text-slate-600 sm:inline-flex">
+                          <input
+                            type="checkbox"
+                            checked={autoAssist}
+                            onChange={(e) => setAutoAssist(e.target.checked)}
+                            className="rounded border-slate-300 text-sky-600"
+                          />
+                          <span>停顿 2.5s 自动联想</span>
+                        </label>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setTypingMode(false)}
+                          className="btn-tertiary"
+                          title="切到语音开口说"
+                        >
+                          <Mic className="h-3.5 w-3.5" />
+                          语音
+                        </button>
+                        <button
+                          type="button"
+                          disabled={assistLoading || sending || fetchingCoach || !latestCoach}
+                          onClick={() => void runChatAssist(textInput, false)}
+                          className="btn-secondary"
+                          title="随时求助（支持空白、半句英文或中英混打；快捷键 Tab）"
+                        >
+                          {assistLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 text-sky-600" />}
+                          Help me
+                        </button>
+                        <button
+                          type="button"
+                          disabled={sending || fetchingCoach || !textInput.trim()}
+                          onClick={() => {
+                            setAssistData(null);
+                            void handleSendChatTurn(textInput);
+                          }}
+                          className="btn-primary"
+                        >
+                          {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                          发送
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 ) : (
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 p-3">
                     <button
                       type="button"
                       disabled={hintLoading || isChatRecording}
                       onClick={() => void handleRequestHint()}
-                      className="studio-action min-h-[44px] px-3 text-xs"
+                      className="btn-secondary"
                     >
                       {hintLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <HelpCircle className="h-3.5 w-3.5" />}
-                      帮一下
+                      Help me
                     </button>
 
                     <div className="flex items-center gap-2">
@@ -1598,8 +2302,8 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                           if (isChatRecording) voice.stop(false);
                           else onStartVoice("chat");
                         }}
-                        className={`inline-flex min-h-[48px] min-w-[168px] items-center justify-center gap-2 rounded-2xl px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition disabled:opacity-50 ${
-                          isChatRecording ? "bg-rose-600 hover:bg-rose-700" : "bg-sky-600 hover:bg-sky-700"
+                        className={`inline-flex min-h-[44px] min-w-[164px] items-center justify-center gap-2 rounded-xl px-5 text-sm font-semibold text-white shadow-sm transition disabled:opacity-50 ${
+                          isChatRecording ? "bg-rose-600 hover:bg-rose-700" : "bg-[#1d5fd1] hover:bg-[#174eb0]"
                         }`}
                       >
                         {uploadingDraft || transcribing ? (
@@ -1623,7 +2327,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                         <button
                           type="button"
                           onClick={() => voice.stop(true)}
-                          className="studio-action min-h-[44px] px-3 text-xs"
+                          className="btn-tertiary"
                         >
                           取消
                         </button>
@@ -1634,7 +2338,7 @@ export const DailyChatAndFixView: React.FC<DailyChatAndFixViewProps> = ({
                       type="button"
                       disabled={isChatRecording}
                       onClick={() => setTypingMode(true)}
-                      className="studio-action min-h-[44px] px-3 text-xs"
+                      className="btn-secondary"
                       title="改用打字"
                     >
                       <Keyboard className="h-3.5 w-3.5" />

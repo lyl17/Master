@@ -303,6 +303,71 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   const [customScriptText, setCustomScriptText] = useState("");
   const [savingCustomScript, setSavingCustomScript] = useState(false);
   const [customScriptErr, setCustomScriptErr] = useState<string | null>(null);
+  const [durationTier, setDurationTier] = useState<"30s" | "45s" | "60s">(() => {
+    try {
+      const saved = window.localStorage.getItem("master_evening_tier");
+      if (saved === "30s" || saved === "45s" || saved === "60s") return saved;
+    } catch {
+      // ignore
+    }
+    return "30s";
+  });
+  const [showTransferCard, setShowTransferCard] = useState(false);
+  const [showEveningSettings, setShowEveningSettings] = useState(false);
+
+  const existingEveningDrill = useMemo(() => {
+    if (!eveningScript) return null;
+    const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+    const curText = norm(eveningScript.full_text || "");
+    const list = unit.snapshot.drills || [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const d = list[i];
+      if (
+        d.source_id === "evening_full" &&
+        d.material_id &&
+        !d.material_missing &&
+        !d.material_stale &&
+        (!curText || norm(d.text || "") === curText)
+      ) {
+        return d;
+      }
+    }
+    return null;
+  }, [unit.snapshot.drills, eveningScript?.full_text]);
+  const [eveningTtsProvider, setEveningTtsProvider] = useState<"gemini_tts" | "elevenlabs" | "azure">(() => {
+    try {
+      const saved = window.localStorage.getItem("master_evening_tts_provider");
+      if (saved === "gemini_tts" || saved === "elevenlabs" || saved === "azure") return saved;
+    } catch {
+      // ignore
+    }
+    if (unit.capabilities?.gemini_tts_ready) return "gemini_tts";
+    if (unit.capabilities?.elevenlabs_ready) return "elevenlabs";
+    return "azure";
+  });
+
+  const handleSelectEveningTtsProvider = (prov: "gemini_tts" | "elevenlabs" | "azure") => {
+    setEveningTtsProvider(prov);
+    stopEveningFullPlayer(true);
+    setEveningAudioMeta(null);
+    try {
+      window.localStorage.setItem("master_evening_tts_provider", prov);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSelectDurationTier = (tier: "30s" | "45s" | "60s") => {
+    setDurationTier(tier);
+    try {
+      window.localStorage.setItem("master_evening_tier", tier);
+    } catch {
+      // ignore
+    }
+    if (eveningScript && eveningScript.duration_tier !== tier) {
+      void handleOpenOrGenerateEvening(true, tier);
+    }
+  };
 
   // Stage 1 state (keyed strictly by pack_id + item_id so switching items NEVER bleeds feedback!)
   const packId = practice?.pack_id || "legacy";
@@ -368,11 +433,13 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   const [reactionInputOpen, setReactionInputOpen] = useState(false);
   const [retryingFollowupAsk, setRetryingFollowupAsk] = useState(false);
   const [submittingTonight, setSubmittingTonight] = useState<"initial" | "followup" | "reaction" | null>(null);
-  const [showDemoModel, setShowDemoModel] = useState(false);
+  const [showDemoModel, setShowDemoModel] = useState(true);
+  const [showTonightChallenge, setShowTonightChallenge] = useState(() => Boolean(tonightSpeak?.initial_attempt));
   const [sawDemoBeforeInitial, setSawDemoBeforeInitial] = useState(false);
   const [dictatingPhase, setDictatingPhase] = useState<"initial" | "followup" | "reaction" | null>(null);
   const speechRecRef = useRef<any>(null);
   const tonightInitGuardRef = useRef<string | null>(null);
+  const eveningInitGuardRef = useRef<string | null>(null);
   const tonightSessionIdRef = useRef<string | null>(tonightSpeak?.id || null);
   const dictatedRawRef = useRef<Record<"initial" | "followup" | "reaction", string>>({
     initial: "",
@@ -779,22 +846,23 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
     }
   };
 
-  const handleOpenOrGenerateEvening = async (force = false) => {
+  const handleOpenOrGenerateEvening = async (force = false, tierOverride?: "30s" | "45s" | "60s") => {
     setTab("evening");
     onModeChange?.("evening");
     if (eveningScript && !force) return;
     if (loadingEvening) return;
     const reqUid = unit.id;
+    const activeTier = tierOverride || durationTier;
     setLoadingEvening(true);
     try {
-      const res = await topicsApi.generateEveningScript(reqUid, force, practice?.pack_id);
+      const res = await topicsApi.generateEveningScript(reqUid, force, practice?.pack_id, activeTier);
       if (unitIdRef.current !== reqUid) return;
       onUnitUpdated(res.unit);
       setBlindMode(false);
       setPeekIds({});
     } catch (err) {
       if (unitIdRef.current === reqUid) {
-        onError(err, () => void handleOpenOrGenerateEvening(force));
+        onError(err, () => void handleOpenOrGenerateEvening(force, activeTier));
       }
     } finally {
       if (unitIdRef.current === reqUid) setLoadingEvening(false);
@@ -804,21 +872,19 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
   useEffect(() => {
     if (mode === "evening") {
       if (tab !== "evening") setTab("evening");
-      // V2.8: In ④ Tonight Speak, load unprompted speaking prompt FIRST (do NOT auto-reveal English demo before user speaks!)
-      if (!tonightSpeak && !loadingTonight && tonightInitGuardRef.current !== unit.id) {
+      // Direct low-friction flow: auto-generate & display the transferable Speaking Blueprint immediately on entry!
+      if (!eveningScript && !loadingEvening && eveningInitGuardRef.current !== unit.id) {
+        eveningInitGuardRef.current = unit.id;
+        void handleOpenOrGenerateEvening(false);
+      }
+      if (showTonightChallenge && !tonightSpeak && !loadingTonight && tonightInitGuardRef.current !== unit.id) {
         tonightInitGuardRef.current = unit.id;
         void handleStartTonightSpeak(false);
-      }
-      if (tonightSpeak?.initial_attempt) {
-        setShowDemoModel(true);
-        if (!eveningScript && !loadingEvening && !loadingInit) {
-          void handleOpenOrGenerateEvening(false);
-        }
       }
     } else if (mode === "practice" && tab === "evening") {
       setTab("stage1");
     }
-  }, [mode, unit.id, tonightSpeak?.id, Boolean(tonightSpeak?.initial_attempt)]);
+  }, [mode, unit.id, showTonightChallenge, Boolean(eveningScript)]);
 
   const stopEveningFullPlayer = (resetPosition = true) => {
     eveningPlayGenRef.current += 1;
@@ -923,7 +989,11 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
     wordTimings: SpeechWordTiming[];
   } | null> => {
     if (!eveningScript) return null;
-    if (eveningAudioMeta && eveningAudioMeta.scriptText === eveningScript.full_text) {
+    if (
+      eveningAudioMeta &&
+      eveningAudioMeta.scriptText === eveningScript.full_text &&
+      eveningAudioMeta.provider === eveningTtsProvider
+    ) {
       return eveningAudioMeta;
     }
     if (!unit.capabilities?.tts_ready) return null;
@@ -934,12 +1004,13 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
         source_id: "evening_full",
         variant: "evening_script",
         voice: unit.capabilities?.default_voice,
+        provider: eveningTtsProvider,
       });
       if (unitIdRef.current !== reqUid) return null;
       const meta = {
         scriptText: eveningScript.full_text,
         audioUrl: res.audio_url,
-        provider: res.provider || "azure",
+        provider: res.provider || eveningTtsProvider,
         modelId: "",
         voice: res.voice,
         durationSec: res.duration_sec,
@@ -992,8 +1063,8 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
     }
 
     stopEveningFullPlayer(true);
-    const key = `evening:${sourceId}`;
-    if (unit.capabilities?.tts_ready && fallbackText.length <= 700) {
+    const key = `evening:${eveningTtsProvider}:${sourceId}`;
+    if (unit.capabilities?.tts_ready && fallbackText.length <= 1200) {
       void audioFocus.playAsync(
         key,
         async () => {
@@ -1002,6 +1073,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
               source_id: sourceId,
               variant: "evening_script",
               voice: unit.capabilities?.default_voice,
+              provider: eveningTtsProvider,
             });
             return res.audio_url;
           } catch (err) {
@@ -1287,6 +1359,11 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                     className="rounded-xl bg-slate-50/90 px-3 py-2.5 text-xs"
                   >
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {t.from_tab_assist && (
+                        <span className="rounded bg-[#eaf2ff] px-1.5 py-0.5 text-[10px] font-semibold text-[#174eb0]">
+                          Tab 救场
+                        </span>
+                      )}
                       {t.wrong_example && (
                         <>
                           <span lang="en" className="text-rose-700 line-through">
@@ -1841,7 +1918,8 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
             </section>
           )}
 
-          {/* V2.8 STEP 1 & 2: Unprompted Speaking First (NO English model shown by default!) */}
+          {/* Optional Unprompted Speaking Challenge (only shown when user opens it, never blocks the blueprint script!) */}
+          {showTonightChallenge && (
           <section className="studio-card p-6 sm:p-7">
             {loadingTonight ? (
               <div className="flex flex-col items-center justify-center gap-3 py-10 text-center">
@@ -2355,6 +2433,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
               </div>
             )}
           </section>
+          )}
 
           {/* Connector 1: Inline Paste Custom 30s Spoken English Script (e.g. from Gemini HTML) */}
           {customScriptOpen && (
@@ -2415,30 +2494,30 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
             </section>
           )}
 
-          {/* V2.8 STEP 3: Natural 美音示范短文 (Hidden until learner speaks first OR clicks 先听示范!) */}
-          {(showDemoModel || Boolean(tonightSpeak?.initial_attempt)) && (
+          {/* Primary Evening Speaking Blueprint (directly visible on entry — zero blocking!) */}
           <section className="studio-card p-6 sm:p-8">
             {loadingEvening && (
               <div className="flex flex-col items-center justify-center gap-3 py-12 text-center">
-                <Loader2 className="h-6 w-6 animate-spin text-sky-600" />
-                <div className="text-sm font-medium text-slate-700">
-                  正在把今天聊过的真实观点与搭配串成一段 30 秒美式口语短文…
+                <Loader2 className="h-6 w-6 animate-spin text-[#1d5fd1]" />
+                <div className="text-sm font-medium text-[#142037]">
+                  正在结合今天的话题与表达，生成你的可迁移口语大纲短文…
                 </div>
+                <p className="text-xs text-slate-500">自动轮换实用表达框架，附每句通用骨架与脱题迁移卡</p>
               </div>
             )}
 
             {!loadingEvening && !eveningScript && (
               <div className="py-8 text-center">
                 <p className="text-sm text-slate-600">
-                  把今天聊过的观点与高频搭配，串成一段 30 秒轻松自然的美式口语短文，留着晚上张嘴练。
+                  把今天聊过的观点与高频表达，整理成一段可迁移的口语大纲短文，方便反复听读与背诵套用。
                 </p>
                 <button
                   type="button"
                   onClick={() => void handleOpenOrGenerateEvening(false)}
-                  className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-sky-600 px-6 text-sm font-semibold text-white hover:bg-sky-700"
+                  className="btn-primary mt-4"
                 >
                   <Sparkles className="h-4 w-4" />
-                  立即生成我的晚间口语短文
+                  立即生成可迁移口语短文
                 </button>
               </div>
             )}
@@ -2465,25 +2544,41 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
 
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-sky-700">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#174eb0]">
                       <span className="inline-flex items-center gap-1.5">
                         <Moon className="h-3.5 w-3.5" />
-                        专属晚间 30 秒口语文本
+                        可迁移口语大纲 · {eveningScript.duration_tier === "60s" ? "60s 成段" : eveningScript.duration_tier === "45s" ? "45s 进阶" : "30s 起步"}
                       </span>
-                      <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200/70">
+                      {eveningScript.framework_name_zh && (
+                        <span className="rounded-md bg-[#eaf2ff] px-2 py-0.5 text-[11px] font-semibold text-[#174eb0] ring-1 ring-[#bfd7fe]">
+                          {eveningScript.framework_name_zh}
+                        </span>
+                      )}
+                      <span className="rounded-md bg-[#f8f9fb] px-2 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-[#e5e8ee]">
                         {eveningAudioMeta
                           ? `${Math.round(eveningAudioMeta.durationSec)} 秒`
-                          : `约 ${eveningScript.est_seconds || Math.max(15, Math.round((eveningScript.full_text.split(/\s+/).length || 60) / 2.75))} 秒`}{" "}
+                          : `约 ${eveningScript.est_seconds || Math.max(18, Math.round((eveningScript.full_text.split(/\s+/).length || 60) / 2.35))} 秒`}{" "}
                         · {eveningScript.word_count || eveningScript.full_text.split(/\s+/).filter(Boolean).length} 词
                       </span>
-                      {/* P1-08: Only claim ElevenLabs word-sync when actual wordTimings are present */}
-                      {eveningAudioMeta && eveningAudioMeta.wordTimings.length > 0 && (
+                      {/* Active TTS engine badge */}
+                      {eveningAudioMeta && (
                         <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-emerald-200/70">
-                          ElevenLabs 逐词同步
+                          {eveningAudioMeta.provider === "gemini_tts"
+                            ? `Gemini 3.8 · ${eveningAudioMeta.voice || "Schedar"}`
+                            : eveningAudioMeta.wordTimings.length > 0
+                            ? "ElevenLabs 逐词同步"
+                            : eveningAudioMeta.provider === "elevenlabs"
+                            ? "ElevenLabs 美音"
+                            : "Azure 美音"}
                         </span>
                       )}
                     </div>
-                    <h2 className="mt-1 text-lg font-bold text-slate-900">{eveningScript.title_zh}</h2>
+                    <h2 className="mt-1.5 text-lg font-bold text-[#142037]">{eveningScript.title_zh}</h2>
+                    {eveningScript.framework_outline_zh && (
+                      <div className="mt-1 text-xs font-medium text-[#174eb0]">
+                        大纲结构：{eveningScript.framework_outline_zh}
+                      </div>
+                    )}
                     {eveningScript.context_zh && (
                       <p className="mt-1 text-xs text-slate-500">{eveningScript.context_zh}</p>
                     )}
@@ -2495,10 +2590,8 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                         setBlindMode((v) => !v);
                         setPeekIds({});
                       }}
-                      className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition ${
-                        blindMode
-                          ? "bg-amber-100 text-amber-900 ring-1 ring-amber-300"
-                          : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                      className={`btn-secondary !min-h-[34px] !px-3 !text-xs ${
+                        blindMode ? "!border-amber-300 !bg-amber-50 !text-amber-900" : ""
                       }`}
                     >
                       {blindMode ? <BookOpen className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
@@ -2507,11 +2600,11 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleOpenOrGenerateEvening(true)}
-                      className="inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-sky-700"
-                      title="紧贴今天文章与对话重新生成一段 30 秒口语短文"
+                      className="btn-tertiary"
+                      title="自动轮换到另一套表达大纲重新生成"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      更新短文
+                      换套大纲
                     </button>
                     <button
                       type="button"
@@ -2519,8 +2612,8 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                         setCustomScriptErr(null);
                         setCustomScriptOpen((v) => !v);
                       }}
-                      className="inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-sky-700"
-                      title="直接粘贴自己的 30 秒英文口语文本"
+                      className="btn-tertiary"
+                      title="直接粘贴自己的英文口语文本"
                     >
                       <FileText className="h-3.5 w-3.5" />
                       粘贴文本
@@ -2577,7 +2670,7 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                       ) : (
                         <AudioWaveform className="h-3.5 w-3.5 text-sky-600" />
                       )}
-                      导入美音工作台 · 录音精修这段
+                      {existingEveningDrill ? "直接进入美音工作台 · 继续精修" : "导入美音工作台 · 录音精修这段"}
                     </button>
                   </div>
 
@@ -2610,8 +2703,25 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0 flex-1">
+                              {(s.step_zh || s.frame_en) && (
+                                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                                  {s.step_zh && (
+                                    <span className="rounded-md bg-[#eaf2ff] px-2 py-0.5 font-semibold text-[#174eb0]">
+                                      {idx + 1}. {s.step_zh}
+                                    </span>
+                                  )}
+                                  {s.frame_en && (
+                                    <span
+                                      lang="en"
+                                      className="rounded-md bg-[#f8f9fb] px-2 py-0.5 font-mono text-[11.5px] font-medium text-slate-600 ring-1 ring-[#e5e8ee]"
+                                    >
+                                      {s.frame_en}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               {revealed ? (
-                                <p lang="en" className="text-[17px] leading-relaxed text-slate-900">
+                                <p lang="en" className="text-[16.5px] leading-[1.68] text-[#142037]">
                                   {renderHighlightedSentence(
                                     s.en,
                                     s.highlight,
@@ -2622,12 +2732,12 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                                 </p>
                               ) : (
                                 <div className="space-y-1.5">
-                                  <div className="text-sm font-medium text-slate-800">
-                                    {idx + 1}. {s.zh}
+                                  <div className="text-sm font-medium text-[#142037]">
+                                    {s.step_zh ? s.zh : `${idx}. ${s.zh}`}
                                   </div>
-                                  {s.highlight && (
-                                    <div className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-0.5 text-xs font-semibold text-sky-800 ring-1 ring-sky-200/80">
-                                      搭配提示：<span lang="en">{s.highlight}</span>
+                                  {s.highlight && !s.frame_en && (
+                                    <div className="inline-flex items-center gap-1 rounded-lg bg-[#eaf2ff] px-2.5 py-0.5 text-xs font-semibold text-[#174eb0]">
+                                      骨架提示：<span lang="en">{s.highlight}</span>
                                     </div>
                                   )}
                                 </div>
@@ -2672,15 +2782,28 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                     })}
                   </div>
 
-                  <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
-                    <span className="text-xs text-slate-400">
-                      已自动保存：晚上打开今天这篇就能直接听、直接开口练。
-                    </span>
+                  <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-[#e5e8ee] pt-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowTonightChallenge((v) => !v);
+                          if (!showTonightChallenge && !tonightSpeak && !loadingTonight) {
+                            void handleStartTonightSpeak(false);
+                          }
+                        }}
+                        className="btn-secondary"
+                      >
+                        <Mic className="h-3.5 w-3.5 text-[#1d5fd1]" />
+                        {showTonightChallenge ? "收起脱稿挑战" : "熟了？开启脱稿新情景挑战"}
+                      </button>
+                      <span className="text-xs text-slate-400">已自动保存，随时回来听读</span>
+                    </div>
                     <button
                       type="button"
                       disabled={finishing}
                       onClick={onFinishSession}
-                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-6 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                      className="btn-primary"
                     >
                       {finishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
                       今日收工
@@ -2689,7 +2812,6 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                 </div>
               )}
           </section>
-          )}
         </div>
       )}
         </div>
@@ -2779,6 +2901,11 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
                       {targets.map((t) => (
                         <div key={t.id} className="rounded-xl bg-slate-50/90 px-3 py-2 text-xs">
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {t.from_tab_assist && (
+                              <span className="rounded bg-[#eaf2ff] px-1.5 py-0.5 text-[10px] font-semibold text-[#174eb0]">
+                                Tab 救场
+                              </span>
+                            )}
                             {t.wrong_example && (
                               <>
                                 <span lang="en" className="text-rose-700 line-through">
@@ -2839,95 +2966,375 @@ export const TargetedPracticeView: React.FC<TargetedPracticeViewProps> = ({
             </>
           ) : (
             <>
-              {/* Evening Script Control Panel — HIDDEN before initial speech unless user clicked 先听示范 (zero English spoiler!) */}
-              {eveningScript && (showDemoModel || Boolean(tonightSpeak?.initial_attempt)) ? (
-                <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs space-y-3">
+              {/* Evening Script Control Panel — always visible as soon as script is ready */}
+              {eveningScript ? (
+                <div className="studio-card p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
                       <Moon className="h-3.5 w-3.5 text-sky-600" />
                       晚练控制台
                     </span>
-                    <span className="text-[11px] text-slate-400">
-                      {eveningAudioMeta
-                        ? `${Math.round(eveningAudioMeta.durationSec)} 秒`
-                        : `约 ${eveningScript.est_seconds || 30} 秒`}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {existingEveningDrill && (
+                        <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700 ring-1 ring-emerald-200/80">
+                          已导入工作台
+                        </span>
+                      )}
+                      <span className="text-[11px] text-slate-400">
+                        {eveningAudioMeta
+                          ? `${Math.round(eveningAudioMeta.durationSec)} 秒`
+                          : `约 ${eveningScript.est_seconds || 30} 秒`}
+                      </span>
+                    </div>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={eveningAudioLoading}
-                    onClick={() => void handleToggleEveningFullPlay()}
-                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white shadow-xs hover:bg-sky-700 disabled:opacity-60"
-                  >
-                    {eveningAudioLoading ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : eveningAudioPlaying ? (
-                      <Pause className="h-4 w-4" />
-                    ) : (
-                      <Volume2 className="h-4 w-4" />
-                    )}
-                    {eveningAudioLoading
-                      ? "正在合成美音…"
-                      : eveningAudioPlaying
-                      ? "暂停播放"
-                      : "听整段美音示范"}
-                  </button>
+                  {existingEveningDrill ? (
+                    <>
+                      {/* Already imported: jump STRAIGHT into 美音工作台 as #1 primary action! */}
+                      <button
+                        type="button"
+                        disabled={drillingStudio}
+                        onClick={() => {
+                          stopEveningFullPlayer();
+                          void handleLaunchEveningStudio("evening_full");
+                        }}
+                        className="btn-primary w-full"
+                      >
+                        {drillingStudio ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <AudioWaveform className="h-4 w-4" />
+                        )}
+                        直接进入美音工作台 · 继续精修
+                      </button>
 
-                  <button
-                    type="button"
-                    disabled={drillingStudio}
-                    onClick={() => {
-                      stopEveningFullPlayer();
-                      void handleLaunchEveningStudio("evening_full");
-                    }}
-                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/70 px-4 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-50"
-                  >
-                    {drillingStudio ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <AudioWaveform className="h-3.5 w-3.5" />
-                    )}
-                    导入美音工作台 · 录音精修
-                  </button>
+                      <button
+                        type="button"
+                        disabled={eveningAudioLoading}
+                        onClick={() => void handleToggleEveningFullPlay()}
+                        className="btn-secondary w-full"
+                      >
+                        {eveningAudioLoading ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : eveningAudioPlaying ? (
+                          <Pause className="h-3.5 w-3.5" />
+                        ) : (
+                          <Volume2 className="h-3.5 w-3.5" />
+                        )}
+                        {eveningAudioLoading
+                          ? `正在用 ${eveningTtsProvider === "gemini_tts" ? "Gemini 3.8" : eveningTtsProvider === "elevenlabs" ? "ElevenLabs" : "Azure"} 合成…`
+                          : eveningAudioPlaying
+                          ? "暂停播放"
+                          : "听整段美音示范"}
+                      </button>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setBlindMode((v) => !v);
-                        setPeekIds({});
-                      }}
-                      className={`inline-flex min-h-[36px] items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-semibold transition ${
-                        blindMode
-                          ? "bg-amber-100 text-amber-900 ring-1 ring-amber-300"
-                          : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                      }`}
-                    >
-                      {blindMode ? <BookOpen className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                      {blindMode ? "显示原文" : "遮住原文"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenOrGenerateEvening(true)}
-                      className="inline-flex min-h-[36px] items-center justify-center gap-1 rounded-xl bg-slate-100 px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-200"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      更新短文
-                    </button>
-                  </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBlindMode((v) => !v);
+                            setPeekIds({});
+                          }}
+                          className={`btn-secondary !min-h-[34px] !px-2.5 !text-xs ${
+                            blindMode ? "!border-amber-300 !bg-amber-50 !text-amber-900" : ""
+                          }`}
+                        >
+                          {blindMode ? <BookOpen className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                          {blindMode ? "显示原文" : "遮住原文"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowEveningSettings((v) => !v)}
+                          className="btn-secondary !min-h-[34px] !px-2.5 !text-xs"
+                        >
+                          {showEveningSettings ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                          调整短文/声音
+                        </button>
+                      </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCustomScriptErr(null);
-                      setCustomScriptOpen((v) => !v);
-                    }}
-                    className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:border-sky-200 hover:text-sky-700"
-                  >
-                    <FileText className="h-3.5 w-3.5" />
-                    粘贴我的 30s 英文文本
-                  </button>
+                      {showEveningSettings && (
+                        <div className="space-y-3 border-t border-slate-100 pt-3">
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                              <span>美音引擎</span>
+                              <span className="font-normal text-slate-400">
+                                {eveningTtsProvider === "gemini_tts"
+                                  ? `自然流畅 · ${unit.capabilities?.gemini_tts_voice || "Schedar"}`
+                                  : eveningTtsProvider === "elevenlabs"
+                                  ? "支持逐词同步"
+                                  : "标准美音"}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#f1f4f8] p-1">
+                              {(
+                                [
+                                  { id: "gemini_tts", label: "Gemini 3.8", ready: unit.capabilities?.gemini_tts_ready !== false },
+                                  { id: "elevenlabs", label: "ElevenLabs", ready: unit.capabilities?.elevenlabs_ready !== false },
+                                  { id: "azure", label: "Azure", ready: unit.capabilities?.azure_ready !== false },
+                                ] as const
+                              ).map((eng) => {
+                                const active = eveningTtsProvider === eng.id;
+                                return (
+                                  <button
+                                    key={eng.id}
+                                    type="button"
+                                    disabled={!eng.ready || eveningAudioLoading}
+                                    onClick={() => handleSelectEveningTtsProvider(eng.id)}
+                                    title={eng.ready ? `切换为 ${eng.label}` : `尚未在设置页配置 ${eng.label}`}
+                                    className={`rounded-lg py-1.5 text-[11px] font-semibold transition disabled:opacity-40 ${
+                                      active
+                                        ? "bg-white text-[#174eb0] shadow-xs"
+                                        : "text-slate-600 hover:text-[#142037]"
+                                    }`}
+                                  >
+                                    {eng.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                              <span>循序进阶时长</span>
+                              <span className="font-normal text-slate-400">自动轮换大纲</span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#f1f4f8] p-1">
+                              {(
+                                [
+                                  { id: "30s", label: "30s 起步" },
+                                  { id: "45s", label: "45s 进阶" },
+                                  { id: "60s", label: "60s 成段" },
+                                ] as const
+                              ).map((opt) => {
+                                const active = (eveningScript.duration_tier || durationTier) === opt.id;
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    disabled={loadingEvening}
+                                    onClick={() => handleSelectDurationTier(opt.id)}
+                                    className={`rounded-lg py-1.5 text-[11.5px] font-semibold transition ${
+                                      active
+                                        ? "bg-white text-[#174eb0] shadow-xs"
+                                        : "text-slate-600 hover:text-[#142037]"
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={loadingEvening}
+                              onClick={() => void handleOpenOrGenerateEvening(true)}
+                              className="btn-secondary !min-h-[34px] !px-2.5 !text-xs"
+                              title="自动轮换一套不同的可迁移表达大纲"
+                            >
+                              <RefreshCw className={`h-3.5 w-3.5 ${loadingEvening ? "animate-spin" : ""}`} />
+                              换套大纲
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCustomScriptErr(null);
+                                setCustomScriptOpen((v) => !v);
+                              }}
+                              className="btn-secondary !min-h-[34px] !px-2.5 !text-xs"
+                            >
+                              <FileText className="h-3.5 w-3.5" />
+                              粘贴文本
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={eveningAudioLoading}
+                        onClick={() => void handleToggleEveningFullPlay()}
+                        className="btn-primary w-full"
+                      >
+                        {eveningAudioLoading ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : eveningAudioPlaying ? (
+                          <Pause className="h-4 w-4" />
+                        ) : (
+                          <Volume2 className="h-4 w-4" />
+                        )}
+                        {eveningAudioLoading
+                          ? `正在用 ${eveningTtsProvider === "gemini_tts" ? "Gemini 3.8" : eveningTtsProvider === "elevenlabs" ? "ElevenLabs" : "Azure"} 合成…`
+                          : eveningAudioPlaying
+                          ? "暂停播放"
+                          : "听整段美音示范"}
+                      </button>
+
+                      {/* Inline TTS Engine Switcher (Gemini 3.8 vs ElevenLabs vs Azure) */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                          <span>美音引擎</span>
+                          <span className="font-normal text-slate-400">
+                            {eveningTtsProvider === "gemini_tts"
+                              ? `自然流畅 · ${unit.capabilities?.gemini_tts_voice || "Schedar"}`
+                              : eveningTtsProvider === "elevenlabs"
+                              ? "支持逐词同步"
+                              : "标准美音"}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#f1f4f8] p-1">
+                          {(
+                            [
+                              { id: "gemini_tts", label: "Gemini 3.8", ready: unit.capabilities?.gemini_tts_ready !== false },
+                              { id: "elevenlabs", label: "ElevenLabs", ready: unit.capabilities?.elevenlabs_ready !== false },
+                              { id: "azure", label: "Azure", ready: unit.capabilities?.azure_ready !== false },
+                            ] as const
+                          ).map((eng) => {
+                            const active = eveningTtsProvider === eng.id;
+                            return (
+                              <button
+                                key={eng.id}
+                                type="button"
+                                disabled={!eng.ready || eveningAudioLoading}
+                                onClick={() => handleSelectEveningTtsProvider(eng.id)}
+                                title={eng.ready ? `切换为 ${eng.label}` : `尚未在设置页配置 ${eng.label}`}
+                                className={`rounded-lg py-1.5 text-[11px] font-semibold transition disabled:opacity-40 ${
+                                  active
+                                    ? "bg-white text-[#174eb0] shadow-xs"
+                                    : "text-slate-600 hover:text-[#142037]"
+                                }`}
+                              >
+                                {eng.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Progressive Duration Tier Selector (30s -> 45s -> 60s) */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                          <span>循序进阶时长</span>
+                          <span className="font-normal text-slate-400">自动轮换大纲</span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#f1f4f8] p-1">
+                          {(
+                            [
+                              { id: "30s", label: "30s 起步" },
+                              { id: "45s", label: "45s 进阶" },
+                              { id: "60s", label: "60s 成段" },
+                            ] as const
+                          ).map((opt) => {
+                            const active = (eveningScript.duration_tier || durationTier) === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={loadingEvening}
+                                onClick={() => handleSelectDurationTier(opt.id)}
+                                className={`rounded-lg py-1.5 text-[11.5px] font-semibold transition ${
+                                  active
+                                    ? "bg-white text-[#174eb0] shadow-xs"
+                                    : "text-slate-600 hover:text-[#142037]"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={drillingStudio}
+                        onClick={() => {
+                          stopEveningFullPlayer();
+                          void handleLaunchEveningStudio("evening_full");
+                        }}
+                        className="btn-secondary w-full"
+                      >
+                        {drillingStudio ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1d5fd1]" />
+                        ) : (
+                          <AudioWaveform className="h-3.5 w-3.5 text-[#1d5fd1]" />
+                        )}
+                        导入美音工作台 · 录音精修
+                      </button>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBlindMode((v) => !v);
+                            setPeekIds({});
+                          }}
+                          className={`btn-secondary !min-h-[34px] !px-2.5 !text-xs ${
+                            blindMode ? "!border-amber-300 !bg-amber-50 !text-amber-900" : ""
+                          }`}
+                        >
+                          {blindMode ? <BookOpen className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                          {blindMode ? "显示原文" : "遮住原文"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loadingEvening}
+                          onClick={() => void handleOpenOrGenerateEvening(true)}
+                          className="btn-secondary !min-h-[34px] !px-2.5 !text-xs"
+                          title="自动轮换一套不同的可迁移表达大纲"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${loadingEvening ? "animate-spin" : ""}`} />
+                          换套大纲
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomScriptErr(null);
+                          setCustomScriptOpen((v) => !v);
+                        }}
+                        className="btn-tertiary w-full"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                        粘贴我的英文口语文本
+                      </button>
+                    </>
+                  )}
+
+                  {/* Reusable Transferable Outline Card */}
+                  {eveningScript.sentences.some((s) => s.frame_en) && (
+                    <div className="border-t border-[#e5e8ee] pt-3">
+                      <button
+                        type="button"
+                        onClick={() => setShowTransferCard((v) => !v)}
+                        className="flex w-full items-center justify-between text-left text-[12px] font-semibold text-[#174eb0] hover:underline"
+                      >
+                        <span>脱题万能大纲卡（换话题套用）</span>
+                        {showTransferCard ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                      </button>
+                      {showTransferCard && (
+                        <div className="mt-2 space-y-1.5 rounded-xl bg-[#f8f9fb] p-2.5 text-[11.5px] border border-[#e5e8ee]">
+                          {eveningScript.sentences.map((s, idx) => (
+                            <div key={`tr-${s.id}`} className="leading-snug">
+                              <span className="font-semibold text-[#174eb0]">{idx + 1}. {s.step_zh || "步骤"}：</span>
+                              <span lang="en" className="font-mono text-[#142037]">{s.frame_en || s.highlight || "…"}</span>
+                            </div>
+                          ))}
+                          {eveningScript.transfer_example_zh && (
+                            <p className="mt-1.5 border-t border-[#e5e8ee] pt-1.5 text-[11px] leading-relaxed text-slate-500">
+                              {eveningScript.transfer_example_zh}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {eveningScript.used_phrases && eveningScript.used_phrases.length > 0 && (
                     <div className="border-t border-slate-100 pt-3">

@@ -46,9 +46,11 @@ from backend.core.study_guide import (
     generate_ai_reading_guide,
 )
 from backend.db import storage
-from backend.plugins import article_search, azure_eval, azure_tts, elevenlabs_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
+from backend.plugins import article_search, azure_eval, azure_tts, elevenlabs_tts, gemini_tts, groq_asr, llm_client, media_resolver, siyuan_exporter
 from backend.topics import service as topic_service
 from backend.topics.router import router as topics_router
+from backend.epub_reader import db as epub_db
+from backend.epub_reader.router import router as epub_router
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT_DIR / ".env")
@@ -90,6 +92,7 @@ def _cleanup_stale_tmp_files(max_age_sec: int = 86400) -> int:
 @app.on_event("startup")
 def on_startup() -> None:
     storage.init_db()
+    epub_db.init_db()
     _cleanup_stale_tmp_files()
 
 
@@ -1443,6 +1446,229 @@ def ai_generate(session_id: int, body: GenerateAIRequest) -> dict[str, Any]:
     }
 
 
+class VoiceReviewRequest(BaseModel):
+    provider: str = "auto"  # "openai" | "gemini" | "auto"
+    voice: str | None = None
+    force: bool = False
+
+
+class VoiceReviewStarUpdate(BaseModel):
+    starred: bool
+
+
+def _sync_voice_review_to_archive(s: dict[str, Any], rev: dict[str, Any]) -> dict[str, Any]:
+    if not rev or not rev.get("audio_url"):
+        return rev
+    try:
+        note = storage.upsert_voice_review_note(
+            session_id=int(s["id"]),
+            material_id=int(s["material_id"]),
+            material_title=str(s.get("material_title") or ""),
+            provider=str(rev.get("provider") or "openai"),
+            llm_model=str(rev.get("llm_model") or ""),
+            tts_voice=str(rev.get("tts_voice") or ""),
+            audio_url=str(rev["audio_url"]),
+            duration_sec=float(rev.get("duration_sec") or 0.0),
+            headline_zh=str(rev.get("headline_zh") or ""),
+            strength_zh=str(rev.get("strength_zh") or ""),
+            focus_points=rev.get("focus_points") if isinstance(rev.get("focus_points"), list) else [],
+            skip_note_zh=str(rev.get("skip_note_zh") or ""),
+            spoken_script=str(rev.get("spoken_script") or ""),
+        )
+        rev["note_id"] = note["id"]
+        rev["starred"] = note["starred"]
+    except Exception:
+        pass
+    return rev
+
+
+@app.get("/api/voice-reviews")
+def list_voice_review_archives(starred_only: bool = False, limit: int = 80) -> dict[str, Any]:
+    items = storage.list_voice_review_notes(starred_only=starred_only, limit=max(1, min(200, limit)))
+    return {"ok": True, "items": items}
+
+
+@app.patch("/api/voice-reviews/{note_id}")
+def patch_voice_review_archive(note_id: int, body: VoiceReviewStarUpdate) -> dict[str, Any]:
+    updated = storage.toggle_voice_review_star(note_id, body.starred)
+    if not updated:
+        raise HTTPException(status_code=404, detail="该条语音点评存档不存在")
+    return {"ok": True, "item": updated}
+
+
+@app.delete("/api/voice-reviews/{note_id}")
+def delete_voice_review_archive(note_id: int) -> dict[str, Any]:
+    ok = storage.delete_voice_review_note(note_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="该条语音点评存档不存在")
+    return {"ok": True}
+
+
+@app.get("/api/sessions/{session_id}/voice-review")
+def get_session_voice_review(session_id: int) -> dict[str, Any]:
+    s = storage.get_session(session_id)
+    if not s:
+        raise HTTPException(status_code=404, detail="练习记录不存在")
+    settings = storage.get_all_settings()
+    default_provider = (
+        "openai"
+        if (settings.get("openai_api_key") or "").strip()
+        else ("gemini" if (settings.get("gemini_api_key") or "").strip() else "openai")
+    )
+    reviews = gemini_coach.get_all_cached_session_voice_reviews(
+        session_id=session_id,
+        out_dir=storage.AUDIO_DIR,
+    )
+    for k in ("openai", "gemini"):
+        if reviews.get(k):
+            reviews[k] = _sync_voice_review_to_archive(s, reviews[k])
+    active = reviews.get(default_provider) or reviews.get("openai") or reviews.get("gemini")
+    resp: dict[str, Any] = {
+        "ok": True,
+        "exists": bool(active),
+        "default_provider": default_provider,
+        "reviews": reviews,
+    }
+    if active:
+        resp.update(active)
+        resp["reviews"] = reviews
+        resp["default_provider"] = default_provider
+    return resp
+
+
+@app.post("/api/sessions/{session_id}/voice-review")
+def session_voice_review(session_id: int, body: VoiceReviewRequest | None = None) -> dict[str, Any]:
+    s = storage.get_session(session_id)
+    if not s:
+        raise HTTPException(status_code=404, detail="练习记录不存在")
+    mat = storage.get_material(s["material_id"])
+    if not mat:
+        raise HTTPException(status_code=404, detail="对应参考材料不存在")
+
+    audio_root = storage.AUDIO_DIR.resolve()
+    ref_wav = (storage.AUDIO_DIR / Path(mat["ref_audio_file"]).name).resolve()
+    usr_wav = (storage.AUDIO_DIR / Path(s["user_audio_url"]).name).resolve()
+    if not (
+        audio_root in ref_wav.parents
+        and audio_root in usr_wav.parents
+        and ref_wav.exists()
+        and usr_wav.exists()
+    ):
+        raise HTTPException(status_code=404, detail="音频文件缺失，无法生成语音点评")
+
+    settings = storage.get_all_settings()
+    phoneme_habits = storage.get_phoneme_habit_stats(limit=6)
+    res = gemini_coach.generate_session_voice_review(
+        session_id=session_id,
+        ref_wav=ref_wav,
+        user_wav=usr_wav,
+        title=s["material_title"],
+        transcript=s["material_transcript"],
+        prosody_summary=(s.get("prosody") or {}).get("summary"),
+        top_issues=_filter_non_false_positive_issues(s),
+        azure_result=s.get("azure"),
+        phoneme_habits=phoneme_habits,
+        settings=settings,
+        out_dir=storage.AUDIO_DIR,
+        provider=body.provider if body else "auto",
+        voice=body.voice if body else None,
+        force=bool(body.force) if body else False,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "私教语音点评失败"))
+    return _sync_voice_review_to_archive(s, res)
+
+
+@app.get("/api/progress/time-machine")
+def get_progress_time_machine() -> dict[str, Any]:
+    return storage.get_voice_time_machine_data()
+
+
+class AudioLessonRequest(BaseModel):
+    provider: str = "auto"  # "openai" | "gemini" | "auto"
+    voice: str | None = None
+    force: bool = False
+
+
+@app.get("/api/materials/{material_id}/audio-lesson")
+def get_material_audio_lesson(material_id: int) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="参考材料不存在")
+    settings = storage.get_all_settings()
+    default_provider = (
+        "openai"
+        if (settings.get("openai_api_key") or "").strip()
+        else ("gemini" if (settings.get("gemini_api_key") or "").strip() else "openai")
+    )
+    lessons = storage.get_material_audio_lessons(material_id)
+    active = lessons.get(default_provider) or lessons.get("openai") or lessons.get("gemini")
+    return {
+        "ok": True,
+        "exists": bool(active),
+        "default_provider": default_provider,
+        "lessons": lessons,
+    }
+
+
+@app.post("/api/materials/{material_id}/audio-lesson")
+def create_material_audio_lesson(material_id: int, body: AudioLessonRequest | None = None) -> dict[str, Any]:
+    mat = storage.get_material(material_id)
+    if not mat:
+        raise HTTPException(status_code=404, detail="参考材料不存在")
+
+    audio_root = storage.AUDIO_DIR.resolve()
+    ref_wav = (storage.AUDIO_DIR / Path(mat["ref_audio_file"]).name).resolve()
+    if not (audio_root in ref_wav.parents and ref_wav.exists()):
+        raise HTTPException(status_code=404, detail="参考原声音频文件缺失，无法生成精讲课")
+
+    settings = storage.get_all_settings()
+    req_p = (body.provider if body else "auto").strip().lower()
+    if req_p not in ("openai", "gemini"):
+        req_p = "openai" if (settings.get("openai_api_key") or "").strip() else "gemini"
+
+    force = bool(body.force) if body else False
+    req_voice = (body.voice if body else None) or None
+    if not force:
+        cached_map = storage.get_material_audio_lessons(material_id)
+        existing = cached_map.get(req_p)
+        if existing and (not req_voice or existing.get("tts_voice", "").lower() == req_voice.strip().lower()):
+            return existing
+
+    phoneme_habits = storage.get_phoneme_habit_stats(limit=6)
+    res = gemini_coach.generate_material_audio_lesson(
+        material_id=material_id,
+        ref_wav=ref_wav,
+        title=mat["title"],
+        transcript=mat["transcript"],
+        study_guide=mat.get("ref_guide"),
+        phoneme_habits=phoneme_habits,
+        settings=settings,
+        out_dir=storage.AUDIO_DIR,
+        provider=req_p,
+        voice=req_voice,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "私教语音精讲课生成失败"))
+
+    saved = storage.upsert_material_audio_lesson(
+        material_id=material_id,
+        provider=res["provider"],
+        llm_model=res["llm_model"],
+        tts_model=res["tts_model"],
+        tts_voice=res["tts_voice"],
+        audio_url=res["audio_url"],
+        duration_sec=res["duration_sec"],
+        title_zh=res["title_zh"],
+        overview_zh=res["overview_zh"],
+        chapters=res["chapters"],
+        full_script=res["full_script"],
+    )
+    saved["ok"] = True
+    saved["cached"] = False
+    return saved
+
+
 @app.post("/api/sessions/{session_id}/full-audio-review")
 def session_full_audio_review(session_id: int) -> dict[str, Any]:
     s = storage.get_session(session_id)
@@ -1796,6 +2022,22 @@ def test_connection(body: TestConnectionRequest) -> dict[str, Any]:
         )
     if p == "search":
         return article_search.test_search_connection(settings)
+    if p == "gemini_tts":
+        res = gemini_tts.synthesize_speech(
+            text="Honestly, I'd rather keep a few close friends than spend all my time making small talk.",
+            api_key=settings.get("gemini_api_key", ""),
+            output_dir=storage.AUDIO_DIR,
+            voice=settings.get("gemini_tts_voice") or gemini_tts.DEFAULT_VOICE,
+            model_id=settings.get("gemini_tts_model") or gemini_tts.DEFAULT_MODEL,
+        )
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "message": f"Gemini 3.8 美音试听合成成功（{res['model_id']} · {res['voice']}，{res['duration_sec']}s）",
+                "audio_url": f"/api/audio/{res['filename']}",
+                "voice": res["voice"],
+            }
+        return {"ok": False, "message": res.get("message", "Gemini 3.8 合成失败")}
     if p == "elevenlabs":
         res = elevenlabs_tts.synthesize_speech(
             text="Earlier today I read an interesting story, and I wanted to share my quick take with you.",
@@ -2453,8 +2695,9 @@ def api_coach_voice_demo(body: VoiceCoachDemoRequest) -> dict[str, Any]:
     return res
 
 
-# ---- Register Master V2 Topics & Expressions Router BEFORE SPA fallback ----
+# ---- Register Master V2 Topics & Expressions Router + EPUB Listen-Read Router BEFORE SPA fallback ----
 app.include_router(topics_router)
+app.include_router(epub_router)
 
 
 # ---- Serve built frontend statically for fast single-process daily usage ----

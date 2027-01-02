@@ -37,9 +37,12 @@ import type {
   GuideGroup,
   IssueItem,
   Material,
+  MaterialAudioLesson,
   PracticeSession,
   PublicSettings,
+  SessionVoiceReview,
   StudyGuide,
+  VoiceReviewProvider,
 } from "../types";
 import type { TopicDrillContext } from "../types/topics";
 import { AudioRecorder, type AudioRecorderHandle } from "../components/AudioRecorder";
@@ -51,6 +54,8 @@ import { LinkImportPanel } from "../components/LinkImportPanel";
 import { LocalImportPanel } from "../components/LocalImportPanel";
 import { CoachFeedbackPanel } from "../components/CoachFeedbackPanel";
 import { TransferChallengeModal } from "../components/TransferChallengeModal";
+import { VoiceCoachReviewCard } from "../components/VoiceCoachReviewCard";
+import { PreRecordingLessonCard } from "../components/PreRecordingLessonCard";
 import {
   buildThoughtGroups,
   FADE_LEVEL_LABELS,
@@ -101,6 +106,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const segPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
   const segPreviewTimerRef = useRef<number | null>(null);
+  const guideLoopGenRef = useRef<number>(0);
+  const guideLoopOptsRef = useRef<{ rate: number; pauseMode: "none" | "1s" | "echo" }>({
+    rate: 1.0,
+    pauseMode: "none",
+  });
   const lastPlayheadUpdateRef = useRef<number>(0);
   const userReqTokenRef = useRef<number>(0);
   const didInitRef = useRef<boolean>(false);
@@ -118,10 +128,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     topicDrillContext?.materialId ?? activeSession?.material_id ?? materials[0]?.id ?? ""
   );
   const [playingPreviewKey, setPlayingPreviewKey] = useState<string | null>(null);
+  const [guideLoopPlaying, setGuideLoopPlaying] = useState(false);
+  const [guideLoopPhase, setGuideLoopPhase] = useState<"playing" | "echo_wait" | null>(null);
   const [userFile, setUserFile] = useState<File | null>(null);
-  const [userDetect, setUserDetect] = useState<DetectSegmentsResponse | null>(null);
-  const [selectedTakeIdx, setSelectedTakeIdx] = useState<number>(1); // 0 = full audio (all passes)
-  const [detectingUser, setDetectingUser] = useState(false);
+  const [userDurationSec, setUserDurationSec] = useState<number | null>(null);
   const [isRecording, setIsRecording] = useState(false);
 
   const [useAzure, setUseAzure] = useState(true);
@@ -139,6 +149,42 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [showProsodyCurve, setShowProsodyCurve] = useState(false);
   const [showWaveform, setShowWaveform] = useState(false);
   const [showCompareSection, setShowCompareSection] = useState(true);
+  const [showAcousticDetails, setShowAcousticDetails] = useState(false);
+  const [audioLessons, setAudioLessons] = useState<{
+    openai: MaterialAudioLesson | null;
+    gemini: MaterialAudioLesson | null;
+  }>({ openai: null, gemini: null });
+  const [audioLessonLoadingProvider, setAudioLessonLoadingProvider] =
+    useState<VoiceReviewProvider | null>(null);
+  const [audioLessonError, setAudioLessonError] = useState<string | null>(null);
+  const audioLessonReqRef = useRef<number>(0);
+  const tripleReplayGenRef = useRef<number>(0);
+  const [lessonStopSignal, setLessonStopSignal] = useState(0);
+  const [voiceReviewStopSignal, setVoiceReviewStopSignal] = useState(0);
+  const [voiceProvider, setVoiceProvider] = useState<VoiceReviewProvider>(() => {
+    try {
+      const saved = window.localStorage.getItem("studio_voice_review_provider");
+      if (saved === "gemini" || saved === "openai") return saved;
+    } catch {
+      // ignore storage failure
+    }
+    return "openai";
+  });
+  const [openaiAudioVoice, setOpenaiAudioVoice] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("studio_openai_audio_voice") || "cedar";
+    } catch {
+      return "cedar";
+    }
+  });
+  const [voiceReviews, setVoiceReviews] = useState<{
+    openai: SessionVoiceReview | null;
+    gemini: SessionVoiceReview | null;
+  }>({ openai: null, gemini: null });
+  const [voiceReviewLoadingProvider, setVoiceReviewLoadingProvider] =
+    useState<VoiceReviewProvider | null>(null);
+  const [voiceReviewError, setVoiceReviewError] = useState<string | null>(null);
+  const voiceReviewReqRef = useRef<number>(0);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -172,7 +218,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   // V1.2 convenience states
-  const [autoCompare, setAutoCompare] = useState(true);
   const [autoAiFeedback, setAutoAiFeedback] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("studio_auto_ai_feedback") !== "0";
@@ -223,7 +268,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     durationSec: number;
   } | null>(null);
   const [dragUserActive, setDragUserActive] = useState(false);
-  const pendingAutoCompareRef = useRef(false);
   const autoSaveTimerRef = useRef<number | null>(null);
   const lastSavedTextRef = useRef<{ id: number; fb: string; st: string }>({ id: -1, fb: "", st: "" });
   const latestDraftRef = useRef<{ id: number | null; fb: string; st: string }>({
@@ -231,12 +275,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     fb: activeSession?.feedback_md ?? "",
     st: activeSession?.next_story_md ?? "",
   });
-  const autoCompareRef = useRef(autoCompare);
   const useAzureRef = useRef(useAzure);
   const selectedMaterialIdRef = useRef(selectedMaterialId);
-  useEffect(() => {
-    autoCompareRef.current = autoCompare;
-  }, [autoCompare]);
   useEffect(() => {
     useAzureRef.current = useAzure;
   }, [useAzure]);
@@ -357,25 +397,32 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const stopSegmentPreview = () => {
+    guideLoopGenRef.current += 1;
+    tripleReplayGenRef.current += 1;
     if (segPreviewTimerRef.current) {
       window.clearTimeout(segPreviewTimerRef.current);
       segPreviewTimerRef.current = null;
     }
     if (segPreviewAudioRef.current) {
       segPreviewAudioRef.current.ontimeupdate = null;
+      segPreviewAudioRef.current.onended = null;
       segPreviewAudioRef.current.pause();
       segPreviewAudioRef.current = null;
     }
     setPlayingPreviewKey(null);
+    setGuideLoopPlaying(false);
+    setGuideLoopPhase(null);
     setRefPlayheadSec(null);
   };
 
-  // Echo and the microphone need exclusive playback, including pending TTS.
+  // Echo and the microphone need exclusive playback, including pending TTS, lesson, and voice review.
   const stopStudioPlayback = () => {
     waveformRef.current?.stopAll();
     ttsRequestRef.current += 1;
     ttsAudioRef.current?.pause();
     stopSegmentPreview();
+    setLessonStopSignal((n) => n + 1);
+    setVoiceReviewStopSignal((n) => n + 1);
   };
 
   useEffect(() => {
@@ -395,6 +442,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       return;
     }
     stopSegmentPreview();
+    setLessonStopSignal((n) => n + 1);
+    setVoiceReviewStopSignal((n) => n + 1);
     const rate = options?.rate ?? 1.0;
     const audio = new Audio(url);
     audio.playbackRate = rate;
@@ -754,6 +803,99 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     });
   };
 
+  const updateGuideLoopOpts = (opts: { rate: number; pauseMode: "none" | "1s" | "echo" }) => {
+    guideLoopOptsRef.current = opts;
+    if (segPreviewAudioRef.current && guideLoopPlaying) {
+      segPreviewAudioRef.current.playbackRate = opts.rate;
+    }
+  };
+
+  const startGuideLoop = (
+    ranges: { startSec: number; endSec: number }[],
+    opts: { rate: number; pauseMode: "none" | "1s" | "echo" }
+  ) => {
+    if (isRecording || ranges.length === 0) return;
+    const mat = targetGuideMat ?? selectedMaterial;
+    if (!mat) return;
+
+    stopStudioPlayback();
+    guideLoopOptsRef.current = opts;
+    const myGen = ++guideLoopGenRef.current;
+    const audio = new Audio(mat.ref_audio_url);
+    segPreviewAudioRef.current = audio;
+    setPlayingPreviewKey("guide-loop");
+    setGuideLoopPlaying(true);
+    setGuideLoopPhase("playing");
+
+    const totalSpokenSec = ranges.reduce((acc, r) => acc + Math.max(0.25, r.endSec - r.startSec), 0);
+
+    const playSliceAt = (sliceIdx: number) => {
+      if (guideLoopGenRef.current !== myGen) return;
+      const curOpts = guideLoopOptsRef.current;
+      const slice = ranges[sliceIdx];
+      if (!slice) return;
+
+      const rate = Math.max(0.5, curOpts.rate || 1.0);
+      setGuideLoopPhase("playing");
+      audio.playbackRate = rate;
+      audio.currentTime = Math.max(0, slice.startSec);
+      setRefPlayheadSec(Number(Math.max(0, slice.startSec).toFixed(2)));
+
+      let advanced = false;
+      const finishSlice = () => {
+        if (advanced || guideLoopGenRef.current !== myGen) return;
+        advanced = true;
+        if (segPreviewTimerRef.current) {
+          window.clearTimeout(segPreviewTimerRef.current);
+          segPreviewTimerRef.current = null;
+        }
+        audio.ontimeupdate = null;
+        audio.onended = null;
+        audio.pause();
+
+        const nextIdx = sliceIdx + 1;
+        if (nextIdx < ranges.length) {
+          // Natural short breath pause between non-contiguous selected segments
+          segPreviewTimerRef.current = window.setTimeout(() => {
+            playSliceAt(nextIdx);
+          }, 420);
+        } else {
+          // Completed full pass -> pause according to current pauseMode before repeating!
+          const latestOpts = guideLoopOptsRef.current;
+          let waitMs = 420;
+          if (latestOpts.pauseMode === "1s") {
+            waitMs = 1000;
+          } else if (latestOpts.pauseMode === "echo") {
+            const echoSec = Math.min(12, Math.max(1.8, totalSpokenSec / Math.max(0.5, latestOpts.rate || 1.0) + 0.55));
+            waitMs = Math.round(echoSec * 1000);
+            setGuideLoopPhase("echo_wait");
+            setRefPlayheadSec(null);
+          }
+          segPreviewTimerRef.current = window.setTimeout(() => {
+            playSliceAt(0);
+          }, waitMs);
+        }
+      };
+
+      audio.ontimeupdate = () => {
+        if (guideLoopGenRef.current !== myGen) return;
+        setRefPlayheadSec(Number(audio.currentTime.toFixed(2)));
+        if (audio.currentTime >= slice.endSec) {
+          finishSlice();
+        }
+      };
+      audio.onended = finishSlice;
+
+      const sliceWallMs = ((Math.max(0.25, slice.endSec - slice.startSec)) / rate) * 1000 + 260;
+      segPreviewTimerRef.current = window.setTimeout(finishSlice, Math.max(400, sliceWallMs));
+      audio.play().catch(() => {
+        if (guideLoopGenRef.current === myGen) stopSegmentPreview();
+      });
+    };
+
+    playSliceAt(0);
+  };
+
   const echoGuideGroup = (g: GuideGroup) => {
     if (isRecording) return;
     if (activeSession) {
@@ -783,158 +925,373 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const handleClearUserAudio = () => {
     userReqTokenRef.current += 1;
-    pendingAutoCompareRef.current = false;
     setUserFile(null);
-    setUserDetect(null);
-    setSelectedTakeIdx(1);
-    setDetectingUser(false);
+    setUserDurationSec(null);
   };
 
-  const handleUserAudioReady = async (file: File) => {
+  const handleUserAudioReady = (file: File) => {
     const token = ++userReqTokenRef.current;
-    setOptionsOpen(true);
     setUserFile(file);
-    setUserDetect(null);
-    setSelectedTakeIdx(1);
-    setDetectingUser(true);
+    setUserDurationSec(null);
     setError(null);
+    // Read duration locally in-browser — always treat recording/upload as one single take (no multi-take splitting!)
     try {
-      const form = new FormData();
-      form.append("audio", file);
-      form.append("ref_duration", String(selectedMaterial?.duration ?? 0));
-      const res = await api.detectAudioSegments(form);
-      // Discard stale response if user cleared or recorded/uploaded a newer file
-      if (userReqTokenRef.current !== token) return;
-      setUserDetect(res);
-      const refD = selectedMaterial?.duration ?? 0;
-      const bestSegDiff =
-        res.segments.length > 0 && refD > 0
-          ? Math.min(...res.segments.map((s) => Math.abs(s.duration - refD)))
-          : 999;
-      const fullDiff = refD > 0 ? Math.abs(res.total_duration - refD) : 999;
-      const autoIdx = res.multi_take && refD > 0 && fullDiff + 2.0 < bestSegDiff ? 0 : res.recommended_index || 1;
-      setSelectedTakeIdx(autoIdx);
-      if (res.extracted_from_video) {
-        showToast(
-          res.multi_take
-            ? `已从视频提取音轨并拆出 ${res.segments.length} 段（也可直接选「整段全部」）`
-            : "已自动从视频中提取音轨！"
-        );
-      } else if (res.multi_take) {
-        showToast(
-          autoIdx === 0
-            ? `检测到多段，「整段 ${res.total_duration.toFixed(1)}s」最贴近参考时长，已默认选中`
-            : `检测到 ${res.segments.length} 遍复述，已默认选中第 ${autoIdx} 遍`
-        );
-      }
-      if (
-        autoCompareRef.current &&
-        !res.multi_take &&
-        selectedMaterialIdRef.current &&
-        pendingAutoCompareRef.current &&
-        userReqTokenRef.current === token
-      ) {
-        const matId = selectedMaterialIdRef.current;
-        const azureFlag = useAzureRef.current;
-        pendingAutoCompareRef.current = false;
-        window.setTimeout(() => {
-          if (
-            userReqTokenRef.current === token &&
-            autoCompareRef.current &&
-            selectedMaterialIdRef.current === matId
-          ) {
-            runCompareWithDetect(res, res.recommended_index || 1, matId, azureFlag);
-          }
-        }, 80);
-      } else {
-        pendingAutoCompareRef.current = false;
-      }
+      const objUrl = URL.createObjectURL(file);
+      const probe = new Audio();
+      probe.preload = "metadata";
+      probe.onloadedmetadata = () => {
+        if (userReqTokenRef.current === token && Number.isFinite(probe.duration) && probe.duration > 0) {
+          setUserDurationSec(Number(probe.duration.toFixed(1)));
+        }
+        URL.revokeObjectURL(objUrl);
+      };
+      probe.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+      };
+      probe.src = objUrl;
+    } catch {
+      // ignore local duration probe error
+    }
+  };
+
+  const handleSelectVoiceProvider = (next: VoiceReviewProvider) => {
+    setVoiceProvider(next);
+    setVoiceReviewError(null);
+    try {
+      window.localStorage.setItem("studio_voice_review_provider", next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSelectOpenaiAudioVoice = (nextVoice: string) => {
+    setOpenaiAudioVoice(nextVoice);
+    try {
+      window.localStorage.setItem("studio_openai_audio_voice", nextVoice);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!settings) return;
+    if (voiceProvider === "openai" && !settings.configured.openai && settings.configured.gemini) {
+      setVoiceProvider("gemini");
+    } else if (voiceProvider === "gemini" && !settings.configured.gemini && settings.configured.openai) {
+      setVoiceProvider("openai");
+    }
+  }, [settings?.configured.openai, settings?.configured.gemini]);
+
+  useEffect(() => {
+    const sid = activeSession?.id;
+    setVoiceReviews({ openai: null, gemini: null });
+    setVoiceReviewError(null);
+    if (!sid) {
+      setVoiceReviewLoadingProvider(null);
+      return;
+    }
+    const reqToken = ++voiceReviewReqRef.current;
+    api
+      .getVoiceReview(sid)
+      .then((res) => {
+        if (voiceReviewReqRef.current !== reqToken || activeSessionIdRef.current !== sid) return;
+        if (res.reviews) {
+          setVoiceReviews({
+            openai: res.reviews.openai ?? null,
+            gemini: res.reviews.gemini ?? null,
+          });
+        }
+      })
+      .catch(() => {
+        // Silent cache probe failure
+      });
+  }, [activeSession?.id]);
+
+  const handleToggleVoiceReviewStar = async (
+    noteId: number,
+    starred: boolean,
+    provider: VoiceReviewProvider
+  ) => {
+    try {
+      const res = await api.toggleVoiceReviewStar(noteId, starred);
+      setVoiceReviews((prev) => {
+        const cur = prev[provider];
+        if (!cur || cur.note_id !== noteId) return prev;
+        return { ...prev, [provider]: { ...cur, starred: res.item.starred } };
+      });
+      showToast(res.item.starred ? "已收藏到「记录 → 私教点评」学习资料库" : "已取消收藏");
     } catch (err) {
-      if (userReqTokenRef.current !== token) return;
-      setError(err instanceof Error ? err.message : "静音切分检测失败");
-    } finally {
-      if (userReqTokenRef.current === token) setDetectingUser(false);
+      setVoiceReviewError(err instanceof Error ? err.message : "收藏状态更新失败");
+    }
+  };
+
+  const handleGenerateVoiceReview = (
+    targetSid: number,
+    provider: VoiceReviewProvider,
+    force = false,
+    voiceOverride?: string
+  ) => {
+    const providerOk =
+      provider === "openai" ? Boolean(settings?.configured.openai) : Boolean(settings?.configured.gemini);
+    if (!providerOk) return;
+    const reqToken = ++voiceReviewReqRef.current;
+    setVoiceReviewError(null);
+    setVoiceReviewLoadingProvider(provider);
+    api
+      .generateVoiceReview(targetSid, {
+        provider,
+        voice: provider === "openai" ? voiceOverride ?? openaiAudioVoice : undefined,
+        force,
+      })
+      .then((res) => {
+        if (voiceReviewReqRef.current !== reqToken || activeSessionIdRef.current !== targetSid) return;
+        setVoiceReviews((prev) => ({ ...prev, [provider]: res }));
+        showToast(
+          `${provider === "openai" ? "GPT Audio 1.5" : "Gemini 3.8"} 私教语音点评已就绪，点「播放私教语音」直接听`
+        );
+      })
+      .catch((err) => {
+        if (voiceReviewReqRef.current !== reqToken || activeSessionIdRef.current !== targetSid) return;
+        setVoiceReviewError(err instanceof Error ? err.message : "私教语音点评失败");
+      })
+      .finally(() => {
+        if (voiceReviewReqRef.current === reqToken) {
+          setVoiceReviewLoadingProvider(null);
+        }
+      });
+  };
+
+  useEffect(() => {
+    const mid = Number(selectedMaterialId);
+    setAudioLessons({ openai: null, gemini: null });
+    setAudioLessonError(null);
+    if (!mid || !Number.isFinite(mid)) {
+      setAudioLessonLoadingProvider(null);
+      return;
+    }
+    const reqToken = ++audioLessonReqRef.current;
+    api
+      .getMaterialAudioLesson(mid)
+      .then((res) => {
+        if (audioLessonReqRef.current !== reqToken || Number(selectedMaterialIdRef.current) !== mid) return;
+        if (res.lessons) {
+          setAudioLessons({
+            openai: res.lessons.openai ?? null,
+            gemini: res.lessons.gemini ?? null,
+          });
+        }
+      })
+      .catch(() => {
+        // silent cache probe
+      });
+  }, [selectedMaterialId]);
+
+  const handleGenerateAudioLesson = (
+    materialId: number,
+    provider: VoiceReviewProvider,
+    force = false,
+    voiceOverride?: string
+  ) => {
+    const reqToken = ++audioLessonReqRef.current;
+    setAudioLessonError(null);
+    setAudioLessonLoadingProvider(provider);
+    api
+      .generateMaterialAudioLesson(materialId, {
+        provider,
+        voice: provider === "openai" ? voiceOverride ?? openaiAudioVoice : undefined,
+        force,
+      })
+      .then((res) => {
+        if (audioLessonReqRef.current !== reqToken || Number(selectedMaterialIdRef.current) !== materialId) return;
+        setAudioLessons((prev) => ({ ...prev, [provider]: res }));
+        showToast("录前私教语音精讲课已就绪，点播放即可听（支持下载）");
+      })
+      .catch((err) => {
+        if (audioLessonReqRef.current !== reqToken || Number(selectedMaterialIdRef.current) !== materialId) return;
+        setAudioLessonError(err instanceof Error ? err.message : "精讲课生成失败");
+      })
+      .finally(() => {
+        if (audioLessonReqRef.current === reqToken) {
+          setAudioLessonLoadingProvider(null);
+        }
+      });
+  };
+
+  const findPhraseSpanInSession = (phrase: string) => {
+    if (!activeSession) return null;
+    const tokens = phrase
+      .toLowerCase()
+      .replace(/[^a-z'\s]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+    if (tokens.length === 0) return null;
+
+    const pairs = activeSession.word_alignment || [];
+    const normPairs = pairs.map((p) => (p.norm || p.word || "").toLowerCase().replace(/[^a-z']/g, ""));
+    let matchStart = -1;
+    let matchEnd = -1;
+    for (let i = 0; i <= normPairs.length - tokens.length; i++) {
+      let ok = true;
+      for (let j = 0; j < tokens.length; j++) {
+        if (normPairs[i + j] !== tokens[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matchStart = i;
+        matchEnd = i + tokens.length - 1;
+        break;
+      }
+    }
+    if (matchStart < 0) {
+      const keyTok = tokens.find((t) => t.length >= 3) || tokens[0];
+      const idx = normPairs.findIndex((w) => w === keyTok);
+      if (idx >= 0) {
+        matchStart = idx;
+        matchEnd = idx;
+      }
+    }
+    if (matchStart >= 0) {
+      const slice = pairs.slice(matchStart, matchEnd + 1);
+      return {
+        rS: Math.min(...slice.map((p) => p.ref_start_sec)),
+        rE: Math.max(...slice.map((p) => p.ref_end_sec)),
+        uS: Math.min(...slice.map((p) => p.user_start_sec)),
+        uE: Math.max(...slice.map((p) => p.user_end_sec)),
+        firstUserIdx: slice.find((p) => p.user_idx !== undefined && p.user_idx !== null)?.user_idx ?? null,
+      };
+    }
+    return null;
+  };
+
+  const tripleReplayPhraseInSession = (phrase: string) => {
+    if (!activeSession || isRecording) return;
+    const span = findPhraseSpanInSession(phrase);
+    if (!span) {
+      locatePhraseInSession(phrase);
+      return;
+    }
+    if (span.firstUserIdx !== null) {
+      setInspectedWordIdx(span.firstUserIdx);
+    }
+    stopStudioPlayback();
+    const myGen = ++tripleReplayGenRef.current;
+    const pad = 0.22;
+    const steps: { url: string; start: number; end: number; rate: number }[] = [
+      { url: activeSession.user_audio_url, start: Math.max(0, span.uS - pad), end: span.uE + pad, rate: 0.85 },
+      { url: activeSession.ref_audio_url, start: Math.max(0, span.rS - pad), end: span.rE + pad, rate: 0.85 },
+      { url: activeSession.ref_audio_url, start: Math.max(0, span.rS - pad), end: span.rE + pad, rate: 1.0 },
+    ];
+    const playStep = (idx: number) => {
+      if (tripleReplayGenRef.current !== myGen || idx >= steps.length) return;
+      const st = steps[idx];
+      const audio = new Audio(st.url);
+      segPreviewAudioRef.current = audio;
+      audio.playbackRate = st.rate;
+      audio.currentTime = st.start;
+      let done = false;
+      const finish = () => {
+        if (done || tripleReplayGenRef.current !== myGen) return;
+        done = true;
+        audio.ontimeupdate = null;
+        audio.onended = null;
+        audio.pause();
+        if (idx + 1 < steps.length) {
+          segPreviewTimerRef.current = window.setTimeout(() => playStep(idx + 1), 420);
+        }
+      };
+      audio.ontimeupdate = () => {
+        if (tripleReplayGenRef.current !== myGen) {
+          audio.pause();
+          return;
+        }
+        if (audio.currentTime >= st.end) finish();
+      };
+      audio.onended = finish;
+      const wallMs = ((Math.max(0.25, st.end - st.start)) / st.rate) * 1000 + 280;
+      segPreviewTimerRef.current = window.setTimeout(finish, Math.max(450, wallMs));
+      audio.play().catch(finish);
+    };
+    showToast("三连慢听：你的录音 0.85x → 原声 0.85x → 原声常速");
+    playStep(0);
+  };
+
+  const locatePhraseInSession = (phrase: string) => {
+    if (!activeSession || isRecording) return;
+    const tokens = phrase
+      .toLowerCase()
+      .replace(/[^a-z'\s]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+    if (tokens.length === 0) return;
+
+    const pairs = activeSession.word_alignment || [];
+    const normPairs = pairs.map((p) => (p.norm || p.word || "").toLowerCase().replace(/[^a-z']/g, ""));
+    let matchStart = -1;
+    let matchEnd = -1;
+    for (let i = 0; i <= normPairs.length - tokens.length; i++) {
+      let ok = true;
+      for (let j = 0; j < tokens.length; j++) {
+        if (normPairs[i + j] !== tokens[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matchStart = i;
+        matchEnd = i + tokens.length - 1;
+        break;
+      }
+    }
+    if (matchStart < 0) {
+      // Fallback: match the first content token (>=3 chars)
+      const keyTok = tokens.find((t) => t.length >= 3) || tokens[0];
+      const idx = normPairs.findIndex((w) => w === keyTok);
+      if (idx >= 0) {
+        matchStart = idx;
+        matchEnd = idx;
+      }
+    }
+    if (matchStart >= 0) {
+      const slice = pairs.slice(matchStart, matchEnd + 1);
+      const rS = Math.min(...slice.map((p) => p.ref_start_sec));
+      const rE = Math.max(...slice.map((p) => p.ref_end_sec));
+      const uS = Math.min(...slice.map((p) => p.user_start_sec));
+      const uE = Math.max(...slice.map((p) => p.user_end_sec));
+      const firstUserIdx = slice.find((p) => p.user_idx !== undefined && p.user_idx !== null)?.user_idx;
+      if (firstUserIdx !== undefined && firstUserIdx !== null) {
+        setInspectedWordIdx(firstUserIdx);
+      }
+      playABClip(rS, rE, uS, uE, 0.25);
+      return;
+    }
+
+    // Secondary fallback: Azure words array
+    const azWords = activeSession.azure?.words || [];
+    const keyTok = tokens.find((t) => t.length >= 3) || tokens[0];
+    const azIdx = azWords.findIndex(
+      (w) => w.word.toLowerCase().replace(/[^a-z']/g, "") === keyTok
+    );
+    if (azIdx >= 0) {
+      activateWord(azWords[azIdx], azIdx);
     }
   };
 
   const maybeAutoGenerateCoaching = (session: PracticeSession) => {
-    if (!autoAiFeedback || !settings?.configured.gemini) return;
+    const oaiOk = Boolean(settings?.configured.openai);
+    const gemOk = Boolean(settings?.configured.gemini);
+    if (!autoAiFeedback || (!oaiOk && !gemOk)) return;
     if (session.prosody.summary.duration_mismatch || !session.prosody.summary.can_compare_global) return;
-    if ((session.feedback_md || "").trim()) return;
-    if (!session.top_issues || session.top_issues.length === 0) return;
-
-    const targetSid = session.id;
-    setAiLoading("coaching_audio");
-    api
-      .aiGenerate(targetSid, "coaching", { attachAudio: true })
-      .then((res) => {
-        onUpdateSessionCache(res.session);
-        if (activeSessionIdRef.current === targetSid) {
-          setFeedbackDraft(res.text);
-          setPreviewMode(true);
-        }
-        showToast("Gemini 已自动生成 4 字段教练卡，切到「AI 点评」查看");
-      })
-      .catch(() => {
-        // Silent background fail — user can still trigger manually from AI 点评 tab
-      })
-      .finally(() => {
-        setAiLoading((cur) => (cur === "coaching_audio" ? null : cur));
-      });
-  };
-
-  const runCompareWithDetect = async (
-    detectRes: DetectSegmentsResponse,
-    takeIdx: number,
-    matIdOverride?: number | "",
-    useAzureOverride?: boolean
-  ) => {
-    const matId = matIdOverride !== undefined ? matIdOverride : selectedMaterialIdRef.current;
-    const azureFlag = useAzureOverride !== undefined ? useAzureOverride : useAzureRef.current;
-    if (!matId) return;
-    setError(null);
-    setComparing(true);
-    try {
-      const form = new FormData();
-      form.append("material_id", String(matId));
-      form.append("use_azure", String(azureFlag));
-      form.append("audio_file", detectRes.audio_file);
-      if (topicDrillContext && Number(matId) === topicDrillContext.materialId) {
-        form.append("unit_id", topicDrillContext.unitId);
-        form.append("drill_id", topicDrillContext.drillId);
-        form.append("attempt_id", `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
-      }
-      const seg = detectRes.segments.find((s) => s.index === takeIdx);
-      if (takeIdx > 0 && seg && detectRes.multi_take) {
-        form.append("start_sec", String(seg.start_sec));
-        form.append("end_sec", String(seg.end_sec));
-      }
-      const session = await api.compareAudio(form);
-      onActivateSession(session);
-      setOptionsOpen(false);
-      setShowCompareSection(true);
-      setFeedbackDraft(session.feedback_md || "");
-      setStoryDraft(session.next_story_md || "");
-      setUserFile(null);
-      setUserDetect(null);
-      setControlsOpen(false);
-      setIssueScope("focus");
-      setIssueCategory("all");
-      setRightTab("issues");
-      requestAnimationFrame(() =>
-        document.getElementById("latest-compare")?.scrollIntoView({ behavior: "smooth", block: "start" })
-      );
-      showToast(
-        session.prosody.summary.duration_mismatch
-          ? "已保存记录，但检测到时长不匹配（已熔断 DTW 曲线）"
-          : "单遍对齐对比完成！"
-      );
-      maybeAutoGenerateCoaching(session);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "对比失败");
-    } finally {
-      setComparing(false);
-    }
+    const chosen: VoiceReviewProvider =
+      voiceProvider === "openai"
+        ? oaiOk
+          ? "openai"
+          : "gemini"
+        : gemOk
+        ? "gemini"
+        : "openai";
+    handleGenerateVoiceReview(session.id, chosen, false);
   };
 
   const handleReanalyze = async () => {
@@ -975,7 +1332,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       setError("请先选择或创建一段参考材料。");
       return;
     }
-    if (!userFile && !userDetect?.audio_file) {
+    if (!userFile) {
       setError("请先录制或上传你的模仿音频。");
       return;
     }
@@ -990,17 +1347,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         form.append("drill_id", topicDrillContext.drillId);
         form.append("attempt_id", `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
       }
-
-      if (userDetect?.audio_file) {
-        form.append("audio_file", userDetect.audio_file);
-        const seg = userDetect.segments.find((s) => s.index === selectedTakeIdx);
-        if (selectedTakeIdx > 0 && seg && userDetect.multi_take) {
-          form.append("start_sec", String(seg.start_sec));
-          form.append("end_sec", String(seg.end_sec));
-        }
-      } else if (userFile) {
-        form.append("audio", userFile);
-      }
+      form.append("audio", userFile);
 
       const session = await api.compareAudio(form);
       onActivateSession(session);
@@ -1009,7 +1356,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       setFeedbackDraft(session.feedback_md || "");
       setStoryDraft(session.next_story_md || "");
       setUserFile(null);
-      setUserDetect(null);
+      setUserDurationSec(null);
       setControlsOpen(false);
       setIssueScope("focus");
       setIssueCategory("all");
@@ -1020,7 +1367,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       showToast(
         session.prosody.summary.duration_mismatch
           ? "已保存记录，但检测到时长不匹配（已熔断 DTW 曲线）"
-          : "单遍对齐对比完成！"
+          : "对齐对比完成！"
       );
       maybeAutoGenerateCoaching(session);
     } catch (err) {
@@ -1168,6 +1515,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const llmReady = settings?.configured.llm_any ?? false;
+  const openaiReady = settings?.configured.openai ?? false;
   const geminiReady = settings?.configured.gemini ?? false;
   const azureReady = settings?.configured.azure ?? false;
   const groqReady = settings?.configured.groq ?? false;
@@ -1181,29 +1529,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     return "border-rose-200 bg-rose-50 text-rose-700";
   };
 
-  const fmtClock = (sec: number) => {
-    const s = Math.max(0, Math.round(sec));
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    return `${m}:${String(r).padStart(2, "0")}`;
-  };
-
-  const selectedUserDuration = !userDetect
-    ? null
-    : !userDetect.multi_take || selectedTakeIdx === 0
-    ? userDetect.total_duration
-    : userDetect.segments.find((s) => s.index === selectedTakeIdx)?.duration ?? userDetect.total_duration;
-
   const refDurForMatch = selectedMaterial?.duration ?? 0;
   const previewRatio =
-    selectedUserDuration && refDurForMatch > 0 ? selectedUserDuration / refDurForMatch : null;
+    userDurationSec && refDurForMatch > 0 ? userDurationSec / refDurForMatch : null;
   const previewRatioOk = previewRatio !== null && previewRatio >= 0.65 && previewRatio <= 1.5;
-
-  const fullTakeClosest =
-    Boolean(userDetect?.multi_take) &&
-    refDurForMatch > 0 &&
-    Math.abs((userDetect?.total_duration ?? 0) - refDurForMatch) <
-      Math.min(...(userDetect?.segments.map((s) => Math.abs(s.duration - refDurForMatch)) ?? [999]));
 
   const toggleShowIpa = () => {
     setShowIpa((prev) => {
@@ -1309,7 +1638,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       disabled={isRecording}
       value={selectedMaterialId}
       onChange={(e) => {
-        pendingAutoCompareRef.current = false;
         userReqTokenRef.current += 1;
         const nextId = e.target.value ? Number(e.target.value) : "";
         setSelectedMaterialId(nextId);
@@ -1335,12 +1663,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     <AudioRecorder
       ref={recorderRef}
       onRecorded={(f) => {
-        pendingAutoCompareRef.current = true;
+        // NEVER auto-submit for comparison on stop — let user preview, clear/re-record, or explicitly click 评估对比!
         handleUserAudioReady(f);
       }}
       onCleared={handleClearUserAudio}
       onRecordingStateChange={setIsRecording}
-      disabled={comparing || detectingUser}
+      disabled={comparing}
     />
   );
 
@@ -1628,7 +1956,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 </div>
               </div>}
 
-              {/* Step 2: User recording / video / multi-take well */}
+              {/* Step 2: Single-take user recording / upload well */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1640,7 +1968,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   setDragUserActive(false);
                   const f = e.dataTransfer.files?.[0];
                   if (f) {
-                    pendingAutoCompareRef.current = true;
                     handleUserAudioReady(f);
                   }
                 }}
@@ -1653,15 +1980,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     我的模仿
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70">
-                      <input
-                        type="checkbox"
-                        checked={autoCompare}
-                        onChange={(e) => setAutoCompare(e.target.checked)}
-                        className="rounded border-slate-300 accent-sky-600"
-                      />
-                      停录自动对比
-                    </label>
                     {geminiReady && (
                       <label
                         title="对比完成后自动让 Gemini 听 Top 2 错词切片生成 4 字段教练卡"
@@ -1687,7 +2005,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   </div>
                 </div>
 
-                {/* Clean horizontal action row */}
+                {/* Clean horizontal action row (single full take, zero multi-take splitting!) */}
                 <div className="flex flex-wrap items-center gap-2.5">
                   {!preparing && recorder}
                   <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-amber-400 hover:bg-amber-50/40 hover:text-amber-700">
@@ -1700,7 +2018,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       onChange={(e) => {
                         const f = e.target.files?.[0];
                         if (f) {
-                          pendingAutoCompareRef.current = true;
                           handleUserAudioReady(f);
                         }
                       }}
@@ -1709,176 +2026,37 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
                   {userFile && (
                     <span className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-700">
-                      {userDetect?.extracted_from_video ? (
-                        <Film className="h-3.5 w-3.5 text-emerald-600" />
-                      ) : (
-                        <FileAudio className="h-3.5 w-3.5 text-sky-600" />
-                      )}
+                      <FileAudio className="h-3.5 w-3.5 text-sky-600" />
                       <span className="max-w-[160px] truncate">{userFile.name}</span>
-                      {userDetect?.extracted_from_video && (
-                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
-                          已提音轨
-                        </span>
-                      )}
                     </span>
                   )}
 
-                  {detectingUser && (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" /> 拆遍检测中...
-                    </span>
-                  )}
-                  {userDetect && !userDetect.multi_take && (
+                  {userFile && userDurationSec !== null && (
                     <span className="rounded-md bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200 tabular-nums">
-                      单遍 {userDetect.total_duration.toFixed(1)}s 已就绪
+                      整段 {userDurationSec.toFixed(1)}s 已就绪
                     </span>
                   )}
                 </div>
-
-                {/* Multi-take structured grid picker (includes Full Audio option!) */}
-                {userDetect?.multi_take && (
-                  <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
-                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <span className="font-medium text-slate-700">
-                        检测到 {userDetect.segments.length} 个片段，请选择要对比的单遍或整段：
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-400 tabular-nums">
-                        总长 {userDetect.total_duration.toFixed(1)}s
-                      </span>
-                    </div>
-                    <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3">
-                      {userDetect.segments.map((seg) => {
-                        const isSelected = selectedTakeIdx === seg.index;
-                        const isShort = seg.duration < 5.0;
-                        const isRec = !fullTakeClosest && seg.index === userDetect.recommended_index;
-                        const pKey = `usr-seg-${seg.index}`;
-                        const isPlaying = playingPreviewKey === pKey;
-                        return (
-                          <div
-                            key={seg.index}
-                            className={`flex items-center justify-between overflow-hidden rounded-xl border transition ${
-                              isSelected
-                                ? "border-sky-500 bg-sky-50 shadow-sm ring-1 ring-sky-200"
-                                : isShort
-                                ? "border-slate-200 bg-white/60 opacity-75 hover:opacity-100"
-                                : "border-slate-200 bg-white hover:border-sky-300"
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTakeIdx(seg.index)}
-                              className="min-w-0 flex-1 px-3 py-2 text-left"
-                            >
-                              <div className="flex items-center gap-1.5">
-                                <span
-                                  className={`text-xs font-semibold ${
-                                    isSelected ? "text-sky-800" : "text-slate-800"
-                                  }`}
-                                >
-                                  第 {seg.index} 遍
-                                </span>
-                                {isRec && (
-                                  <span className="rounded bg-sky-600 px-1.5 py-0.5 text-[9px] font-semibold text-white">
-                                    推荐
-                                  </span>
-                                )}
-                                {isShort && (
-                                  <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[9px] font-medium text-slate-600">
-                                    短片
-                                  </span>
-                                )}
-                              </div>
-                              <div className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
-                                {fmtClock(seg.start_sec)}–{fmtClock(seg.end_sec)} · {seg.duration.toFixed(1)}s
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                previewDetectedSegment(userDetect.audio_url, seg.start_sec, seg.end_sec, pKey)
-                              }
-                              className={`flex h-full items-center border-l px-2.5 transition ${
-                                isPlaying
-                                  ? "border-sky-300 bg-sky-600 text-white"
-                                  : "border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-sky-700"
-                              }`}
-                              title={isPlaying ? "停止试听" : "试听该片段"}
-                            >
-                              <Play className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        );
-                      })}
-
-                      {/* Full audio option for when BOTH ref and MOV contain 2 passes */}
-                      <div
-                        className={`flex items-center justify-between overflow-hidden rounded-xl border transition ${
-                          selectedTakeIdx === 0
-                            ? "border-emerald-500 bg-emerald-50 shadow-sm ring-1 ring-emerald-200"
-                            : "border-dashed border-slate-300 bg-white hover:border-emerald-400"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setSelectedTakeIdx(0)}
-                          className="min-w-0 flex-1 px-3 py-2 text-left"
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`text-xs font-semibold ${
-                                selectedTakeIdx === 0 ? "text-emerald-800" : "text-slate-700"
-                              }`}
-                            >
-                              整段全部
-                            </span>
-                            {fullTakeClosest && (
-                              <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[9px] font-semibold text-white">
-                                推荐
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
-                            保留全部 · {userDetect.total_duration.toFixed(1)}s
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            previewDetectedSegment(userDetect.audio_url, 0, userDetect.total_duration, "usr-full")
-                          }
-                          className={`flex h-full items-center border-l px-2.5 transition ${
-                            playingPreviewKey === "usr-full"
-                              ? "border-emerald-300 bg-emerald-600 text-white"
-                              : "border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-emerald-700"
-                          }`}
-                          title="试听整段"
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
             </div>
 
             {/* Unified bottom action & duration-match footer */}
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
               <div className="text-xs">
-                {previewRatio !== null ? (
+                {previewRatio !== null && userDurationSec !== null ? (
                   previewRatioOk ? (
                     <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 tabular-nums">
                       <Check className="h-3.5 w-3.5" />
-                      时长匹配 {previewRatio.toFixed(2)}x（{selectedUserDuration?.toFixed(1)}s / {refDurForMatch.toFixed(1)}s）· 可直接对比
+                      时长匹配 {previewRatio.toFixed(2)}x（{userDurationSec.toFixed(1)}s / {refDurForMatch.toFixed(1)}s）· 可直接对比
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 font-medium text-amber-700 tabular-nums">
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                      时长比例 {previewRatio.toFixed(2)}x 偏离（{selectedUserDuration?.toFixed(1)}s / {refDurForMatch.toFixed(1)}s）· 若双方都是多遍可选「整段全部」，或先裁剪参考为单遍
+                      时长比例 {previewRatio.toFixed(2)}x（{userDurationSec.toFixed(1)}s / {refDurForMatch.toFixed(1)}s）· 仍可直接点击评估对比
                     </span>
                   )
                 ) : (
-                  <span className="text-slate-400">录音或上传后自动检测遍数和时长</span>
+                  <span className="text-slate-400">完成录音或上传文件后，点击右侧按钮开始评估对比</span>
                 )}
               </div>
 
@@ -1899,18 +2077,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 </label>
                 <button
                   type="button"
-                  disabled={comparing || isRecording || detectingUser || !selectedMaterialId || (!userFile && !userDetect?.audio_file)}
+                  disabled={comparing || isRecording || !selectedMaterialId || !userFile}
                   onClick={handleCompare}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-sky-600 px-5 py-2 text-xs font-semibold text-white shadow-sm shadow-sky-600/20 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="btn-primary !min-h-[36px] !px-5 !text-xs"
                 >
                   {comparing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                  {comparing
-                    ? "分析中..."
-                    : userDetect?.multi_take
-                    ? selectedTakeIdx === 0
-                      ? "对比整段全部"
-                      : `对比第 ${selectedTakeIdx} 遍`
-                    : "开始双轨对比"}
+                  {comparing ? "分析中..." : "开始评估对比"}
                 </button>
               </div>
             </div>
@@ -1938,6 +2110,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             onPlayGroup={playGuideGroup}
             onEchoGroup={echoGuideGroup}
             onPlayRange={playGuideRange}
+            loopPlaying={guideLoopPlaying}
+            loopPhase={guideLoopPhase}
+            onStartLoop={startGuideLoop}
+            onStopLoop={stopSegmentPreview}
+            onUpdateLoopOpts={updateGuideLoopOpts}
           />
 
           <div className="practice-dock" data-recording={isRecording} role="group" aria-label="练习控制">
@@ -1986,18 +2163,32 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             </div>
 
             <div className="dock-tools flex flex-wrap items-center gap-2">
-              {comparing || detectingUser ? (
-                <span role="status" className="flex items-center gap-1 text-xs text-sky-700">
-                  <Loader2 className="size-4 animate-spin" />{comparing ? "正在对齐双轨…" : "正在检测录音…"}
+              {comparing ? (
+                <span role="status" className="flex items-center gap-1 text-xs text-[#174eb0]">
+                  <Loader2 className="size-4 animate-spin" />正在对齐双轨…
                 </span>
               ) : userFile && !isRecording && !importing ? (
-                <button type="button" className="studio-action" onClick={() => {
-                  setOptionsOpen(true);
-                  requestAnimationFrame(() => document.getElementById("capture")?.scrollIntoView());
-                }}>
-                  <span className="hidden sm:inline">查看录音并对比</span>
-                  <span className="sm:hidden">去对比</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={comparing || !selectedMaterialId}
+                    onClick={() => void handleCompare()}
+                    className="btn-primary !min-h-[34px] !px-3.5 !text-xs"
+                  >
+                    <Sparkles className="size-3.5" />
+                    开始评估对比
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      recorderRef.current?.clear();
+                      handleClearUserAudio();
+                    }}
+                    className="btn-tertiary !min-h-[32px] !px-2 text-rose-600 hover:bg-rose-50"
+                  >
+                    清除重录
+                  </button>
+                </div>
               ) : activeSession ? (
                 <button
                   type="button"
@@ -2028,6 +2219,35 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         </div>
       )}
 
+      {/* Pre-Recording Private-Coach Audio Masterclass (2.5-4.5 min chaptered audio for commute/prep!) */}
+      {selectedMaterial && !(importing && !isRecording) && (
+        <PreRecordingLessonCard
+          materialId={selectedMaterial.id}
+          materialTitle={selectedMaterial.title}
+          openaiReady={openaiReady}
+          geminiReady={geminiReady}
+          activeProvider={voiceProvider}
+          openaiVoice={openaiAudioVoice}
+          lessons={audioLessons}
+          loadingProvider={audioLessonLoadingProvider}
+          error={audioLessonError}
+          isRecording={isRecording}
+          stopSignal={lessonStopSignal}
+          onPlaybackStart={() => {
+            waveformRef.current?.stopAll();
+            ttsRequestRef.current += 1;
+            ttsAudioRef.current?.pause();
+            stopSegmentPreview();
+            setVoiceReviewStopSignal((n) => n + 1);
+          }}
+          onSelectProvider={handleSelectVoiceProvider}
+          onSelectOpenaiVoice={handleSelectOpenaiAudioVoice}
+          onGenerate={(provider, force, voiceOverride) =>
+            handleGenerateAudioLesson(selectedMaterial.id, provider, Boolean(force), voiceOverride)
+          }
+        />
+      )}
+
       {/* Latest Take Comparison — cleanly displayed BELOW Study Guide */}
       {activeSession && (
         <section
@@ -2056,6 +2276,19 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isRecording}
+                onClick={() => setShowAcousticDetails((v) => !v)}
+                className={`studio-action text-xs ${
+                  showAcousticDetails ? "border-[#bfd7fe] bg-[#eef4ff] text-[#174eb0]" : ""
+                }`}
+              >
+                <ListChecks className="size-3.5" />
+                {showAcousticDetails
+                  ? "收起声学体检详情"
+                  : `声学体检详情 (${activeSession.top_issues.length})`}
+              </button>
               <button
                 type="button"
                 disabled={isRecording}
@@ -2103,12 +2336,43 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           </div>
 
           {showCompareSection && (
+            <>
+              <VoiceCoachReviewCard
+                sessionId={activeSession.id}
+                openaiReady={openaiReady}
+                geminiReady={geminiReady}
+                activeProvider={voiceProvider}
+                openaiVoice={openaiAudioVoice}
+                reviews={voiceReviews}
+                loadingProvider={voiceReviewLoadingProvider}
+                error={voiceReviewError}
+                isRecording={isRecording}
+                stopSignal={voiceReviewStopSignal}
+                onPlaybackStart={() => {
+                  waveformRef.current?.stopAll();
+                  ttsRequestRef.current += 1;
+                  ttsAudioRef.current?.pause();
+                  stopSegmentPreview();
+                  setLessonStopSignal((n) => n + 1);
+                }}
+                onSelectProvider={handleSelectVoiceProvider}
+                onSelectOpenaiVoice={handleSelectOpenaiAudioVoice}
+                onGenerate={(provider, force, voiceOverride) =>
+                  handleGenerateVoiceReview(activeSession.id, provider, Boolean(force), voiceOverride)
+                }
+                onToggleStar={(noteId, starred, provider) =>
+                  void handleToggleVoiceReviewStar(noteId, starred, provider)
+                }
+                onGoSettings={onGoSettings}
+                onLocatePhrase={locatePhraseInSession}
+                onTripleReplayPhrase={tripleReplayPhraseInSession}
+              />
         <div
           ref={(node) => { if (node) node.inert = isRecording; }}
-          className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12"
+          className={`grid grid-cols-1 items-start gap-4 ${showAcousticDetails ? "lg:grid-cols-12" : ""}`}
         >
           {/* LEFT MAIN STAGE */}
-          <div className="min-w-0 space-y-4 lg:col-span-7 xl:col-span-8">
+          <div className={`min-w-0 space-y-4 ${showAcousticDetails ? "lg:col-span-7 xl:col-span-8" : ""}`}>
             {showWaveform && (
               <DualWaveform
                 ref={waveformRef}
@@ -2659,7 +2923,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             </div>
           </div>
 
-          {/* RIGHT STICKY INSPECTOR RAIL */}
+          {/* RIGHT STICKY INSPECTOR RAIL (On-demand Acoustic Details drawer in Calm Coach Mode) */}
+          {showAcousticDetails && (
           <div id="inspector" className="min-w-0 lg:sticky lg:top-[72px] lg:col-span-5 xl:col-span-4">
             <div className="studio-card flex flex-col overflow-hidden lg:max-h-[calc(100dvh-88px)]">
               <div className="flex items-center gap-1 border-b border-slate-100 bg-slate-50/70 p-2">
@@ -2972,7 +3237,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               )}
             </div>
           </div>
+          )}
         </div>
+            </>
           )}
         </section>
       )}

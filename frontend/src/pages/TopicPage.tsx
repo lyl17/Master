@@ -106,20 +106,25 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     if (view === "chat") setDailySubTab("chat");
   }, [view]);
 
-  // Unified Daily Workspace resolver: explicit nav always wins; supports transfer & evening script return!
+  // Unified Daily Workspace resolver: explicit nav always wins; finished practice & evening script go straight to 4. 今晚开口!
   const resolveDailyTarget = (
     loaded: TopicUnit,
     preferred?: TopicStage | null,
-    focusId?: string | null
+    focusId?: string | null,
+    preferredSubTab?: "chat" | "practice" | "evening" | null
   ): { view: TopicStage | "home"; subTab: "chat" | "practice" | "evening" } => {
     const hasReading = Boolean(loaded.snapshot.reading);
     const learnerCount = (loaded.snapshot.chat.turns || []).filter(
       (t) => t.role === "learner" && !t.excluded
     ).length;
+    const s1 = loaded.snapshot.practice?.stage1_items || [];
+    const s2 = loaded.snapshot.practice?.stage2_items || [];
+    const practiceDone =
+      (s1.length > 0 || s2.length > 0) &&
+      s1.every((it) => Boolean(it.passed)) &&
+      s2.every((it) => Boolean(it.passed));
     const hasEvening = Boolean(loaded.snapshot.practice?.evening_script?.sentences?.length);
     const hasPendingTransfer = (loaded.snapshot.transfers || []).some((tr) => Boolean(tr.question) && !tr.feedback);
-    const h = new Date().getHours();
-    const isNight = h >= 18 || h < 6;
 
     if (preferred === "reading" && hasReading) {
       return { view: "reading", subTab: "chat" };
@@ -130,17 +135,20 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     if (preferred === "transfer") {
       return { view: "review", subTab: "evening" };
     }
+    if (preferredSubTab === "evening") {
+      return { view: "review", subTab: "evening" };
+    }
     if (preferred === "review" || preferred === "drill") {
-      if (focusId === "evening_full" || focusId?.startsWith("es_") || hasPendingTransfer) {
+      if (focusId === "evening_full" || focusId?.startsWith("es_") || hasPendingTransfer || practiceDone || hasEvening) {
         return { view: "review", subTab: "evening" };
       }
-      if (learnerCount > 0 || hasEvening) {
-        return { view: "review", subTab: isNight && hasEvening ? "evening" : "practice" };
+      if (learnerCount > 0) {
+        return { view: "review", subTab: "practice" };
       }
       return { view: hasReading ? "reading" : "chat", subTab: "chat" };
     }
-    // Opening an existing/finished unit (from 记录 or cold refresh): always land cleanly inside the 4-tab workspace!
-    if (hasPendingTransfer || (hasEvening && isNight)) {
+    // Opening an existing/finished unit (from 记录 or cold refresh): if practice is done or evening exists, go straight to 4. 今晚开口!
+    if (focusId === "evening_full" || focusId?.startsWith("es_") || hasPendingTransfer || practiceDone || hasEvening) {
       return { view: "review", subTab: "evening" };
     }
     if (learnerCount > 0 && (loaded.stage === "done" || Boolean(loaded.snapshot.practice?.targets?.length))) {
@@ -383,7 +391,12 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     try {
       const raw = window.sessionStorage.getItem("master_v2_active_unit");
       if (raw) {
-        const parsed = JSON.parse(raw) as { unitId?: string; view?: TopicStage; focusId?: string | null };
+        const parsed = JSON.parse(raw) as {
+          unitId?: string;
+          view?: TopicStage;
+          focusId?: string | null;
+          subTab?: "chat" | "practice" | "evening" | null;
+        };
         if (parsed.unitId) {
           recovered = true;
           if (parsed.focusId) setReviewFocusId(parsed.focusId);
@@ -392,7 +405,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
             hydratedRef.current = true;
             if (loaded) {
               if (!fullMode) {
-                const resolved = resolveDailyTarget(loaded, parsed.view);
+                const resolved = resolveDailyTarget(loaded, parsed.view, parsed.focusId, parsed.subTab);
                 setView(resolved.view);
                 setDailySubTab(resolved.subTab);
               } else {
@@ -418,7 +431,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
       if (unit && view !== "home") {
         window.sessionStorage.setItem(
           "master_v2_active_unit",
-          JSON.stringify({ unitId: unit.id, view, focusId: reviewFocusId })
+          JSON.stringify({ unitId: unit.id, view, focusId: reviewFocusId, subTab: dailySubTab })
         );
       } else if (view === "home") {
         window.sessionStorage.removeItem("master_v2_active_unit");
@@ -426,7 +439,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     } catch {
       // ignore
     }
-  }, [unit?.id, view, reviewFocusId]);
+  }, [unit?.id, view, reviewFocusId, dailySubTab]);
 
   // Focus new heading on view transitions (F24)
   useEffect(() => {
@@ -469,13 +482,19 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     }
   };
 
-  const openUnit = async (unitId: string, preferredView?: TopicStage) => {
+  const openUnit = async (
+    unitId: string,
+    preferredView?: TopicStage,
+    focusId?: string | null,
+    preferredSubTab?: "chat" | "practice" | "evening" | null
+  ) => {
     audioFocus.stopPlayback();
     setDoneNotice(null);
+    if (focusId !== undefined) setReviewFocusId(focusId);
     const loaded = await loadUnit(unitId);
     if (loaded) {
       if (!fullMode) {
-        const resolved = resolveDailyTarget(loaded, preferredView);
+        const resolved = resolveDailyTarget(loaded, preferredView, focusId, preferredSubTab);
         setView(resolved.view);
         setDailySubTab(resolved.subTab);
       } else {
@@ -537,15 +556,14 @@ export const TopicPage: React.FC<TopicPageProps> = ({
         return;
       }
       const packId = latest.snapshot.daily?.pack?.id;
-      const openingId = packId ? `pack_${packId}` : "open_article_generic_v1";
       const nextUnit = await topicsApi.createQuestion(
         latest.id,
         null,
         latest.revision,
-        `daily-read-to-chat-${latest.id}`,
+        `daily-read-to-chat-${latest.id}-${latest.revision}`,
         "mixed",
         false,
-        { openingId, dailyMode: true }
+        packId ? { openingId: `pack_${packId}`, dailyMode: true } : { dailyMode: true }
       );
       applyServerUnit(nextUnit);
       setView("chat");
@@ -572,6 +590,46 @@ export const TopicPage: React.FC<TopicPageProps> = ({
     audioFocus.stopPlayback();
     const first = queue[0];
     setReviewFocusId(first.source_id);
+
+    // If this exact evening script / drill was ALREADY imported into 美音工作台, jump straight in without re-importing!
+    const normTxt = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+    const curEveningText =
+      first.source_id === "evening_full"
+        ? normTxt(unit.snapshot.practice?.evening_script?.full_text || "")
+        : "";
+    const existingDrills = unit.snapshot.drills || [];
+    let reusedDrill = null as (typeof existingDrills)[number] | null;
+    for (let i = existingDrills.length - 1; i >= 0; i--) {
+      const d = existingDrills[i];
+      if (
+        d.source_id === first.source_id &&
+        d.variant === first.variant &&
+        d.material_id &&
+        !d.material_missing &&
+        !d.material_stale &&
+        (!curEveningText || normTxt(d.text || "") === curEveningText)
+      ) {
+        reusedDrill = d;
+        break;
+      }
+    }
+    if (reusedDrill) {
+      const matchedMat = materials.find((m) => m.id === reusedDrill!.material_id);
+      onEnterStudioDrill({
+        unitId: unit.id,
+        unitTitle: unit.title,
+        drillId: reusedDrill.id,
+        materialId: reusedDrill.material_id,
+        returnView,
+        focusId: first.source_id,
+        drillIndex: 0,
+        totalDrills: queue.length,
+        material: matchedMat,
+        queue,
+      });
+      return;
+    }
+
     const res = await topicsApi.createDrill(
       unit.id,
       {
@@ -667,13 +725,13 @@ export const TopicPage: React.FC<TopicPageProps> = ({
               <div className="mt-1 text-slate-500">所有录音与学习记录默认保存在本机，你随时可在设置页撤销授权。</div>
             </div>
             <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" onClick={() => setConsentPrompt(null)} className="studio-action min-h-[40px]">
+              <button type="button" onClick={() => setConsentPrompt(null)} className="btn-secondary">
                 暂不发送（继续离线）
               </button>
               <button
                 type="button"
                 onClick={handleApproveConsent}
-                className="inline-flex min-h-[40px] items-center rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700"
+                className="btn-primary"
               >
                 同意并继续
               </button>
@@ -772,8 +830,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
           }}
           onOpenArticleUnit={(id) => void openUnit(id, "reading")}
           onOpenEveningUnit={(id) => {
-            setReviewFocusId("evening_full");
-            void openUnit(id, "review");
+            void openUnit(id, "review", "evening_full", "evening");
           }}
           onStartCuratedArticle={(art) => void handleStartCuratedArticle(art)}
           onResumeUnit={(id, v) => void openUnit(id, v)}
@@ -808,7 +865,7 @@ export const TopicPage: React.FC<TopicPageProps> = ({
         };
 
         return (
-          <div className="mx-auto mb-5 flex max-w-[1160px] flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-3.5 py-2.5 shadow-xs">
+          <div className="mx-auto mb-4 flex max-w-[1160px] flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#e5e8ee] bg-white px-3.5 py-2">
             <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
@@ -818,12 +875,12 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                   setView("home");
                   void refreshRecent();
                 }}
-                className="hidden min-h-[34px] shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-sky-700 sm:inline-flex"
+                className="btn-tertiary hidden shrink-0 sm:inline-flex"
               >
                 <ChevronLeft className="h-4 w-4" />
                 今天
               </button>
-              <span className="hidden max-w-[220px] truncate text-xs font-semibold text-slate-800 md:inline">
+              <span className="hidden max-w-[260px] truncate text-[13px] font-semibold text-[#142037] md:inline">
                 {unit.title}
               </span>
             </div>
@@ -833,10 +890,10 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                 <button
                   type="button"
                   onClick={() => goTab("reading")}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-semibold transition ${
                     activeTab === "reading"
-                      ? "bg-sky-600 text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
+                      ? "bg-[#eaf2ff] text-[#174eb0]"
+                      : "text-slate-600 hover:bg-[#f1f4f8] hover:text-[#142037]"
                   }`}
                 >
                   <BookOpen className="h-3.5 w-3.5" />
@@ -847,10 +904,10 @@ export const TopicPage: React.FC<TopicPageProps> = ({
               <button
                 type="button"
                 onClick={() => goTab("chat")}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-semibold transition ${
                   activeTab === "chat"
-                    ? "bg-sky-600 text-white shadow-xs"
-                    : "text-slate-600 hover:bg-slate-100"
+                    ? "bg-[#eaf2ff] text-[#174eb0]"
+                    : "text-slate-600 hover:bg-[#f1f4f8] hover:text-[#142037]"
                 }`}
               >
                 <MessageSquare className="h-3.5 w-3.5" />
@@ -858,8 +915,8 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                 <span className="hidden sm:inline">{hasReading ? "2. 对话" : "1. 对话"}</span>
                 {lCount > 0 && (
                   <span
-                    className={`rounded-md px-1.5 py-0 text-[10px] ${
-                      activeTab === "chat" ? "bg-white/20 text-white" : "bg-slate-100 text-slate-500"
+                    className={`rounded-md px-1.5 py-0 text-[11px] font-mono ${
+                      activeTab === "chat" ? "bg-white/80 text-[#174eb0]" : "bg-slate-100 text-slate-500"
                     }`}
                   >
                     {lCount}
@@ -871,10 +928,10 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                 disabled={lCount === 0}
                 onClick={() => goTab("practice")}
                 title={lCount === 0 ? "先在对话里发至少 1 句话，再做针对性错点巩固" : "基于刚才对话的错点做阶梯巩固"}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 sm:px-3 ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
                   activeTab === "practice"
-                    ? "bg-sky-600 text-white shadow-xs"
-                    : "text-slate-600 hover:bg-slate-100"
+                    ? "bg-[#eaf2ff] text-[#174eb0]"
+                    : "text-slate-600 hover:bg-[#f1f4f8] hover:text-[#142037]"
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5" />
@@ -886,10 +943,10 @@ export const TopicPage: React.FC<TopicPageProps> = ({
                 disabled={lCount === 0 && !hasReading && !(unit.snapshot.source?.raw_text || "").trim()}
                 onClick={() => goTab("evening")}
                 title="不看范文先自己开口说，也可以直接粘贴 30s 口语文本练习"
-                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 sm:px-3 ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
                   activeTab === "evening"
-                    ? "bg-sky-600 text-white shadow-xs"
-                    : "text-slate-600 hover:bg-slate-100"
+                    ? "bg-[#eaf2ff] text-[#174eb0]"
+                    : "text-slate-600 hover:bg-[#f1f4f8] hover:text-[#142037]"
                 }`}
               >
                 <Moon className="h-3.5 w-3.5" />

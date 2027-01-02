@@ -110,6 +110,47 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_llm_usage_provider_created ON llm_usage_logs(provider, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS voice_review_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                material_id INTEGER NOT NULL,
+                material_title TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'openai',
+                llm_model TEXT NOT NULL DEFAULT '',
+                tts_voice TEXT NOT NULL DEFAULT '',
+                audio_url TEXT NOT NULL,
+                duration_sec REAL NOT NULL DEFAULT 0,
+                headline_zh TEXT NOT NULL DEFAULT '',
+                strength_zh TEXT NOT NULL DEFAULT '',
+                focus_points_json TEXT NOT NULL DEFAULT '[]',
+                skip_note_zh TEXT NOT NULL DEFAULT '',
+                spoken_script TEXT NOT NULL DEFAULT '',
+                starred INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_voice_review_notes_created ON voice_review_notes(starred DESC, created_at DESC);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_review_notes_unique ON voice_review_notes(session_id, provider, audio_url);
+
+            CREATE TABLE IF NOT EXISTS material_audio_lessons (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                material_id INTEGER NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'openai',
+                llm_model TEXT NOT NULL DEFAULT '',
+                tts_model TEXT NOT NULL DEFAULT '',
+                tts_voice TEXT NOT NULL DEFAULT '',
+                audio_url TEXT NOT NULL,
+                duration_sec REAL NOT NULL DEFAULT 0,
+                title_zh TEXT NOT NULL DEFAULT '',
+                overview_zh TEXT NOT NULL DEFAULT '',
+                chapters_json TEXT NOT NULL DEFAULT '[]',
+                full_script TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (material_id) REFERENCES materials(id) ON DELETE CASCADE
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_material_audio_lessons_mat_prov ON material_audio_lessons(material_id, provider);
             """
         )
         # Non-destructive column migrations for existing databases
@@ -165,6 +206,8 @@ SETTING_ENV_MAP = {
     "serper_api_key": "SERPER_API_KEY",
     "tts_provider": "TTS_PROVIDER",
     "tts_voice": "TTS_VOICE",
+    "gemini_tts_model": "GEMINI_TTS_MODEL",
+    "gemini_tts_voice": "GEMINI_TTS_VOICE",
     "elevenlabs_api_key": "ELEVENLABS_API_KEY",
     "elevenlabs_voice_id": "ELEVENLABS_VOICE_ID",
     "elevenlabs_model_id": "ELEVENLABS_MODEL_ID",
@@ -174,7 +217,7 @@ SETTING_ENV_MAP = {
 }
 
 SETTING_DEFAULTS = {
-    "llm_provider": "gemini",
+    "llm_provider": "openai",
     "gemini_model": "gemini-3.5-flash-lite",
     "openai_base_url": "https://api.openai.com/v1",
     "openai_model": "gpt-4o-mini",
@@ -184,6 +227,8 @@ SETTING_DEFAULTS = {
     "search_provider": "none",
     "tts_provider": "auto",
     "tts_voice": "en-US-AriaNeural",
+    "gemini_tts_model": "gemini-3.8-flash-lite-tts",
+    "gemini_tts_voice": "Schedar",
     "elevenlabs_voice_id": "21m00Tcm4TlvDq8ikWAM",
     "elevenlabs_model_id": "eleven_flash_v2_5",
     "coach_auto_play": "0",
@@ -254,13 +299,16 @@ def get_public_settings() -> dict[str, Any]:
 
     azure_ok = bool(raw.get("azure_speech_key") and raw.get("azure_speech_region"))
     elevenlabs_ok = bool(raw.get("elevenlabs_api_key"))
+    gemini_ok = bool(raw.get("gemini_api_key"))
     tts_pref = (raw.get("tts_provider") or "auto").strip().lower()
     if tts_pref == "azure":
         tts_ready_val = azure_ok
     elif tts_pref == "elevenlabs":
         tts_ready_val = elevenlabs_ok
+    elif tts_pref == "gemini_tts":
+        tts_ready_val = gemini_ok
     else:
-        tts_ready_val = bool(azure_ok or elevenlabs_ok)
+        tts_ready_val = bool(azure_ok or elevenlabs_ok or gemini_ok)
     groq_ok = bool(raw.get("groq_api_key"))
     llm_ok = bool(raw.get("gemini_api_key") or raw.get("openai_api_key"))
     search_ok = is_search_ready(raw)
@@ -1379,4 +1427,382 @@ def _session_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "next_story_md": row["next_story_md"],
         "notes": row["notes"],
         "created_at": row["created_at"],
+    }
+
+
+def _voice_review_note_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "session_id": row["session_id"],
+        "material_id": row["material_id"],
+        "material_title": row["material_title"],
+        "provider": row["provider"],
+        "llm_model": row["llm_model"],
+        "tts_voice": row["tts_voice"],
+        "audio_url": row["audio_url"],
+        "duration_sec": row["duration_sec"],
+        "headline_zh": row["headline_zh"],
+        "strength_zh": row["strength_zh"],
+        "focus_points": json.loads(row["focus_points_json"]) if row["focus_points_json"] else [],
+        "skip_note_zh": row["skip_note_zh"],
+        "spoken_script": row["spoken_script"],
+        "starred": bool(row["starred"]),
+        "created_at": row["created_at"],
+    }
+
+
+def upsert_voice_review_note(
+    *,
+    session_id: int,
+    material_id: int,
+    material_title: str,
+    provider: str,
+    llm_model: str,
+    tts_voice: str,
+    audio_url: str,
+    duration_sec: float,
+    headline_zh: str,
+    strength_zh: str,
+    focus_points: list[dict[str, Any]],
+    skip_note_zh: str,
+    spoken_script: str,
+) -> dict[str, Any]:
+    conn = get_conn()
+    now = _now_iso()
+    try:
+        conn.execute(
+            """
+            INSERT INTO voice_review_notes (
+                session_id, material_id, material_title, provider, llm_model, tts_voice,
+                audio_url, duration_sec, headline_zh, strength_zh, focus_points_json,
+                skip_note_zh, spoken_script, starred, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            ON CONFLICT(session_id, provider, audio_url) DO UPDATE SET
+                material_title=excluded.material_title,
+                llm_model=excluded.llm_model,
+                tts_voice=excluded.tts_voice,
+                duration_sec=excluded.duration_sec,
+                headline_zh=excluded.headline_zh,
+                strength_zh=excluded.strength_zh,
+                focus_points_json=excluded.focus_points_json,
+                skip_note_zh=excluded.skip_note_zh,
+                spoken_script=excluded.spoken_script
+            """,
+            (
+                int(session_id),
+                int(material_id),
+                material_title,
+                provider,
+                llm_model,
+                tts_voice,
+                audio_url,
+                float(duration_sec or 0.0),
+                headline_zh,
+                strength_zh,
+                json.dumps(focus_points or [], ensure_ascii=False),
+                skip_note_zh,
+                spoken_script,
+                now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM voice_review_notes WHERE session_id = ? AND provider = ? AND audio_url = ?",
+            (int(session_id), provider, audio_url),
+        ).fetchone()
+        assert row is not None
+        return _voice_review_note_to_dict(row)
+    finally:
+        conn.close()
+
+
+def list_voice_review_notes(starred_only: bool = False, limit: int = 80) -> list[dict[str, Any]]:
+    conn = get_conn()
+    try:
+        if starred_only:
+            rows = conn.execute(
+                "SELECT * FROM voice_review_notes WHERE starred = 1 ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM voice_review_notes ORDER BY starred DESC, created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [_voice_review_note_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def toggle_voice_review_star(note_id: int, starred: bool) -> dict[str, Any] | None:
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            "UPDATE voice_review_notes SET starred = ? WHERE id = ?",
+            (1 if starred else 0, int(note_id)),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute("SELECT * FROM voice_review_notes WHERE id = ?", (int(note_id),)).fetchone()
+        return _voice_review_note_to_dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_voice_review_note(note_id: int) -> bool:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM voice_review_notes WHERE id = ?", (int(note_id),))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _material_audio_lesson_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "material_id": row["material_id"],
+        "provider": row["provider"],
+        "llm_model": row["llm_model"],
+        "tts_model": row["tts_model"],
+        "tts_voice": row["tts_voice"],
+        "audio_url": row["audio_url"],
+        "duration_sec": row["duration_sec"],
+        "title_zh": row["title_zh"],
+        "overview_zh": row["overview_zh"],
+        "chapters": json.loads(row["chapters_json"]) if row["chapters_json"] else [],
+        "full_script": row["full_script"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def upsert_material_audio_lesson(
+    *,
+    material_id: int,
+    provider: str,
+    llm_model: str,
+    tts_model: str,
+    tts_voice: str,
+    audio_url: str,
+    duration_sec: float,
+    title_zh: str,
+    overview_zh: str,
+    chapters: list[dict[str, Any]],
+    full_script: str,
+) -> dict[str, Any]:
+    conn = get_conn()
+    now = _now_iso()
+    norm_p = "openai" if provider == "openai" else "gemini"
+    try:
+        conn.execute(
+            """
+            INSERT INTO material_audio_lessons (
+                material_id, provider, llm_model, tts_model, tts_voice, audio_url,
+                duration_sec, title_zh, overview_zh, chapters_json, full_script,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(material_id, provider) DO UPDATE SET
+                llm_model=excluded.llm_model,
+                tts_model=excluded.tts_model,
+                tts_voice=excluded.tts_voice,
+                audio_url=excluded.audio_url,
+                duration_sec=excluded.duration_sec,
+                title_zh=excluded.title_zh,
+                overview_zh=excluded.overview_zh,
+                chapters_json=excluded.chapters_json,
+                full_script=excluded.full_script,
+                updated_at=excluded.updated_at
+            """,
+            (
+                int(material_id),
+                norm_p,
+                llm_model,
+                tts_model,
+                tts_voice,
+                audio_url,
+                float(duration_sec or 0.0),
+                title_zh,
+                overview_zh,
+                json.dumps(chapters or [], ensure_ascii=False),
+                full_script,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM material_audio_lessons WHERE material_id = ? AND provider = ?",
+            (int(material_id), norm_p),
+        ).fetchone()
+        assert row is not None
+        return _material_audio_lesson_to_dict(row)
+    finally:
+        conn.close()
+
+
+def get_material_audio_lessons(material_id: int) -> dict[str, dict[str, Any] | None]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM material_audio_lessons WHERE material_id = ?",
+            (int(material_id),),
+        ).fetchall()
+    finally:
+        conn.close()
+    out: dict[str, dict[str, Any] | None] = {"openai": None, "gemini": None}
+    for r in rows:
+        item = _material_audio_lesson_to_dict(r)
+        audio_name = Path(item.get("audio_url") or "").name
+        if audio_name and (AUDIO_DIR / audio_name).exists():
+            item["ok"] = True
+            item["cached"] = True
+            out["openai" if item["provider"] == "openai" else "gemini"] = item
+    return out
+
+
+def get_voice_time_machine_data() -> dict[str, Any]:
+    """
+    Build real before-vs-after voice comparison pairs from local SQLite practice history
+    so the learner can literally HEAR their progress across takes/days.
+    """
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT s.id, s.material_id, m.title AS material_title, s.user_audio_file,
+                   s.user_duration, s.azure_json, s.prosody_json, s.top_issues_json, s.created_at
+            FROM sessions s
+            JOIN materials m ON m.id = s.material_id
+            ORDER BY s.created_at ASC, s.id ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    def _pack(r: sqlite3.Row) -> dict[str, Any]:
+        az = json.loads(r["azure_json"]) if r["azure_json"] else {}
+        pr = (json.loads(r["prosody_json"]) if r["prosody_json"] else {}).get("summary") or {}
+        issues = json.loads(r["top_issues_json"]) if r["top_issues_json"] else []
+        return {
+            "session_id": r["id"],
+            "material_id": r["material_id"],
+            "material_title": r["material_title"],
+            "audio_url": f"/api/audio/{r['user_audio_file']}",
+            "duration_sec": round(float(r["user_duration"] or 0.0), 1),
+            "accuracy": az.get("accuracy_score") if az.get("enabled") else None,
+            "fluency": az.get("fluency_score") if az.get("enabled") else None,
+            "prosody": az.get("prosody_score") if az.get("enabled") else None,
+            "pitch_range_st": pr.get("user_pitch_range_st"),
+            "issues_count": len(issues),
+            "created_at": r["created_at"],
+        }
+
+    valid = [
+        _pack(r)
+        for r in rows
+        if r["user_audio_file"] and (AUDIO_DIR / Path(r["user_audio_file"]).name).exists()
+    ]
+    total_takes = len(valid)
+    distinct_days = len({v["created_at"][:10] for v in valid if v.get("created_at")})
+
+    if total_takes < 2:
+        return {
+            "ok": True,
+            "ready": False,
+            "total_takes": total_takes,
+            "distinct_days": distinct_days,
+            "pair": None,
+            "same_material_pairs": [],
+            "highlights_zh": [],
+        }
+
+    by_mat: dict[int, list[dict[str, Any]]] = {}
+    for v in valid:
+        by_mat.setdefault(int(v["material_id"]), []).append(v)
+
+    same_pairs: list[dict[str, Any]] = []
+    for mid, items in by_mat.items():
+        if len(items) >= 2:
+            first, last = items[0], items[-1]
+            acc_d = (
+                round(float(last["accuracy"]) - float(first["accuracy"]), 1)
+                if last["accuracy"] is not None and first["accuracy"] is not None
+                else None
+            )
+            pro_d = (
+                round(float(last["prosody"]) - float(first["prosody"]), 1)
+                if last["prosody"] is not None and first["prosody"] is not None
+                else None
+            )
+            same_pairs.append(
+                {
+                    "kind": "same_material",
+                    "material_id": mid,
+                    "material_title": last["material_title"],
+                    "takes_count": len(items),
+                    "before": first,
+                    "after": last,
+                    "delta_accuracy": acc_d,
+                    "delta_prosody": pro_d,
+                }
+            )
+    same_pairs.sort(key=lambda p: (p["after"]["created_at"], p["takes_count"]), reverse=True)
+
+    # Primary comparison: prefer most recent same-material multi-take pair, else earliest vs latest overall
+    if same_pairs:
+        hero = same_pairs[0]
+    else:
+        first, last = valid[0], valid[-1]
+        hero = {
+            "kind": "journey_span",
+            "material_id": last["material_id"],
+            "material_title": f"{first['material_title']} → {last['material_title']}",
+            "takes_count": total_takes,
+            "before": first,
+            "after": last,
+            "delta_accuracy": (
+                round(float(last["accuracy"]) - float(first["accuracy"]), 1)
+                if last["accuracy"] is not None and first["accuracy"] is not None
+                else None
+            ),
+            "delta_prosody": (
+                round(float(last["prosody"]) - float(first["prosody"]), 1)
+                if last["prosody"] is not None and first["prosody"] is not None
+                else None
+            ),
+        }
+
+    # Recent-5 vs Early-5 trend highlights
+    highlights: list[str] = []
+    if total_takes >= 4:
+        early = [v for v in valid[: min(5, total_takes // 2)] if v["accuracy"] is not None]
+        recent = [v for v in valid[-min(5, total_takes // 2) :] if v["accuracy"] is not None]
+        if early and recent:
+            ea = sum(float(x["accuracy"]) for x in early) / len(early)
+            ra = sum(float(x["accuracy"]) for x in recent) / len(recent)
+            if ra - ea >= 1.5:
+                highlights.append(f"最近平均准确度提升 +{ra - ea:.1f} 分（{ea:.1f} → {ra:.1f}）")
+            elif ra >= 90:
+                highlights.append(f"最近平均准确度稳定在 {ra:.1f} 分，清晰度底子非常稳")
+        ep = [v for v in valid[: min(5, total_takes // 2)] if v["prosody"] is not None]
+        rp = [v for v in valid[-min(5, total_takes // 2) :] if v["prosody"] is not None]
+        if ep and rp:
+            e_p = sum(float(x["prosody"]) for x in ep) / len(ep)
+            r_p = sum(float(x["prosody"]) for x in rp) / len(rp)
+            if r_p - e_p >= 1.5:
+                highlights.append(f"语调韵律分上升 +{r_p - e_p:.1f} 分（{e_p:.1f} → {r_p:.1f}）")
+    if not highlights:
+        highlights.append(f"已累计完成 {total_takes} 遍开口录音（跨越 {distinct_days} 天），点击下方可直接对比前后原声。")
+
+    return {
+        "ok": True,
+        "ready": True,
+        "total_takes": total_takes,
+        "distinct_days": distinct_days,
+        "pair": hero,
+        "same_material_pairs": same_pairs[:5],
+        "highlights_zh": highlights,
     }

@@ -1549,6 +1549,9 @@ Return ONLY this JSON object:
 {{
   "combo_tip_zh": "一句话拼句组合思路（不超过48字，只讲结构怎么拼，不限定观点，不写英文整句）",
   "chunk_ids": ["5-6 exact ids from <universal_spoken_blocks>"],
+  "ideas": [
+    {{"angle_zh": "切入角度1（简短中文）", "keywords": ["useful phrase 1", "useful phrase 2"], "starter_en": "Short starter ..."}}
+  ],
   "words": [
     {{"word": "simple everyday word or 2-word phrase", "zh": "简短中文", "from_article": false}}
   ]
@@ -1570,6 +1573,127 @@ Return ONLY this JSON object:
     return _call_json_task(prompt, sys_inst, settings, _validate)
 
 
+def assist_chat_draft(
+    *,
+    topic_title: str,
+    coach_last_reply: str,
+    recent_turns: list[dict[str, Any]],
+    draft: str,
+    level: str,
+    settings: dict[str, str],
+) -> dict[str, Any]:
+    """
+    Always-on, low-friction live 'Help Me' co-pilot right above the chat input box:
+    - If `draft` contains Chinese (pure Chinese or Chinese-English mixed like 'What happens if we 挑剔选朋友'),
+      immediately translates the stuck idea into 2-3 idiomatic spoken chunks + 1 natural reference sentence.
+    - If `draft` is half-typed English (e.g. 'More and more people will used to'), spots any live grammar slip
+      right away and offers 2-3 natural continuations + a clean complete sentence reference.
+    - If `draft` is empty, offers 2-3 friendly starting phrases & natural ways to reply or ask back.
+    """
+    clean_draft = (draft or "").strip()
+    has_zh = bool(re.search(r"[\u4e00-\u9fff]", clean_draft))
+    assist_mode = "starter" if not clean_draft else ("mixed_rescue" if has_zh else "continue")
+
+    hist_lines = []
+    for t in (recent_turns or [])[-6:]:
+        if t.get("excluded"):
+            continue
+        r = "Partner" if t.get("role") == "coach" else "Learner"
+        txt = str(t.get("edited") or t.get("raw") or t.get("text") or "").strip()
+        if txt:
+            hist_lines.append(f"{r}: {txt}")
+
+    sys_inst = (
+        "You are an encouraging, ultra-practical bilingual American English speaking co-pilot sitting beside an adult B1-B2 learner while they type in a chat.\n"
+        "This is NOT an exam — your job is to remove friction the moment they hesitate so they can express their real thoughts naturally in spoken American English.\n"
+        "RULES:\n"
+        "1. Keep English at natural, idiomatic, everyday B1-B2 spoken level (never stiff textbook prose).\n"
+        "2. If `draft` has Chinese or mixed Chinese-English: translate the stuck Chinese part into 2-3 super useful spoken chunks (`phrases`) AND give 1 natural complete spoken sentence (`natural_sentence`) preserving their exact idea.\n"
+        "3. If `draft` is partial English: if there is a clear grammar/collocation slip in what they already typed (e.g. 'will used to' -> 'will get used to + -ing'), point it out gently in 1 short line in `quick_tip_zh`. Give 2-3 natural ways to finish/continue their exact draft (`phrases`), plus 1 polished complete `natural_sentence`.\n"
+        "4. If `draft` is empty: give 3 easy, concrete spoken chunks/openers (`phrases`) to respond to the partner's last message + 1 natural example reply (`natural_sentence`) + 1-2 short alternative angles (`alt_angles`, e.g., asking a follow-up question back).\n"
+        "5. Output ONLY a valid JSON object."
+    )
+
+    prompt = f"""Task: live_chat_help_me (schema_version=1)
+Mode: {assist_mode}
+Topic: {json.dumps(topic_title, ensure_ascii=False)}
+Learner level: {level}
+Partner's latest message: {json.dumps(coach_last_reply, ensure_ascii=False)}
+Learner's current unfinished draft in input box: {json.dumps(clean_draft or '(empty)', ensure_ascii=False)}
+
+<recent_chat>
+{chr(10).join(hist_lines) if hist_lines else '(opening turn)'}
+</recent_chat>
+
+Return ONLY this JSON object:
+{{
+  "mode": "{assist_mode}",
+  "quick_tip_zh": "一句话即时提醒（如语法接法/搭配要点，没毛病就给一句简短表达思路，不超过45字）",
+  "inline_fix": {{
+    "wrong_span": "原草稿中需要替换的确切小片段（可以是写错的英文如 'will used to'，或混打的中文片段如 '挑剔选朋友'；若草稿为空或没有明显需替换片段则填空字符串）",
+    "fixed_span": "对应的地道英文替换片段（如 'will get used to' 或 'be picky about choosing friends'）",
+    "reason_zh": "一句话解释为什么这样改（不超过28字）"
+  }},
+  "phrases": [
+    {{"en": "2-7 word natural spoken chunk or continuation", "zh": "简明中文意思", "how_zh": "简短接法提示（可选，不超过18字）"}}
+  ],
+  "natural_sentence": "One natural, concise spoken American English sentence (10-28 words) expressing the learner's intent.",
+  "natural_zh": "natural_sentence 的自然中文意思",
+  "alt_angles": [
+    {{"label_zh": "例如：换个角度 / 反问对方", "en": "Short natural alternative or follow-up question"}}
+  ]
+}}"""
+
+    def _validate_clean(d: dict[str, Any] | None) -> tuple[bool, str]:
+        if not d:
+            return False, "空对象"
+        qtip = str(d.get("quick_tip_zh") or "").strip()[:90]
+        nat_zh = str(d.get("natural_zh") or "").strip()[:120]
+        raw_fix = d.get("inline_fix")
+        inline_fix = None
+        if isinstance(raw_fix, dict):
+            w_span = str(raw_fix.get("wrong_span") or "").strip()[:80]
+            f_span = str(raw_fix.get("fixed_span") or "").strip()[:100]
+            r_zh = str(raw_fix.get("reason_zh") or "").strip()[:60]
+            # Only surface surgical inline_fix when wrong_span actually appears in the user's current draft!
+            if w_span and f_span and w_span.lower() != f_span.lower() and w_span.lower() in clean_draft.lower():
+                inline_fix = {"wrong_span": w_span, "fixed_span": f_span, "reason_zh": r_zh}
+        phrases_out: list[dict[str, str]] = []
+        for p in (d.get("phrases") or [])[:4]:
+            if not isinstance(p, dict):
+                continue
+            en = str(p.get("en") or "").strip()[:100]
+            zh = str(p.get("zh") or "").strip()[:50]
+            how = str(p.get("how_zh") or "").strip()[:40]
+            if en:
+                phrases_out.append({"en": en, "zh": zh, "how_zh": how})
+        nat = str(d.get("natural_sentence") or "").strip()[:240]
+        if not phrases_out and not nat and not inline_fix:
+            return False, "缺少有效提示"
+        alts_out: list[dict[str, str]] = []
+        for a in (d.get("alt_angles") or [])[:2]:
+            if isinstance(a, dict) and str(a.get("en") or "").strip():
+                alts_out.append(
+                    {
+                        "label_zh": str(a.get("label_zh") or "另一种说法").strip()[:24],
+                        "en": str(a.get("en") or "").strip()[:160],
+                    }
+                )
+        d.clear()
+        d.update(
+            {
+                "mode": assist_mode,
+                "quick_tip_zh": qtip,
+                "inline_fix": inline_fix,
+                "phrases": phrases_out[:3],
+                "natural_sentence": nat,
+                "natural_zh": nat_zh,
+                "alt_angles": alts_out,
+            }
+        )
+        return True, ""
+
+    return _call_json_task(prompt, sys_inst, settings, _validate_clean)
 
 
 def polish_single_turn(
@@ -2270,11 +2394,24 @@ def _sanitize_turn_scaffold(
     if not combo_tip and chunks_out and any(c.get("id") for c in chunks_out):
         combo_tip = "挑 1–2 块拼起来用：可以先「接话/转折」，再接「提想法/加条件」，或者直接「追问」把球抛回去。"
 
+    ideas_out: list[dict[str, Any]] = []
+    for it in (raw.get("ideas") or [])[:4]:
+        if not isinstance(it, dict):
+            continue
+        ang = str(it.get("angle_zh") or "").strip()[:48]
+        starter = str(it.get("starter_en") or "").strip()[:90]
+        kws = [str(k).strip()[:32] for k in (it.get("keywords") or []) if str(k).strip()][:4]
+        if ang and (kws or starter):
+            ideas_out.append({"angle_zh": ang, "keywords": kws, "starter_en": starter})
+        if len(ideas_out) >= 3:
+            break
+
     return {
         "schema_v": 2 if any(c.get("id") for c in chunks_out) else 1,
         "combo_tip_zh": combo_tip,
         "chunks": chunks_out,
         "words": words_out,
+        "ideas": ideas_out,
     }
 
 
@@ -2373,27 +2510,35 @@ Return ONLY this JSON object:
             ]
             carry_ids = [cid for cid in (prev_unused_chunk_ids or []) if cid in UNIVERSAL_BLOCKS_BY_ID][:2]
             word_tier = _simple_word_tier_rule(level)
+            opening_rule = (
+                "   - Since this is the OPENING turn (`<conversation_history>` is empty), greet the learner warmly like a friend "
+                "(e.g. 'Hey! I just read that piece on ...') and bring up ONE compelling, relatable angle from the article right away.\n"
+                if not history_lines
+                else "   - First, react warmly and specifically to what the learner just said (if they asked a question, answer it directly with concrete detail).\n"
+            )
             sys_inst = (
-                "You are the other person (coworker, front desk, friend, or advisor) in a free-flowing everyday US English role-play conversation, "
-                "AND simultaneously provide a lightweight 2-part reference toolbox for the learner's NEXT reply.\n"
+                "You are a warm, articulate, engaging native American English friend/colleague having a genuine, "
+                "substantive text conversation with an adult B1-B2 learner, AND simultaneously preparing a helpful "
+                "reference toolbox + concrete talking angles for the learner's NEXT reply.\n"
                 "STRICT NATURAL CONVERSATION RULES:\n"
-                "1. Stay completely in character. Respond directly to the facts/ideas the learner just said in 1-2 short everyday sentences (under 42 words, natural American English).\n"
-                "2. If the learner asked a question, answer it directly FIRST with a concrete detail.\n"
-                "3. Keep the story moving naturally like an interactive RPG — react to their idea, add a realistic trade-off, detail, or follow-up question so they can steer the conversation in multiple directions.\n"
-                "4. NEVER lecture grammar or praise every turn inside `reply`.\n"
-                "5. In `scaffold`, provide TWO clean reference lists without locking the learner's plot or thoughts:\n"
-                "   - `chunk_ids`: pick 5-6 IDs ONLY from `<universal_spoken_blocks>` (NEVER invent plot-specific chunks!). "
-                "Cover diverse moves (at least 1 react/contrast, 1 idea/logic, and 1-2 ask blocks), keeping 1-2 from `carry_over_ids` if they still fit.\n"
-                "   - `combo_tip_zh`: 1 short Chinese sentence (under 48 chars) giving a purely STRUCTURAL tip on how to combine 2 moves in this turn (NO opinion steering, NO finished English sentence!).\n"
+                "1. Stay completely in character and sound like a real thoughtful friend — NEVER like a terse examiner!\n"
+                "2. Write **3–4 natural spoken American English sentences (50–95 words)**:\n"
+                f"{opening_rule}"
+                "   - Second, enrich the conversation with ONE vivid real-life example, everyday scene, or second perspective (naturally weaving in 1–2 useful B1–B2 idiomatic expressions the learner can absorb and reuse!).\n"
+                "   - Third, close with ONE concrete, grounded follow-up question that is easy and fun to answer.\n"
+                "3. NEVER lecture grammar or give exam scores inside `reply`.\n"
+                "4. In `scaffold`, provide THREE helpful, low-friction supports:\n"
+                "   - `chunk_ids`: pick 5-6 IDs ONLY from `<universal_spoken_blocks>` covering diverse moves (react/contrast, idea/logic, ask), keeping 1-2 from `carry_over_ids` if relevant.\n"
+                "   - `combo_tip_zh`: 1 short Chinese sentence (under 48 chars) giving a structural tip on combining 2 moves.\n"
+                "   - `ideas` (2-3 concrete talking angles for the learner's next reply, e.g. agree/realist, pushback/long-term, ask-back): each with short `angle_zh` (under 18 chars), 2-3 useful simple `keywords` (English phrases), and a short `starter_en` (3-7 words ending with `...`).\n"
                 "   - `words` (8-10 total, two clear tiers):\n"
                 "     * Tier A (`from_article: true`, 0-3 items): relevant words from `article_unknown_words`.\n"
                 f"     * Tier B (`from_article: false`, 6-8 items): MUST be {word_tier}. "
-                "STRICTLY BAN C1/C2 words, technical/equipment nouns (like 'surveillance camera', 'drop safe', 'security protocol', 'cash drop'), and stiff corporate jargon! "
-                "Prefer easy, high-frequency everyday verb phrases & concrete words (e.g. 'extra cash', 'run out of', 'lock up', 'too risky', 'backup plan', 'pay in cash', 'in advance').\n"
+                "STRICTLY BAN obscure C1/C2 jargon; prefer vivid everyday spoken phrases the learner can actually use right now.\n"
                 f"{recite_note}\n"
-                "6. Output ONLY a valid JSON object."
+                "5. Output ONLY a valid JSON object."
             )
-            prompt = f"""Task: daily_natural_turn (schema_version=3)
+            prompt = f"""Task: daily_natural_turn (schema_version=4)
 Scene/Topic: {json.dumps(topic_title, ensure_ascii=False)}
 Learner reading level: {level} (so Tier B spoken words MUST be easier: {word_tier})
 Exposed facts: {json.dumps(reading_summary[:700], ensure_ascii=False)}
@@ -2412,12 +2557,15 @@ Hidden due weakness (optional natural opportunity only): {json.dumps(wk_list[:1]
 
 Return ONLY this JSON object:
 {{
-  "reply": "Short natural in-character American English reply (under 42 words, at most 1 question mark).",
+  "reply": "Warm, rich, concrete American English reply in 3-4 natural spoken sentences (50-95 words, at most 1 question mark at the end).",
   "purpose": "daily_follow_up | daily_info_gap | clarify",
   "opportunity_candidates": ["expression_id ONLY if naturally relevant"],
   "scaffold": {{
-    "combo_tip_zh": "一句话拼句组合思路（不超过48字，只讲结构怎么拼，不限定观点，不写英文整句）",
+    "combo_tip_zh": "一句话拼句组合思路（不超过48字）",
     "chunk_ids": ["5-6 exact ids from <universal_spoken_blocks>"],
+    "ideas": [
+      {{"angle_zh": "现实派：短期确实省心", "keywords": ["zero risk", "save energy"], "starter_en": "In the short run, ..."}}
+    ],
     "words": [
       {{"word": "simple everyday word or 2-word phrase", "zh": "简短中文", "from_article": false}}
     ]
@@ -3711,6 +3859,7 @@ def generate_targeted_practice_pack(
     """
     turn_summaries = []
     turn_lookup: list[dict[str, Any]] = []
+    tab_rescues_all: list[dict[str, Any]] = []
     for idx, t in enumerate(learner_turns, start=1):
         txt = (t.get("edited") or t.get("raw") or t.get("text") or "").strip()
         if not txt:
@@ -3718,12 +3867,33 @@ def generate_targeted_practice_pack(
         pol = t.get("micro_polish") or {}
         tid_real = str(t.get("id") or f"turn_{idx}")
         trev = int(t.get("revision") or 1)
-        turn_lookup.append({"id": tid_real, "rev": trev, "text": txt, "norm": re.sub(r"\s+", " ", txt).lower()})
+        t_rescues = [
+            {
+                "turn_id": tid_real,
+                "kind": str(ar.get("kind") or "inline_fix"),
+                "before": str(ar.get("before") or "").strip(),
+                "after": str(ar.get("after") or "").strip(),
+                "reason_zh": str(ar.get("reason_zh") or "").strip(),
+            }
+            for ar in (t.get("assist_rescues") or [])
+            if isinstance(ar, dict) and str(ar.get("after") or "").strip()
+        ]
+        tab_rescues_all.extend(t_rescues)
+        turn_lookup.append(
+            {
+                "id": tid_real,
+                "rev": trev,
+                "text": txt,
+                "norm": re.sub(r"\s+", " ", txt).lower(),
+                "rescues": t_rescues,
+            }
+        )
         turn_summaries.append(
             {
                 "turn_id": tid_real,
                 "turn_no": idx,
                 "learner_said": txt,
+                "tab_rescues": t_rescues,
                 "already_clean": bool(pol.get("already_clean")) if pol else None,
                 "minimal_fix": str(pol.get("minimal_fix") or "").strip(),
                 "note_zh": str(pol.get("note_zh") or "").strip(),
@@ -3731,19 +3901,21 @@ def generate_targeted_practice_pack(
         )
     art_words = [w["word"] for w in (article_unknown_words or [])[:8] if w.get("word")]
     n_turns = len(turn_summaries)
-    # V2.8: Keep default daytime pack light & focused (top 2-4 highest-value mistakes, 3-6 Stage-1 drills); user can always click '+3 专练' for more!
-    target_cap = min(5, max(2, n_turns))
-    s1_desired = min(6, max(3, min(target_cap, 3) * 2))
+    # V2.8: Keep default daytime pack light & focused (top 2-5 highest-value mistakes / Tab rescues); user can always click '+3 专练' for more!
+    target_cap = min(6, max(2, n_turns + min(2, len(tab_rescues_all))))
+    s1_desired = min(8, max(3, min(target_cap, 4) * 2))
     s2_desired = min(8, max(3, target_cap))
 
     sys_inst = (
         "You are an American English private tutor designing a DEEP-RETENTION, ZERO-NOISE consolidation pack "
-        "built from EVERY distinct real mistake the learner made across their ENTIRE conversation.\n"
+        "built from (A) EVERY expression/mistake the learner needed `Tab (Help me)` to fix or recall BEFORE sending (`<tab_assist_rescues>`), "
+        "AND (B) real grammar/collocation errors remaining in `<learner_chat_turns>`.\n"
         "STRICT RULES:\n"
-        f"1. `targets` (extract ALL distinct, worthwhile mistakes from `<learner_chat_turns>`, up to {target_cap} targets — "
-        "do NOT stop at 3 if the learner chatted 10+ turns and made 6-8 real errors! Deduplicate identical errors; "
-        "cover wrong collocations like 'for sell' -> 'for sale', wrong prepositions like 'exchange X to Y' -> 'exchange X for Y', "
-        "pattern slot errors like 'instead of keep' -> 'instead of keeping', missing articles, singular/plural, and awkward question word order).\n"
+        f"1. `targets` (extract up to {target_cap} highest-value targets — deduplicate identical points):\n"
+        "   - **HIGHEST PRIORITY — `<tab_assist_rescues>`**: If the learner used `Tab` before sending (either an `inline_fix` fixing a wrong draft span/Chinese segment into idiomatic English, OR a `phrase_rescue` where they borrowed a spoken chunk to finish their thought), "
+        "the final sent sentence may look clean, BUT they needed help to produce it! PRIORITIZE these Tab-rescued patterns/expressions as targets so they can practice recalling them independently WITHOUT Tab. Set `from_tab_assist: true` and `turn_id` to that rescue's `turn_id`.\n"
+        "   - **SECOND PRIORITY — Real errors in `<learner_chat_turns>`**: Wrong collocations ('for sell' -> 'for sale'), wrong prepositions ('exchange X to Y' -> 'exchange X for Y'), verb patterns ('instead of keep' -> 'instead of keeping', 'used to seeing'), tense/conditional mismatches, articles, and awkward word order.\n"
+        "   - **STRICTLY IGNORE PURE KEYBOARD TYPOS**: NEVER waste a target on obvious fast-typing letter swaps or formatting slips (e.g. 'You konw' -> 'you know', 'famliar' -> 'familiar', 'acutally' -> 'actually', missing space after comma, lowercase 'i')! Only include genuine language/collocation/grammar gaps.\n"
         f"2. `stage1_items` (generate ~{s1_desired} interleaved micro-drills: AT LEAST 2 items per target for the top targets, "
         "mostly crystal-clear `kind='fill'` (~75-80%) plus a few crisp 1-word `kind='spot'` (~20-25%)!):\n"
         "   - `kind='fill'` (精准语块填空 — PRIMARY format, ZERO guessing!): ultra-simple 6-11 word everyday A1-A2 English sentence with ONE `______` blank for the 1-4 word target phrase/structure; "
@@ -3768,6 +3940,10 @@ Learner level: {level}
 Total learner turns: {n_turns} (extract ALL distinct real errors up to {target_cap} targets!)
 Article words marked by learner (optional bonus only if learner made few errors): {json.dumps(art_words, ensure_ascii=False)}
 
+<tab_assist_rescues>
+{json.dumps(tab_rescues_all, ensure_ascii=False)}
+</tab_assist_rescues>
+
 <learner_chat_turns>
 {json.dumps(turn_summaries, ensure_ascii=False)}
 </learner_chat_turns>
@@ -3777,8 +3953,10 @@ Return ONLY this JSON object:
   "targets": [
     {{
       "id": "t_1",
-      "wrong_example": "exact wrong snippet from learner (or empty string if clean reinforcement)",
-      "correct_form": "concise correct collocation or pattern (e.g. 'for sale', 'exchange ... for ...', 'instead of + -ing')",
+      "turn_id": "originating turn_id from <learner_chat_turns> or <tab_assist_rescues>",
+      "from_tab_assist": false,
+      "wrong_example": "exact wrong snippet from learner or Tab rescue `before` (or empty string if phrase rescue without wrong English)",
+      "correct_form": "concise correct collocation or pattern (e.g. 'for sale', 'exchange ... for ...', 'be used to + -ing')",
       "category": "collocation | prep | article | tense_number | question_form | pattern",
       "rule_zh": "一句话大白话记住这个坑（不超过35字）",
       "source_quote": "learner's original sentence",
@@ -3851,10 +4029,38 @@ Return ONLY this JSON object:
             src_quote = str(raw_t.get("source_quote") or "").strip()[:240]
             req_turn_id = str(raw_t.get("turn_id") or "").strip()
 
-            # P0-05 evidence guard: verify claimed mistake ACTUALLY appeared in learner's real utterances!
+            # P0-05 evidence guard: verify claimed mistake OR pre-send Tab assist rescue ACTUALLY happened in a real turn!
             matched_turn = None
-            if wrong_ex:
-                w_norm = re.sub(r"\s+", " ", wrong_ex).lower()
+            matched_rescue = None
+            cf_norm = re.sub(r"[^a-z0-9 ]+", " ", cf.lower()).strip()
+            cf_tokens = [w for w in cf_norm.split() if len(w) >= 3]
+            w_norm = re.sub(r"\s+", " ", wrong_ex).lower() if wrong_ex else ""
+
+            # 1) Check pre-send Tab assist rescues first (so clean sent sentences fixed via Tab are still verified!)
+            for tl in turn_lookup:
+                for rc in tl.get("rescues") or []:
+                    rb = re.sub(r"\s+", " ", str(rc.get("before") or "")).lower()
+                    ra = re.sub(r"\s+", " ", str(rc.get("after") or "")).lower()
+                    if req_turn_id and tl["id"] != req_turn_id and not (w_norm and rb and (w_norm in rb or rb in w_norm)):
+                        continue
+                    before_hit = bool(w_norm and rb and (w_norm in rb or rb in w_norm))
+                    after_hit = bool(
+                        ra
+                        and (
+                            cf_norm in ra
+                            or ra in cf_norm
+                            or (cf_tokens and sum(1 for tok in cf_tokens if tok in ra) >= max(1, min(2, len(cf_tokens))))
+                        )
+                    )
+                    if before_hit or after_hit:
+                        matched_turn = tl
+                        matched_rescue = rc
+                        break
+                if matched_rescue:
+                    break
+
+            # 2) Otherwise check final sent learner utterances
+            if not matched_turn and wrong_ex:
                 q_norm = re.sub(r"\s+", " ", src_quote).lower()
                 for tl in turn_lookup:
                     if req_turn_id and tl["id"] == req_turn_id and (w_norm in tl["norm"] or (q_norm and q_norm in tl["norm"])):
@@ -3871,10 +4077,13 @@ Return ONLY this JSON object:
                             matched_turn = tl
                             break
 
-            verified_mistake = bool(wrong_ex and matched_turn is not None)
+            from_tab_assist = bool(matched_rescue is not None)
+            verified_mistake = bool((wrong_ex and matched_turn is not None) or from_tab_assist)
             if not verified_mistake:
                 # Demote unverified/fabricated wrong_example so it NEVER pollutes weakness_patterns!
                 wrong_ex = ""
+            elif from_tab_assist and not wrong_ex and matched_rescue and matched_rescue.get("before"):
+                wrong_ex = str(matched_rescue["before"])[:80]
 
             targets_out.append(
                 {
@@ -3888,6 +4097,7 @@ Return ONLY this JSON object:
                     "source_turn_id": matched_turn["id"] if matched_turn else "",
                     "source_turn_revision": matched_turn["rev"] if matched_turn else 0,
                     "verified_mistake": verified_mistake,
+                    "from_tab_assist": from_tab_assist,
                 }
             )
         if not targets_out:
@@ -4111,6 +4321,128 @@ Return ONLY this JSON object:
     return _call_json_task(prompt, sys_inst, settings, _validate)
 
 
+SPEAKING_FRAMEWORKS: list[dict[str, Any]] = [
+    {
+        "id": "stance_balance",
+        "name_zh": "观点权衡型",
+        "outline_zh": "亮立场 → 举例子 → 转折补充 → 收束落点",
+        "steps_30s": ["亮立场", "举例子", "转折补充", "收束落点"],
+        "steps_45s": ["亮立场", "补原因", "举例子", "转折补充", "收束落点"],
+        "steps_60s": ["引出话题", "亮立场", "举例子", "另一面顾虑", "权衡取舍", "收束落点"],
+        "sample_frames": [
+            "To be honest, I don't think ...",
+            "For example, I'm used to ...",
+            "That said, even though ...",
+            "At the end of the day, as long as ...",
+        ],
+    },
+    {
+        "id": "analysis_judge",
+        "name_zh": "分析判断型",
+        "outline_zh": "说现象 → 拆核心原因 → 提关键顾虑 → 给出判断",
+        "steps_30s": ["说现象", "拆原因", "提顾虑", "下判断"],
+        "steps_45s": ["说现象", "拆原因", "举佐证", "提顾虑", "下判断"],
+        "steps_60s": ["说现象", "拆核心原因", "举具体佐证", "提关键顾虑", "看决定条件", "给出判断"],
+        "sample_frames": [
+            "Lately, it feels like ...",
+            "A big reason is that ...",
+            "My only worry is that ...",
+            "So overall, it really comes down to ...",
+        ],
+    },
+    {
+        "id": "compare_tradeoff",
+        "name_zh": "对比取舍型",
+        "outline_zh": "点出两难 → 说一边好处 → 说隐藏代价 → 亮明取舍",
+        "steps_30s": ["点出两难", "一边好处", "隐藏代价", "个人取舍"],
+        "steps_45s": ["点出两难", "一边好处", "日常表现", "隐藏代价", "个人取舍"],
+        "steps_60s": ["点出两难", "一边的好处", "具体例子", "隐藏的代价", "不同人的选择", "我的最终取舍"],
+        "sample_frames": [
+            "On the one hand, it's easy to ...",
+            "What I like about it is ...",
+            "The downside is that ...",
+            "Personally, I'd rather ... than ...",
+        ],
+    },
+    {
+        "id": "story_takeaway",
+        "name_zh": "经历启发型",
+        "outline_zh": "引出场景 → 讲日常细节 → 看法转折 → 提炼启发",
+        "steps_30s": ["引出场景", "日常细节", "看法转折", "提炼启发"],
+        "steps_45s": ["引出场景", "日常细节", "内心感受", "看法转折", "提炼启发"],
+        "steps_60s": ["引出场景", "具体细节", "过去想法", "突然意识到", "现在看法", "带走启发"],
+        "sample_frames": [
+            "This reminds me of ...",
+            "Usually, I just ... without ...",
+            "I used to think ..., but now ...",
+            "It really goes to show that ...",
+        ],
+    },
+    {
+        "id": "problem_solution",
+        "name_zh": "问题对策型",
+        "outline_zh": "指出痛点 → 解释原因 → 提出做法 → 说明前提",
+        "steps_30s": ["指出痛点", "解释原因", "提出做法", "说明前提"],
+        "steps_45s": ["指出痛点", "具体表现", "解释原因", "提出做法", "说明前提"],
+        "steps_60s": ["指出痛点", "具体例子", "背后原因", "可行做法", "现实限制", "底线前提"],
+        "sample_frames": [
+            "The tricky part is that ...",
+            "That's mainly because ...",
+            "Instead of ..., maybe we should ...",
+            "Of course, that only works if ...",
+        ],
+    },
+    {
+        "id": "myth_reality",
+        "name_zh": "破除误区型",
+        "outline_zh": "先说常见误解 → 点破真相 → 举日常佐证 → 落回本质",
+        "steps_30s": ["常见误解", "点破真相", "日常佐证", "落回本质"],
+        "steps_45s": ["常见误解", "为什么这么想", "点破真相", "日常佐证", "落回本质"],
+        "steps_60s": ["常见误解", "表面原因", "点破真相", "具体例子", "反问思考", "落回本质"],
+        "sample_frames": [
+            "A lot of people assume that ...",
+            "In reality, it's more about ...",
+            "Take ... for example, ...",
+            "What actually matters is ...",
+        ],
+    },
+]
+SPEAKING_FRAMEWORKS_BY_ID = {fw["id"]: fw for fw in SPEAKING_FRAMEWORKS}
+
+_DURATION_TIER_SPECS: dict[str, dict[str, Any]] = {
+    "30s": {
+        "label_zh": "30 秒起步",
+        "steps_key": "steps_30s",
+        "min_sents": 2,
+        "target_sents": 4,
+        "min_words": 28,
+        "word_range": "52–76",
+        "max_chars": 640,
+        "style_note": "Make it sound like ONE natural conversational turn with a friend (not a stiff school essay): open casually, deliver 2 structured middle sentences using the outline, and end with either a relaxed spoken wrap-up or a brief conversational handoff so the learner can use it directly in real chats.",
+    },
+    "45s": {
+        "label_zh": "45 秒进阶",
+        "steps_key": "steps_45s",
+        "min_sents": 3,
+        "target_sents": 5,
+        "min_words": 55,
+        "word_range": "80–110",
+        "max_chars": 860,
+        "style_note": "Add one richer layer (a reason, concrete detail, or counter-angle) and vary your spoken transitions naturally.",
+    },
+    "60s": {
+        "label_zh": "60 秒成段",
+        "steps_key": "steps_60s",
+        "min_sents": 4,
+        "target_sents": 6,
+        "min_words": 80,
+        "word_range": "110–148",
+        "max_chars": 1150,
+        "style_note": "Build a complete 1-minute adult spoken mini-talk with varied sentence frames, natural hedging, concrete reasoning, and a memorable close.",
+    },
+}
+
+
 def generate_evening_speaking_script(
     *,
     topic_title: str,
@@ -4121,32 +4453,76 @@ def generate_evening_speaking_script(
     settings: dict[str, str],
     reading_excerpt: str = "",
     learner_chat_points: list[str] | None = None,
+    duration_tier: str = "30s",
+    preferred_framework_id: str | None = None,
+    recent_framework_ids: list[str] | None = None,
+    tab_rescued_phrases: list[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Weave today's article context + learner's real chat opinions + 4-6 practiced collocations/patterns
-    into ONE natural, first-person 25-30s General American conversational monologue (70-95 words,
-    5-6 crisp spoken sentences, <= 600 chars) ideal for ElevenLabs TTS + V1 Pronunciation Studio 30s drill.
+    Generate a progressive, high-transfer American spoken Blueprint (30s / 45s / 60s)
+    combining a rotating reusable speaking outline (like a speaking composition skeleton)
+    with today's real opinions and 1-2 practiced / Tab-rescued expressions.
     """
-    target_phrases = [t["correct_form"] for t in targets[:6] if t.get("correct_form")]
+    tier = duration_tier if duration_tier in _DURATION_TIER_SPECS else "30s"
+    spec = _DURATION_TIER_SPECS[tier]
+
+    recent_list = [str(x).strip() for x in (recent_framework_ids or []) if str(x).strip()]
+    recent_set = set(recent_list[:3])
+    if preferred_framework_id and preferred_framework_id in SPEAKING_FRAMEWORKS_BY_ID:
+        chosen_fw = SPEAKING_FRAMEWORKS_BY_ID[preferred_framework_id]
+    else:
+        fresh_candidates = [fw for fw in SPEAKING_FRAMEWORKS if fw["id"] not in recent_set]
+        if not fresh_candidates:
+            last_id = recent_list[0] if recent_list else ""
+            fresh_candidates = [fw for fw in SPEAKING_FRAMEWORKS if fw["id"] != last_id] or SPEAKING_FRAMEWORKS
+        seed_idx = (sum(ord(c) for c in (topic_title or "master")) + len(recent_list)) % len(fresh_candidates)
+        chosen_fw = fresh_candidates[seed_idx]
+
+    fw_steps: list[str] = chosen_fw[spec["steps_key"]]
+    target_phrases: list[str] = []
+    seen_tp: set[str] = set()
+    for p in list(tab_rescued_phrases or []) + [t["correct_form"] for t in targets[:6] if t.get("correct_form")]:
+        ps = str(p or "").strip()
+        if ps and ps.lower() not in seen_tp:
+            seen_tp.add(ps.lower())
+            target_phrases.append(ps)
+    target_phrases = target_phrases[:6]
+
     art_words = [w["word"] for w in (article_unknown_words or [])[:4] if w.get("word")]
-    chat_points = [str(x).strip()[:160] for x in (learner_chat_points or [])[:6] if str(x).strip()]
+    chat_points = [str(x).strip()[:180] for x in (learner_chat_points or [])[:6] if str(x).strip()]
     word_tier = _simple_word_tier_rule(level)
 
     sys_inst = (
-        "You are an American English speaking coach turning today's reading and conversation "
-        "into ONE natural, relaxed first-person spoken mini-talk (3-5 short spoken sentences, 45-68 English words) the learner can actually say tonight.\n"
+        f"You are an American English speaking coach building a HIGH-TRANSFER, REUSABLE spoken blueprint "
+        f"({spec['label_zh']}: {spec['target_sents']} spoken sentences, {spec['word_range']} English words) "
+        f"that the learner will shadow and memorize tonight so they can REUSE the outline and sentence frames on ANY future topic.\n"
         "STRICT RULES:\n"
-        "1. GROUND IT IN TODAY'S REAL CONTENT: Base the monologue on `<today_article_context>` and `<learner_real_opinions_from_chat>` — "
-        "stick to ONE clear opinion, ONE reason, and ONE concrete detail! NEVER invent a random unrelated story.\n"
-        "2. NATURAL COLLOCATIONS (DO NOT CRAM!): Naturally weave in ONLY 1-2 highest-value phrases from `target_phrases` where they fit effortlessly. "
-        "Only include an `article_word` if it sounds completely natural in casual speech.\n"
-        "3. RELAXED SPOKEN PACE: Keep `full_text` around 45-68 English words (<= 480 chars) so a B1 learner can say it comfortably in 30-40 seconds without rushing.\n"
-        f"4. SIMPLE EVERYDAY WORDS: Keep ALL non-target words simple everyday {word_tier} spoken American English — ZERO stiff written idioms or academic jargon!\n"
-        "5. For each sentence, provide `en`, `zh` (concise Chinese cue for blind evening retell), and `highlight` "
-        "(exact substring from `en` showing the practiced target phrase in that sentence, or empty string).\n"
-        "6. Output ONLY a valid JSON object."
+        f"1. FOLLOW THIS EXACT SPEAKING OUTLINE: `{chosen_fw['name_zh']}` ({' → '.join(fw_steps)}). "
+        f"Generate {spec['target_sents']} sentences matching those {spec['target_sents']} steps in order.\n"
+        "2. MAXIMIZE TRANSFERABILITY (DO NOT WRITE ONE-OFF DIARY TRIVIA!): Every sentence MUST open with or pivot around a high-frequency, "
+        "transferable spoken English frame (`frame_en`, e.g. 'On the one hand, ...', 'A big reason is that ...', 'That said, even though ...', "
+        "'At the end of the day, as long as ...', 'What actually matters is ...') that the learner can plug into investing, work, or daily life tomorrow! "
+        "Vary the frames naturally so they don't feel robotic or identical across days.\n"
+        "3. GROUND THE CONTENT IN TODAY'S REAL OPINIONS: Fill the blueprint with `<learner_real_opinions_from_chat>` and `<today_article_context>` "
+        "so it feels personal and authentic, while teaching a universal rhetorical flow.\n"
+        "4. WEAVE IN 1-2 PRACTICED / TAB-RESCUED EXPRESSIONS NATURALLY: Pick 1-2 genuinely reusable phrases from `target_phrases` (ignore typos!) where they fit effortlessly. "
+        "Put the key reusable frame/collocation inside `highlight` (must be an exact substring of `en`).\n"
+        f"5. PACE & VOCABULARY ({tier}): Keep `full_text` within {spec['word_range']} English words (<= {spec['max_chars']} chars). "
+        f"{spec['style_note']} Keep non-frame words everyday {word_tier} spoken American English — ZERO stiff essay jargon.\n"
+        "6. For EACH sentence, return:\n"
+        "   - `step_zh`: the exact outline step label (e.g. '亮立场', '举例子', '转折补充', '收束落点')\n"
+        "   - `frame_en`: the transferable reusable English skeleton with `...` for slots (e.g. \"To be honest, I don't think ...\")\n"
+        "   - `en`: the natural spoken American English sentence using that frame\n"
+        "   - `zh`: concise Chinese meaning cue (for blind retell)\n"
+        "   - `highlight`: exact substring from `en` showing the reusable frame or practiced collocation\n"
+        "7. Also return `transfer_example_zh`: one short Chinese sentence (<= 45 chars) listing 2-3 totally different everyday/investing/work topics where this exact outline works.\n"
+        "8. Output ONLY a valid JSON object."
     )
-    prompt = f"""Task: generate_evening_speaking_script (schema_version=2)
+    prompt = f"""Task: generate_evening_speaking_blueprint (schema_version=3)
+Duration tier: {tier} ({spec['label_zh']}, target {spec['target_sents']} sentences, {spec['word_range']} words)
+Assigned speaking outline: {json.dumps(chosen_fw['name_zh'], ensure_ascii=False)}
+Required steps in order: {json.dumps(fw_steps, ensure_ascii=False)}
+Suggested frame inspiration (adapt naturally, do NOT copy rigidly if another natural frame fits better): {json.dumps(chosen_fw['sample_frames'], ensure_ascii=False)}
 Today's topic: {json.dumps(topic_title, ensure_ascii=False)}
 <today_article_context>
 {json.dumps((reading_excerpt or topic_title)[:650], ensure_ascii=False)}
@@ -4154,51 +4530,70 @@ Today's topic: {json.dumps(topic_title, ensure_ascii=False)}
 <learner_real_opinions_from_chat>
 {json.dumps(chat_points, ensure_ascii=False)}
 </learner_real_opinions_from_chat>
-Target collocations/patterns practiced today (weave these in naturally!): {json.dumps(target_phrases, ensure_ascii=False)}
-Learner's Stage-2 practiced sentences (for reference): {json.dumps(mastered_sentences[:5], ensure_ascii=False)}
-Optional article words (weave 1-2 ONLY if natural): {json.dumps(art_words, ensure_ascii=False)}
+High-priority expressions from today's Tab rescues & practice (weave 1-2 naturally): {json.dumps(target_phrases, ensure_ascii=False)}
+Learner's Stage-2 practiced sentences (reference only): {json.dumps(mastered_sentences[:5], ensure_ascii=False)}
+Optional article words (only if natural): {json.dumps(art_words, ensure_ascii=False)}
 
 Return ONLY this JSON object:
 {{
-  "title_zh": "今晚 30 秒开口练：简短中文标题（14字以内）",
-  "context_zh": "一句话说明这段 30 秒口语和今天文章/对话的关联，以及怎么遮字练",
-  "used_phrases": ["exact collocations woven into the script"],
+  "title_zh": "简短中文标题（14字以内）",
+  "context_zh": "一句话说明这套大纲怎么帮你在同类话题里组织表达（35字以内）",
+  "transfer_example_zh": "这套大纲也适合聊：股票值不值得买、要不要换工作、远程办公好不好",
+  "used_phrases": ["exact transferable frames or collocations woven into the script (2-4 items)"],
   "sentences": [
     {{
-      "en": "Short natural spoken American English sentence.",
-      "zh": "极简中文意思提示（供遮字复述用）",
-      "highlight": "exact substring from en showing the practiced collocation (or empty string)"
+      "step_zh": "{fw_steps[0]}",
+      "frame_en": "Transferable English frame with ...",
+      "en": "Natural spoken American English sentence.",
+      "zh": "极简中文意群提示（供遮字大纲复述用）",
+      "highlight": "exact substring from en"
     }}
   ]
 }}"""
 
     def _validate(d: dict[str, Any] | None) -> tuple[bool, str]:
-        if not d or not isinstance(d.get("sentences"), list) or len(d["sentences"]) < 2:
-            return False, "晚间口语短文句子数量不足"
+        if not d or not isinstance(d.get("sentences"), list) or len(d["sentences"]) < spec["min_sents"]:
+            return False, f"晚间口语大纲句子数量不足（至少 {spec['min_sents']} 句）"
         sents: list[dict[str, str]] = []
+        reusable_frames: list[str] = []
+        seen_frames: set[str] = set()
         for idx, s in enumerate(d["sentences"][:7], start=1):
             if not isinstance(s, dict):
                 continue
             en = str(s.get("en") or "").strip()
             zh = str(s.get("zh") or "").strip()
             hl = str(s.get("highlight") or "").strip()
+            step_zh = str(s.get("step_zh") or (fw_steps[idx - 1] if idx - 1 < len(fw_steps) else f"第 {idx} 步")).strip()[:16]
+            frame_en = str(s.get("frame_en") or "").strip()[:90]
             if not en:
                 continue
             if hl and hl.lower() not in en.lower():
                 hl = ""
-            sents.append({"id": f"es_{idx}", "en": en, "zh": zh[:100], "highlight": hl})
-        if len(sents) < 2:
+            if frame_en and frame_en.lower() not in seen_frames:
+                seen_frames.add(frame_en.lower())
+                reusable_frames.append(frame_en)
+            sents.append(
+                {
+                    "id": f"es_{idx}",
+                    "step_zh": step_zh,
+                    "frame_en": frame_en,
+                    "en": en,
+                    "zh": zh[:100],
+                    "highlight": hl,
+                }
+            )
+        if len(sents) < spec["min_sents"]:
             return False, "有效英文句子不足"
         full_text = " ".join(s["en"] for s in sents).strip()
-        while len(sents) > 4 and len(full_text) > 610:
+        while len(sents) > spec["min_sents"] and len(full_text) > spec["max_chars"]:
             sents.pop()
             full_text = " ".join(s["en"] for s in sents).strip()
-        if len(full_text) > 640:
-            return False, f"短文过长（当前 {len(full_text)} 字符），请控制在 25–30 秒（约 70–95 词 / 600 字符以内）"
+        if len(full_text) > spec["max_chars"] + 60:
+            return False, f"短文过长（当前 {len(full_text)} 字符），请控制在 {spec['max_chars']} 字符以内"
         wc = count_english_words(full_text)
-        if wc < 28:
-            return False, f"晚间口语短文过短（仅 {wc} 词），请生成约 68–86 词（25–30 秒）的自然口语段落"
-        est_sec = max(10, int(round(wc / 2.75)))
+        if wc < spec["min_words"]:
+            return False, f"晚间口语短文过短（仅 {wc} 词），{spec['label_zh']} 需约 {spec['word_range']} 词"
+        est_sec = max(15, int(round(wc / 2.4)))
         # P1-03 fix: ONLY keep `used_phrases` that genuinely appear in `full_text` (or whose highlight matches)!
         full_low = full_text.lower()
         cand_phrases = [str(x).strip() for x in (d.get("used_phrases") or []) if str(x).strip()]
@@ -4218,8 +4613,14 @@ Return ONLY this JSON object:
         d.clear()
         d.update(
             {
-                "schema_v": 2,
-                "title_zh": "今晚 30 秒开口短文",
+                "schema_v": 3,
+                "duration_tier": tier,
+                "framework_id": chosen_fw["id"],
+                "framework_name_zh": chosen_fw["name_zh"],
+                "framework_outline_zh": " → ".join(s["step_zh"] for s in sents),
+                "reusable_frames": reusable_frames,
+                "transfer_example_zh": "",
+                "title_zh": f"{chosen_fw['name_zh']} · {spec['label_zh']}",
                 "context_zh": "",
                 "used_phrases": verified_phrases,
                 "sentences": sents,
@@ -4233,13 +4634,15 @@ Return ONLY this JSON object:
     def _validate_preserve(d: dict[str, Any] | None) -> tuple[bool, str]:
         if not d:
             return False, "空对象"
-        t_zh = str(d.get("title_zh") or "今晚 30 秒开口练").strip()[:45]
-        c_zh = str(d.get("context_zh") or "紧贴今天读的文章与对话，把练熟的搭配串成 30 秒大白话，晚上先听再遮字说。").strip()[:140]
+        t_zh = str(d.get("title_zh") or f"{chosen_fw['name_zh']} · {spec['label_zh']}").strip()[:45]
+        c_zh = str(d.get("context_zh") or f"按「{chosen_fw['outline_zh']}」组织表达，遮住原文只看大纲骨架复述。").strip()[:140]
+        tr_zh = str(d.get("transfer_example_zh") or "同样适合聊：投资估值判断、工作取舍或日常消费选择").strip()[:120]
         ok, err = _validate(d)
         if not ok:
             return False, err
         d["title_zh"] = t_zh
         d["context_zh"] = c_zh
+        d["transfer_example_zh"] = tr_zh
         return True, ""
 
     return _call_json_task(prompt, sys_inst, settings, _validate_preserve)

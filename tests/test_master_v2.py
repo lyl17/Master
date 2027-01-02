@@ -3321,7 +3321,7 @@ class MasterV2TestSuite(unittest.TestCase):
             r_ev = self.client.post(f"/api/topics/{uid}/practice/evening-script", json={})
         self.assertEqual(r_ev.status_code, 200, r_ev.text)
         es = r_ev.json()["evening_script"]
-        self.assertEqual(es["schema_v"], 2)
+        self.assertGreaterEqual(es["schema_v"], 3)
         self.assertEqual(len(es["sentences"]), 5)
         self.assertGreater(len(es["full_text"]), 300)
         self.assertLessEqual(len(es["full_text"]), 600)
@@ -4202,6 +4202,272 @@ class MasterV2TestSuite(unittest.TestCase):
         )
         self.assertEqual(r_stale_pk.status_code, 409)
         self.assertEqual(r_stale_pk.json()["detail"]["code"], "STALE_PRACTICE_PACK")
+
+        # 3) Always-on Help Me live chat co-pilot prefers OpenAI when configured, supports mixed drafts,
+        #    and surfaces surgical `inline_fix` ONLY when wrong_span actually exists in the user's draft!
+        storage.save_settings({"openai_api_key": "sk-test-key", "openai_model": "gpt-6.2-sol", "llm_provider": "gemini"})
+        seen_providers: list[str] = []
+        assist_llm = {
+            "ok": True,
+            "provider": "openai",
+            "model": "gpt-6.2-sol",
+            "text": json.dumps({
+                "mode": "mixed_rescue",
+                "quick_tip_zh": "表达「挑剔地选朋友」地道说法是 be picky about choosing friends。",
+                "inline_fix": {
+                    "wrong_span": "we 挑剔选朋友",
+                    "fixed_span": "we are picky about choosing friends",
+                    "reason_zh": "直接把中文片段换成地道搭配",
+                },
+                "phrases": [
+                    {"en": "be picky about choosing friends", "zh": "在交朋友上挑剔", "how_zh": "接在 we are 后面"},
+                    {"en": "save emotional energy", "zh": "节省情绪精力", "how_zh": "动词短语"},
+                ],
+                "natural_sentence": "What happens if we are picky about choosing friends to save emotional energy?",
+                "natural_zh": "如果我们在交朋友上挑剔一点来节省情绪精力会怎样？",
+                "alt_angles": [{"label_zh": "反问对方", "en": "Where do you draw the line?"}],
+            }),
+        }
+        def _cap_assist(prompt: str, settings: dict, **kwargs):
+            seen_providers.append(str(settings.get("llm_provider")))
+            return assist_llm
+
+        with mock.patch("backend.plugins.llm_client.generate_text", side_effect=_cap_assist):
+            r_hlp = self.client.post(
+                f"/api/topics/{duid}/chat-assist",
+                json={"draft": "What happens if we 挑剔选朋友"},
+            )
+        self.assertEqual(r_hlp.status_code, 200, r_hlp.text)
+        self.assertEqual(seen_providers, ["openai"])
+        hlp = r_hlp.json()["assist"]
+        self.assertEqual(hlp["mode"], "mixed_rescue")
+        self.assertEqual(len(hlp["phrases"]), 2)
+        self.assertIn("picky about choosing friends", hlp["natural_sentence"])
+        self.assertIsNotNone(hlp.get("inline_fix"))
+        self.assertEqual(hlp["inline_fix"]["wrong_span"], "we 挑剔选朋友")
+        self.assertEqual(hlp["inline_fix"]["fixed_span"], "we are picky about choosing friends")
+
+        # Fabricated wrong_span NOT present in draft MUST be rejected (inline_fix -> None)
+        hallucinated_llm = {
+            "ok": True,
+            "provider": "openai",
+            "model": "gpt-6.2-sol",
+            "text": json.dumps({
+                "mode": "polish_draft",
+                "quick_tip_zh": "这句已经很自然。",
+                "inline_fix": {
+                    "wrong_span": "nonexistent typo span",
+                    "fixed_span": "fixed span",
+                    "reason_zh": "幻觉片段",
+                },
+                "phrases": [{"en": "in the long run", "zh": "从长期看", "how_zh": "放句首或句尾"}],
+                "natural_sentence": "In the long run, high switching costs protect margins.",
+                "natural_zh": "从长期看，高切换成本能保护利润率。",
+                "alt_angles": [],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=hallucinated_llm):
+            r_hlp2 = self.client.post(
+                f"/api/topics/{duid}/chat-assist",
+                json={"draft": "High switching costs protect margins."},
+            )
+        self.assertEqual(r_hlp2.status_code, 200, r_hlp2.text)
+        self.assertIsNone(r_hlp2.json()["assist"].get("inline_fix"))
+
+        # 4) Tab assist rescues flow into POST /turns AND surface as verified `from_tab_assist` targets in 3A/3B
+        #    even when the learner's final sent sentence is 100% spotless English!
+        u_now = topics_db.get_unit(duid)
+        last_q_id = [t for t in u_now["snapshot"]["chat"]["turns"] if t.get("role") == "coach"][-1]["id"]
+        r_turn_rescue = self.client.post(
+            f"/api/topics/{duid}/turns",
+            json={
+                "question_id": last_q_id,
+                "text": "I'm used to seeing the same restaurant owner every week, so I'm just a regular.",
+                "assist_rescues": [
+                    {
+                        "kind": "inline_fix",
+                        "before": "used to see",
+                        "after": "used to seeing",
+                        "reason_zh": "习惯做某事用 be used to + doing",
+                    },
+                    {
+                        "kind": "phrase_rescue",
+                        "before": "",
+                        "after": "just a regular",
+                        "reason_zh": "只是个常客",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(r_turn_rescue.status_code, 200, r_turn_rescue.text)
+        saved_turn = r_turn_rescue.json()["turn"]
+        self.assertEqual(len(saved_turn.get("assist_rescues") or []), 2)
+
+        prac_prompts: list[str] = []
+        prac_llm = {
+            "ok": True,
+            "provider": "openai",
+            "model": "gpt-6.2-sol",
+            "text": json.dumps({
+                "targets": [
+                    {
+                        "id": "t_1",
+                        "turn_id": saved_turn["id"],
+                        "from_tab_assist": True,
+                        "wrong_example": "used to see",
+                        "correct_form": "be used to + -ing",
+                        "category": "pattern",
+                        "rule_zh": "习惯做某事用 be used to doing。",
+                        "source_quote": saved_turn["raw"],
+                        "source_fix": saved_turn["raw"],
+                    },
+                    {
+                        "id": "t_2",
+                        "turn_id": saved_turn["id"],
+                        "from_tab_assist": True,
+                        "wrong_example": "",
+                        "correct_form": "just a regular",
+                        "category": "collocation",
+                        "rule_zh": "常客、老主顾直接说 a regular。",
+                        "source_quote": saved_turn["raw"],
+                        "source_fix": saved_turn["raw"],
+                    },
+                ],
+                "stage1_items": [
+                    {
+                        "target_id": "t_1",
+                        "kind": "fill",
+                        "scene_zh": "我习惯每天早上喝咖啡。",
+                        "prompt_en": "I'm ______ coffee every morning.",
+                        "wrong_word": "",
+                        "hint_zh": "be used to 后面接动词 -ing",
+                        "answer": "used to drinking",
+                        "acceptable_answers": ["used to drinking"],
+                        "full_sentence": "I'm used to drinking coffee every morning.",
+                        "explanation_zh": "习惯做某事用 be used to + doing。",
+                    },
+                    {
+                        "target_id": "t_2",
+                        "kind": "fill",
+                        "scene_zh": "我只是这家店的常客。",
+                        "prompt_en": "I'm ______ at this cafe.",
+                        "wrong_word": "",
+                        "hint_zh": "常客",
+                        "answer": "just a regular",
+                        "acceptable_answers": ["just a regular", "a regular"],
+                        "full_sentence": "I'm just a regular at this cafe.",
+                        "explanation_zh": "a regular 表示常客。",
+                    },
+                ],
+                "stage2_items": [
+                    {
+                        "target_id": "t_1",
+                        "target_phrase": "be used to + -ing",
+                        "scene_zh": "我习惯早起上班。",
+                        "helper_words": [],
+                        "model_example": "I'm used to waking up early for work.",
+                    },
+                    {
+                        "target_id": "t_2",
+                        "target_phrase": "just a regular",
+                        "scene_zh": "我只是那家餐厅的常客。",
+                        "helper_words": [],
+                        "model_example": "I'm just a regular at that restaurant.",
+                    },
+                ],
+            }),
+        }
+        def _cap_prac(prompt: str, *args, **kwargs):
+            prac_prompts.append(prompt)
+            return prac_llm
+
+        with mock.patch("backend.plugins.llm_client.generate_text", side_effect=_cap_prac):
+            r_prac = self.client.post(f"/api/topics/{duid}/practice/start", json={"force": True, "reset": True})
+        self.assertEqual(r_prac.status_code, 200, r_prac.text)
+        self.assertTrue(any("<tab_assist_rescues>" in p and "used to seeing" in p for p in prac_prompts))
+        ptargets = r_prac.json()["practice"]["targets"]
+        self.assertEqual(len(ptargets), 2)
+        self.assertTrue(all(t.get("from_tab_assist") for t in ptargets))
+        self.assertTrue(all(t.get("verified_mistake") for t in ptargets))
+        self.assertEqual(ptargets[0]["source_turn_id"], saved_turn["id"])
+
+        # 5) Progressive transferable Evening Blueprint: 30s -> 45s rotates away from previous framework_id!
+        ev_bp_30 = {
+            "ok": True,
+            "provider": "openai",
+            "model": "gpt-6.2-sol",
+            "text": json.dumps({
+                "title_zh": "熟面孔的边界感",
+                "context_zh": "用 4 步可迁移大纲组织观点。",
+                "transfer_example_zh": "同样适合聊：投资估值、换工作或职场边界。",
+                "used_phrases": ["To be honest", "used to seeing", "just a regular"],
+                "sentences": [
+                    {"step_zh": "亮立场", "frame_en": "To be honest, I don't think ...", "en": "To be honest, I don't think seeing someone often makes them a close friend.", "zh": "坦白说常见面不等于真朋友", "highlight": "To be honest"},
+                    {"step_zh": "举例子", "frame_en": "For example, I'm used to ...", "en": "For example, I'm used to seeing the same restaurant owner every week as just a regular.", "zh": "比如习惯每周见餐馆老板", "highlight": "used to seeing"},
+                    {"step_zh": "转折补充", "frame_en": "That said, ...", "en": "That said, I'd still miss his familiar face if the shop closed.", "zh": "话虽如此关门了还是会想念", "highlight": "That said"},
+                    {"step_zh": "收束落点", "frame_en": "At the end of the day, ...", "en": "At the end of the day, as long as both sides feel comfortable, that boundary works fine.", "zh": "说到底双方舒服就够了", "highlight": "At the end of the day"},
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ev_bp_30):
+            r_ev1 = self.client.post(f"/api/topics/{duid}/practice/evening-script", json={"force": True, "duration_tier": "30s"})
+        self.assertEqual(r_ev1.status_code, 200, r_ev1.text)
+        ev1 = r_ev1.json()["evening_script"]
+        self.assertEqual(ev1["duration_tier"], "30s")
+        self.assertTrue(ev1.get("framework_id"))
+        self.assertGreaterEqual(len(ev1.get("reusable_frames") or []), 3)
+
+        ev_bp_45 = {
+            "ok": True,
+            "provider": "openai",
+            "model": "gpt-6.2-sol",
+            "text": json.dumps({
+                "title_zh": "进阶 45 秒分析框架",
+                "context_zh": "多加一层原因与顾虑，练习更饱满的 45 秒表达。",
+                "transfer_example_zh": "同样适合聊：科技股估值、AI 资本开支或新产品评估。",
+                "used_phrases": ["On the one hand", "The downside is that", "used to seeing"],
+                "sentences": [
+                    {"step_zh": "点出两难", "frame_en": "On the one hand, ...", "en": "On the one hand, modern city life gives us plenty of privacy and freedom to choose our circle.", "zh": "一方面现代生活给了隐私和自由", "highlight": "On the one hand"},
+                    {"step_zh": "一边好处", "frame_en": "What I like about it is ...", "en": "What I like about it is that I can just be a regular at a local diner without awkward small talk.", "zh": "我喜欢当常客不用尴尬寒暄", "highlight": "What I like about it is"},
+                    {"step_zh": "日常表现", "frame_en": "Usually, I'm used to ...", "en": "Usually, I'm used to seeing the same faces every week and simply nodding hello on my way out.", "zh": "平时习惯每周见熟面孔点点头", "highlight": "used to seeing"},
+                    {"step_zh": "隐藏代价", "frame_en": "The downside is that ...", "en": "The downside is that when everyone keeps a polite wall up, it gets much harder to build deeper ties.", "zh": "代价是很难建立深层关系", "highlight": "The downside is that"},
+                    {"step_zh": "个人取舍", "frame_en": "Personally, I'd rather ...", "en": "Personally, I'd rather keep a few real friends and stay politely distant with everyone else.", "zh": "个人宁可留几个真朋友", "highlight": "Personally, I'd rather"},
+                ],
+            }),
+        }
+        with mock.patch("backend.plugins.llm_client.generate_text", return_value=ev_bp_45):
+            r_ev2 = self.client.post(f"/api/topics/{duid}/practice/evening-script", json={"force": True, "duration_tier": "45s"})
+        self.assertEqual(r_ev2.status_code, 200, r_ev2.text)
+        ev2 = r_ev2.json()["evening_script"]
+        self.assertEqual(ev2["duration_tier"], "45s")
+        self.assertNotEqual(ev2["framework_id"], ev1["framework_id"])
+
+        # 6) Explicit provider='gemini_tts' routes evening speech directly to Gemini 3.8 TTS (Schedar)
+        gem_wav = storage.AUDIO_DIR / "tts_gem_test.wav"
+        gem_wav.parent.mkdir(parents=True, exist_ok=True)
+        gem_wav.write_bytes(_make_wav_bytes(1.6))
+        mock_gem_tts = {
+            "ok": True,
+            "provider": "gemini_tts",
+            "model_id": "gemini-3.8-flash-lite-tts",
+            "voice": "Schedar",
+            "filename": gem_wav.name,
+            "path": str(gem_wav),
+            "duration_sec": 1.6,
+            "rate": 1.0,
+            "cached": False,
+            "word_timings": [],
+        }
+        with mock.patch("backend.plugins.gemini_tts.synthesize_speech", return_value=mock_gem_tts) as m_gtts:
+            r_gsp = self.client.post(
+                f"/api/topics/{duid}/speech",
+                json={"source_id": "evening_full", "variant": "evening_script", "provider": "gemini_tts"},
+            )
+        self.assertEqual(r_gsp.status_code, 200, r_gsp.text)
+        m_gtts.assert_called_once()
+        gsp = r_gsp.json()
+        self.assertEqual(gsp["provider"], "gemini_tts")
+        self.assertEqual(gsp["voice"], "Schedar")
 
 
 if __name__ == "__main__":

@@ -68,7 +68,9 @@ export interface TopicCapabilities {
   asr_ready: boolean;
   azure_ready: boolean;
   elevenlabs_ready?: boolean;
+  gemini_tts_ready?: boolean;
   tts_provider?: string;
+  gemini_tts_voice?: string;
   default_voice: string;
   coach_auto_play: boolean;
   external_consent?: {
@@ -437,11 +439,34 @@ export interface TurnScaffoldWord {
   from_article?: boolean;
 }
 
+export interface TurnScaffoldIdea {
+  angle_zh: string;
+  keywords: string[];
+  starter_en: string;
+}
+
 export interface TurnScaffold {
   schema_v?: number;
   combo_tip_zh?: string;
   chunks: TurnScaffoldChunk[];
   words: TurnScaffoldWord[];
+  ideas?: TurnScaffoldIdea[];
+}
+
+export interface ChatAssistInlineFix {
+  wrong_span: string;
+  fixed_span: string;
+  reason_zh?: string;
+}
+
+export interface ChatAssistResult {
+  mode: "starter" | "mixed_rescue" | "continue";
+  quick_tip_zh: string;
+  inline_fix?: ChatAssistInlineFix | null;
+  phrases: { en: string; zh: string; how_zh?: string }[];
+  natural_sentence: string;
+  natural_zh: string;
+  alt_angles: { label_zh: string; en: string }[];
 }
 
 export interface TurnMicroPolish {
@@ -449,6 +474,28 @@ export interface TurnMicroPolish {
   minimal_fix: string;
   note_zh: string;
   diff?: WordDiffOp[];
+}
+
+export interface TurnDeepExplainUpgrade {
+  tier: string;
+  label_zh: string;
+  en: string;
+  zh: string;
+  when_zh?: string;
+}
+
+export interface TurnDeepExplainContrast {
+  wrong_or_confused: string;
+  right_or_target: string;
+  diff_zh: string;
+}
+
+export interface TurnDeepExplain {
+  native_mindset_zh: string;
+  key_rule_zh?: string;
+  upgrades: TurnDeepExplainUpgrade[];
+  contrast_pairs?: TurnDeepExplainContrast[];
+  model?: string;
 }
 
 export interface ChatTurn {
@@ -478,6 +525,7 @@ export interface ChatTurn {
   used_vocab_words?: { id: string; word: string; zh: string }[];
   scaffold?: TurnScaffold;
   micro_polish?: TurnMicroPolish;
+  deep_explain?: TurnDeepExplain;
   asr_disputed?: boolean;
   excluded?: boolean;
   created_at?: string;
@@ -729,6 +777,13 @@ export interface SettlementHit {
   };
 }
 
+export interface AssistRescueItem {
+  kind: "inline_fix" | "phrase_rescue";
+  before?: string;
+  after: string;
+  reason_zh?: string;
+}
+
 export interface PracticeTarget {
   id: string;
   wrong_example: string;
@@ -737,6 +792,7 @@ export interface PracticeTarget {
   rule_zh: string;
   source_quote: string;
   source_fix: string;
+  from_tab_assist?: boolean;
 }
 
 export interface PracticeStage1Feedback {
@@ -802,13 +858,23 @@ export interface SpeechWordTiming {
 
 export interface EveningScriptSentence {
   id: string;
+  step_zh?: string;
+  frame_en?: string;
   en: string;
   zh: string;
   highlight?: string;
 }
 
+export type EveningDurationTier = "30s" | "45s" | "60s";
+
 export interface EveningSpeakingScript {
   schema_v?: number;
+  duration_tier?: EveningDurationTier;
+  framework_id?: string;
+  framework_name_zh?: string;
+  framework_outline_zh?: string;
+  reusable_frames?: string[];
+  transfer_example_zh?: string;
   title_zh: string;
   context_zh: string;
   used_phrases: string[];

@@ -2,6 +2,7 @@ import type { Material } from "../types";
 import type {
   AudioDraft,
   DailyCatalogOpening,
+  ChatAssistResult,
   DailyCuratedArticle,
   DailyPicksResponse,
   DayPackVocabItem,
@@ -30,6 +31,7 @@ import type {
   TopicUnit,
   TransferAttempt,
   TransferItem,
+  TurnDeepExplain,
   TurnMicroPolish,
   TurnScaffold,
   WeaknessPatternItem,
@@ -458,6 +460,12 @@ export const topicsApi = {
       help_requested?: boolean;
       scaffold_visible?: boolean;
       revealed_block_ids?: string[];
+      assist_rescues?: {
+        kind: "inline_fix" | "phrase_rescue";
+        before?: string;
+        after: string;
+        reason_zh?: string;
+      }[];
     },
     ifMatch?: number | null,
     idempotencyKey = newIdempotencyKey()
@@ -493,6 +501,16 @@ export const topicsApi = {
       { method: "POST" }
     ),
 
+  assistChat: (unitId: string, body: { draft: string; question_id?: string | null }) =>
+    topicReq<{ ok: boolean; provider: string; model: string; assist: ChatAssistResult }>(
+      `/api/topics/${encodeURIComponent(unitId)}/chat-assist`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...body, timezone: getLocalTimezone() }),
+      }
+    ),
+
   startPractice: (unitId: string, force = false, reset = false) =>
     topicReq<{ ok: boolean; cached: boolean; practice: TargetedPracticeData; unit: TopicUnit }>(
       `/api/topics/${encodeURIComponent(unitId)}/practice/start`,
@@ -501,6 +519,12 @@ export const topicsApi = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ force, reset, timezone: getLocalTimezone() }),
       }
+    ),
+
+  deepExplainTurn: (unitId: string, turnId: string) =>
+    topicReq<{ ok: boolean; cached?: boolean; deep_explain: TurnDeepExplain; unit: TopicUnit }>(
+      `/api/topics/${encodeURIComponent(unitId)}/turns/${encodeURIComponent(turnId)}/deep-explain`,
+      { method: "POST" }
     ),
 
   generateMorePractice: (
@@ -544,7 +568,13 @@ export const topicsApi = {
       body: JSON.stringify({ ...body, timezone: getLocalTimezone() }),
     }),
 
-  generateEveningScript: (unitId: string, force = false, packId?: string) =>
+  generateEveningScript: (
+    unitId: string,
+    force = false,
+    packId?: string,
+    durationTier: "30s" | "45s" | "60s" = "30s",
+    frameworkId?: string
+  ) =>
     topicReq<{
       ok: boolean;
       cached: boolean;
@@ -554,7 +584,13 @@ export const topicsApi = {
     }>(`/api/topics/${encodeURIComponent(unitId)}/practice/evening-script`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ force, ...(packId ? { pack_id: packId } : {}), timezone: getLocalTimezone() }),
+      body: JSON.stringify({
+        force,
+        duration_tier: durationTier,
+        ...(frameworkId ? { framework_id: frameworkId } : {}),
+        ...(packId ? { pack_id: packId } : {}),
+        timezone: getLocalTimezone(),
+      }),
     }),
 
   setCustomEveningScript: (
@@ -637,6 +673,7 @@ export const topicsApi = {
       source_id: string;
       variant: DrillVariant | "sentence" | "coach" | "day_demo";
       voice?: string;
+      provider?: "auto" | "gemini_tts" | "elevenlabs" | "azure";
       rate?: number;
       confirmed?: boolean;
     }
@@ -660,7 +697,14 @@ export const topicsApi = {
 
   createDrill: (
     unitId: string,
-    body: { source_id: string; variant: DrillVariant; voice?: string; rate?: number; confirmed?: boolean },
+    body: {
+      source_id: string;
+      variant: DrillVariant;
+      voice?: string;
+      provider?: "auto" | "gemini_tts" | "elevenlabs" | "azure";
+      rate?: number;
+      confirmed?: boolean;
+    },
     ifMatch?: number | null,
     idempotencyKey = newIdempotencyKey()
   ) =>

@@ -57,6 +57,14 @@ interface StudyGuideCardProps {
   onPlayGroup: (g: GuideGroup) => void;
   onEchoGroup: (g: GuideGroup) => void;
   onPlayRange?: (startSec: number, endSec: number, key: string) => void;
+  loopPlaying?: boolean;
+  loopPhase?: "playing" | "echo_wait" | null;
+  onStartLoop?: (
+    ranges: { startSec: number; endSec: number }[],
+    opts: { rate: number; pauseMode: "none" | "1s" | "echo" }
+  ) => void;
+  onStopLoop?: () => void;
+  onUpdateLoopOpts?: (opts: { rate: number; pauseMode: "none" | "1s" | "echo" }) => void;
 }
 
 function normWord(w: string): string {
@@ -205,6 +213,11 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
   onPlayGroup,
   onEchoGroup,
   onPlayRange,
+  loopPlaying = false,
+  loopPhase = null,
+  onStartLoop,
+  onStopLoop,
+  onUpdateLoopOpts,
 }) => {
   const [hoveredGroupIdx, setHoveredGroupIdx] = useState<number | null>(null);
   const [showGroupNotes, setShowGroupNotes] = useState<boolean>(false);
@@ -247,9 +260,16 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
     };
   }, [settingsDrawerOpen]);
 
+  // Multi-select thought-group segment loop state
+  const [multiSelectMode, setMultiSelectMode] = useState<boolean>(false);
+  const [selectedGroupIds, setSelectedGroupIds] = useState<number[]>([]);
+  const [loopPauseMode, setLoopPauseMode] = useState<"none" | "1s" | "echo">("none");
+  const [loopRate, setLoopRate] = useState<0.85 | 1.0>(1.0);
+
   // Sentence / thought-group range drill state
   const [drillEndGroupIdx, setDrillEndGroupIdx] = useState<number | null>(null);
   const [drillOpen, setDrillOpen] = useState<boolean>(false);
+  const [pendingDrillFile, setPendingDrillFile] = useState<File | null>(null);
   const [drillComparing, setDrillComparing] = useState<boolean>(false);
   const [drillResult, setDrillResult] = useState<DrillCompareResponse | null>(null);
   const [drillError, setDrillError] = useState<string | null>(null);
@@ -262,7 +282,10 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
   const drillAudioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
+    setMultiSelectMode(false);
+    setSelectedGroupIds([]);
     setDrillEndGroupIdx(null);
+    setPendingDrillFile(null);
     setDrillResult(null);
     setDrillError(null);
     setDrillCoachDemo(null);
@@ -270,7 +293,17 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
     setDrillCoachPlaying(false);
     setDrillSiyuanMsg(null);
     setDrillOpen(false);
+    onStopLoop?.();
   }, [materialId]);
+
+  useEffect(() => {
+    if (!multiSelectMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMultiSelectMode(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [multiSelectMode]);
 
   useEffect(() => {
     return () => {
@@ -358,9 +391,88 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
   }
 
   const activeGroup = activeGroupIdx !== null ? guide.groups[activeGroupIdx] ?? null : null;
-  const drillLo = activeGroupIdx !== null ? activeGroupIdx : null;
+
+  // Normalized sorted unique selected group indices (falls back to single active group when not multi-selecting)
+  const effectiveSelectedIds: number[] =
+    selectedGroupIds.length > 0
+      ? selectedGroupIds.filter((i) => i >= 0 && i < guide.groups.length)
+      : activeGroupIdx !== null && activeGroupIdx >= 0 && activeGroupIdx < guide.groups.length
+      ? [activeGroupIdx]
+      : [];
+  const selectedIdSet = new Set<number>(effectiveSelectedIds);
+
+  // Merge adjacent selected thought groups into seamless continuous slices; keep non-contiguous groups in order
+  const mergedLoopSlices: { lo: number; hi: number; startSec: number; endSec: number }[] = [];
+  for (const idx of effectiveSelectedIds) {
+    const grp = guide.groups[idx];
+    if (!grp) continue;
+    const prev = mergedLoopSlices[mergedLoopSlices.length - 1];
+    if (prev && idx === prev.hi + 1) {
+      prev.hi = idx;
+      prev.endSec = grp.end_sec + 0.12;
+    } else {
+      mergedLoopSlices.push({
+        lo: idx,
+        hi: idx,
+        startSec: Math.max(0, grp.start_sec - 0.08),
+        endSec: grp.end_sec + 0.12,
+      });
+    }
+  }
+  const isContiguousSelection = mergedLoopSlices.length === 1;
+  const selectionLabel = mergedLoopSlices
+    .map((sl) =>
+      sl.lo === sl.hi
+        ? `#${String(sl.lo + 1).padStart(2, "0")}`
+        : `#${String(sl.lo + 1).padStart(2, "0")}–#${String(sl.hi + 1).padStart(2, "0")}`
+    )
+    .join(", ");
+  const selectionDurationSec = mergedLoopSlices.reduce(
+    (acc, sl) => acc + Math.max(0.2, sl.endSec - sl.startSec),
+    0
+  );
+
+  const handleToggleLoop = () => {
+    if (loopPlaying) {
+      onStopLoop?.();
+      return;
+    }
+    if (!guide.has_timing || mergedLoopSlices.length === 0 || !onStartLoop) return;
+    onStartLoop(
+      mergedLoopSlices.map((sl) => ({ startSec: sl.startSec, endSec: sl.endSec })),
+      { rate: loopRate, pauseMode: loopPauseMode }
+    );
+  };
+
+  const handleChangeLoopPause = (nextMode: "none" | "1s" | "echo") => {
+    setLoopPauseMode(nextMode);
+    onUpdateLoopOpts?.({ rate: loopRate, pauseMode: nextMode });
+  };
+
+  const handleChangeLoopRate = (nextRate: 0.85 | 1.0) => {
+    setLoopRate(nextRate);
+    onUpdateLoopOpts?.({ rate: nextRate, pauseMode: loopPauseMode });
+  };
+
+  const handleClearSelection = () => {
+    onStopLoop?.();
+    setSelectedGroupIds([]);
+    setMultiSelectMode(false);
+    setDrillEndGroupIdx(null);
+    setActiveGroupIdx(null);
+    setDrillOpen(false);
+  };
+
+  const drillLo =
+    isContiguousSelection && mergedLoopSlices.length === 1
+      ? mergedLoopSlices[0].lo
+      : activeGroupIdx !== null
+      ? activeGroupIdx
+      : null;
   const drillHi =
-    drillLo !== null
+    isContiguousSelection && mergedLoopSlices.length === 1
+      ? mergedLoopSlices[0].hi
+      : drillLo !== null
       ? Math.max(drillLo, Math.min(guide.groups.length - 1, drillEndGroupIdx ?? drillLo))
       : null;
   const drillGroups =
@@ -382,6 +494,7 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
       form.append("audio", file);
       const res = await api.drillCompare(materialId, form);
       setDrillResult(res);
+      setPendingDrillFile(null);
     } catch (err) {
       setDrillError(err instanceof Error ? err.message : "句段对比失败");
     } finally {
@@ -400,37 +513,141 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
 
   return (
     <div className="space-y-3">
-      {/* Top Toolbar: always visible above the sheet, holds active group replay/echo! */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 text-xs">
+      {/* Top Toolbar: always visible above the sheet, switches smoothly to Segment Loop Bar when multi-selecting! */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5e8ee] pb-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-slate-600">
-            {sourceLabel} · {guide.groups.length} 意群
-          </span>
-          {activeGroup && guide.has_timing ? (
+          {!(multiSelectMode || effectiveSelectedIds.length > 1 || loopPlaying) && (
+            <span className="text-xs font-medium text-slate-600">
+              {sourceLabel} · {guide.groups.length} 意群
+            </span>
+          )}
+
+          {guide.has_timing && (multiSelectMode || effectiveSelectedIds.length > 1 || loopPlaying) ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {effectiveSelectedIds.length > 0 ? (
+                <>
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-[#eaf2ff] px-2.5 py-1 font-mono text-[11.5px] font-semibold text-[#174eb0]">
+                    已选 {selectionLabel}
+                    <span className="font-sans font-normal text-[#174eb0]/80">
+                      · {effectiveSelectedIds.length} 意群 ({selectionDurationSec.toFixed(1)}s)
+                    </span>
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleLoop}
+                    className={
+                      loopPlaying
+                        ? "inline-flex min-h-[30px] items-center gap-1.5 rounded-lg bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-700"
+                        : "btn-primary !min-h-[30px] !px-3 !text-xs"
+                    }
+                  >
+                    {loopPlaying ? <Square className="h-3 w-3 fill-current" /> : <Repeat className="h-3.5 w-3.5" />}
+                    {loopPlaying ? (loopPhase === "echo_wait" ? "跟读留白中 · 停止" : "停止循环") : "循环播放"}
+                  </button>
+
+                  <div className="inline-flex items-center gap-0.5 rounded-lg bg-[#f1f4f8] p-0.5 text-[11px]">
+                    <span className="px-1.5 text-slate-500">停顿</span>
+                    {(
+                      [
+                        { id: "none", label: "无" },
+                        { id: "1s", label: "1s" },
+                        { id: "echo", label: "跟读留白" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleChangeLoopPause(opt.id)}
+                        className={`rounded-md px-2 py-1 font-medium transition ${
+                          loopPauseMode === opt.id
+                            ? "bg-white text-[#174eb0] shadow-xs font-semibold"
+                            : "text-slate-600 hover:text-[#142037]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="inline-flex items-center gap-0.5 rounded-lg bg-[#f1f4f8] p-0.5 font-mono text-[11px]">
+                    {([0.85, 1.0] as const).map((sp) => (
+                      <button
+                        key={sp}
+                        type="button"
+                        onClick={() => handleChangeLoopRate(sp)}
+                        className={`rounded-md px-2 py-1 font-medium transition ${
+                          loopRate === sp
+                            ? "bg-white text-[#174eb0] shadow-xs font-semibold"
+                            : "text-slate-600 hover:text-[#142037]"
+                        }`}
+                      >
+                        {sp === 1.0 ? "1.0x" : "0.85x"}
+                      </button>
+                    ))}
+                  </div>
+
+                  {materialId && isContiguousSelection && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onStopLoop?.();
+                        setDrillOpen((v) => !v);
+                        setDrillError(null);
+                      }}
+                      className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition ${
+                        drillOpen
+                          ? "bg-rose-600 text-white"
+                          : "bg-rose-50 text-rose-700 ring-1 ring-rose-200 hover:bg-rose-100"
+                      }`}
+                    >
+                      <Mic className="h-3 w-3" />
+                      {drillOpen ? "收起精练" : "练这段"}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleClearSelection}
+                    className="btn-tertiary !min-h-[28px] !px-2 !text-xs"
+                  >
+                    清空
+                  </button>
+                </>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#eaf2ff] px-2.5 py-1 text-xs font-medium text-[#174eb0]">
+                  <Repeat className="h-3.5 w-3.5" />
+                  多选模式：点击下方意群加入或取消循环片段（相邻意群自动无缝连播）
+                </span>
+              )}
+            </div>
+          ) : activeGroup && guide.has_timing ? (
             <div className="inline-flex flex-wrap items-center gap-1.5 text-xs text-sky-900">
-              <span className="font-mono font-semibold text-sky-700">
-                #{String((drillLo ?? activeGroup.index) + 1).padStart(2, "0")}
-                {drillHi !== null && drillLo !== null && drillHi > drillLo
-                  ? `–#${String(drillHi + 1).padStart(2, "0")}`
-                  : ""}
+              <span className="font-mono font-semibold text-[#174eb0]">
+                #{String(activeGroup.index + 1).padStart(2, "0")}
               </span>
               <span className="font-medium">
                 {activeGroup.intonation.arrow} {activeGroup.tone_label}
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  if (drillGroups.length > 1 && onPlayRange) {
-                    onPlayRange(Math.max(0, drillStartSec - 0.08), drillEndSec + 0.12, "drill-range-play");
-                  } else {
-                    onPlayGroup(activeGroup);
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-1 font-medium text-sky-700 hover:bg-sky-100"
+                onClick={() => onPlayGroup(activeGroup)}
+                className="inline-flex items-center gap-1 rounded-md bg-[#eaf2ff] px-2 py-1 font-medium text-[#174eb0] hover:bg-[#dce9ff]"
               >
                 <Play className="h-2.5 w-2.5" />
                 再听
               </button>
+              {onStartLoop && (
+                <button
+                  type="button"
+                  onClick={handleToggleLoop}
+                  className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-1 font-medium text-slate-700 ring-1 ring-[#d8dfe9] hover:bg-[#f1f4f8] hover:text-[#174eb0]"
+                  title="循环播放这个意群（支持停顿与跟读留白）"
+                >
+                  <Repeat className="h-3 w-3" />
+                  循环
+                </button>
+              )}
               {materialId && (
                 <button
                   type="button"
@@ -451,13 +668,35 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
             </div>
           ) : guide.has_timing ? (
             <span className="hidden text-xs text-slate-500 sm:inline">
-              {dictMode ? "查词模式：单击查词" : "单击听意群 · 双击查词"}
+              {dictMode ? "查词模式：单击查词" : "单击听意群 · Shift+点连选片段 · 双击查词"}
             </span>
           ) : null}
         </div>
 
-        {/* Single clean settings/display drawer trigger */}
+        {/* Clean Multi-Select Toggle + Settings Drawer Trigger */}
         <div ref={settingsDrawerRef} className="relative flex items-center gap-1.5">
+          {guide.has_timing && guide.groups.length > 1 && onStartLoop && (
+            <button
+              type="button"
+              aria-pressed={multiSelectMode}
+              onClick={() => {
+                setMultiSelectMode((prev) => {
+                  const next = !prev;
+                  if (next && selectedGroupIds.length === 0 && activeGroupIdx !== null) {
+                    setSelectedGroupIds([activeGroupIdx]);
+                  }
+                  return next;
+                });
+              }}
+              className={`btn-secondary !min-h-[32px] !px-2.5 !text-xs ${
+                multiSelectMode ? "!border-[#93bbfd] !bg-[#eaf2ff] !text-[#174eb0]" : ""
+              }`}
+              title="开启后可自由点选多个意群组成片段循环播放（Esc 退出）"
+            >
+              <Repeat className="h-3.5 w-3.5" />
+              <span>{multiSelectMode ? "完成多选" : "片段多选"}</span>
+            </button>
+          )}
           {dictMode && (
             <button
               type="button"
@@ -727,12 +966,30 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
             </button>
 
             <AudioRecorder
-              hidePreview
-              onRecorded={(f) => void handleDrillRecorded(f)}
+              onRecorded={(f) => {
+                // Keep recorded take locally so user can preview, clear/re-record, or click 开始评估!
+                setPendingDrillFile(f);
+                setDrillError(null);
+              }}
+              onCleared={() => {
+                setPendingDrillFile(null);
+                setDrillError(null);
+              }}
               disabled={drillComparing}
             />
 
-            {drillResult && !drillComparing && (
+            {pendingDrillFile && !drillComparing && (
+              <button
+                type="button"
+                onClick={() => void handleDrillRecorded(pendingDrillFile)}
+                className="btn-primary !min-h-[34px] !px-3.5 !text-xs"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                开始评估这段
+              </button>
+            )}
+
+            {drillResult && !drillComparing && !pendingDrillFile && (
               <button
                 type="button"
                 onClick={() => playDrillUrl(drillResult.user_audio_url, drillResult.ref_audio_url)}
@@ -1223,9 +1480,16 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
               guide.has_timing &&
               playheadSec >= g.start_sec - 0.05 &&
               playheadSec <= g.end_sec + 0.08;
+            const isSelectedForLoop =
+              (multiSelectMode || selectedGroupIds.length > 1) && selectedIdSet.has(g.index);
             const inDrillRange =
-              drillLo !== null && drillHi !== null && g.index >= drillLo && g.index <= drillHi;
-            const isHighlighted = hoveredGroupIdx === g.index || inDrillRange || isGroupPlaying;
+              !multiSelectMode &&
+              selectedGroupIds.length <= 1 &&
+              drillLo !== null &&
+              drillHi !== null &&
+              g.index >= drillLo &&
+              g.index <= drillHi;
+            const isHighlighted = hoveredGroupIdx === g.index || inDrillRange || isSelectedForLoop || isGroupPlaying;
             const isLongPause = (g.pause_after_ms ?? 0) >= 420;
             const isLastGroup = gPos === guide.groups.length - 1;
             const aiNote = noteByGroup.get(g.index + 1);
@@ -1278,9 +1542,31 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                       onMouseEnter={() => setHoveredGroupIdx(g.index)}
                       onMouseLeave={() => setHoveredGroupIdx(null)}
                       onClick={(e) => {
+                        if (multiSelectMode && !dictMode) {
+                          if (loopPlaying) onStopLoop?.();
+                          setDrillResult(null);
+                          setSelectedGroupIds((prev) => {
+                            const next = prev.includes(g.index)
+                              ? prev.filter((id) => id !== g.index)
+                              : [...prev, g.index].sort((a, b) => a - b);
+                            if (next.length > 0) {
+                              setActiveGroupIdx(next[0]);
+                              setDrillEndGroupIdx(next[next.length - 1]);
+                            } else {
+                              setActiveGroupIdx(null);
+                              setDrillEndGroupIdx(null);
+                            }
+                            return next;
+                          });
+                          return;
+                        }
                         if (e.shiftKey && activeGroupIdx !== null && !dictMode) {
+                          if (loopPlaying) onStopLoop?.();
                           const lo = Math.min(activeGroupIdx, g.index);
                           const hi = Math.max(activeGroupIdx, g.index);
+                          const rangeIds: number[] = [];
+                          for (let k = lo; k <= hi; k++) rangeIds.push(k);
+                          setSelectedGroupIds(rangeIds);
                           setActiveGroupIdx(lo);
                           setDrillEndGroupIdx(hi);
                           setDrillResult(null);
@@ -1293,6 +1579,8 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                           }
                           return;
                         }
+                        if (loopPlaying) onStopLoop?.();
+                        setSelectedGroupIds([g.index]);
                         setActiveGroupIdx(g.index);
                         setDrillEndGroupIdx(g.index);
                         setDrillResult(null);
@@ -1368,7 +1656,9 @@ export const StudyGuideCard: React.FC<StudyGuideCardProps> = ({
                         guide.has_timing ? "cursor-pointer" : ""
                       } ${
                         isWordPlaying
-                          ? "bg-blue-100/90 ring-2 ring-blue-400"
+                          ? "bg-blue-100/95 ring-2 ring-blue-400"
+                          : isSelectedForLoop
+                          ? "bg-[#eaf2ff] border-b-2 border-[#5c94f5]"
                           : inDrillRange || isGroupPlaying
                           ? "bg-blue-50/70"
                           : isHighlighted

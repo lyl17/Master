@@ -3,6 +3,8 @@ import type {
   DrillCompareResponse,
   FullAudioReviewParsed,
   Material,
+  MaterialAudioLesson,
+  MaterialAudioLessonsResponse,
   HabitStatsResponse,
   ImportAssetResponse,
   ImportBookmarksResponse,
@@ -17,11 +19,16 @@ import type {
   RecommendedClipPick,
   SavedImportSource,
   SegmentInfo,
+  SessionVoiceReview,
+  SessionVoiceReviewsResponse,
   StudyGuide,
+  TimeMachineResponse,
   TranscribeResponse,
   TransferChallengeParsed,
   TransferEvalParsed,
   VoiceCoachDemoResponse,
+  VoiceReviewArchiveItem,
+  VoiceReviewProvider,
   WordDictLookupResponse,
 } from "./types";
 
@@ -232,6 +239,49 @@ export const api = {
     req<{ ok: boolean; message: string; doc_id?: string }>(`/api/sessions/${sessionId}/push-siyuan`, {
       method: "POST",
     }),
+  getVoiceReview: (sessionId: number) =>
+    req<SessionVoiceReviewsResponse>(`/api/sessions/${sessionId}/voice-review`),
+  generateVoiceReview: (
+    sessionId: number,
+    options?: { provider?: VoiceReviewProvider | "auto"; voice?: string; force?: boolean }
+  ) =>
+    req<SessionVoiceReview>(`/api/sessions/${sessionId}/voice-review`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: options?.provider ?? "auto",
+        voice: options?.voice,
+        force: options?.force ?? false,
+      }),
+    }),
+  listVoiceReviews: (starredOnly = false, limit = 80) =>
+    req<{ ok: boolean; items: VoiceReviewArchiveItem[] }>(
+      `/api/voice-reviews?starred_only=${starredOnly ? "true" : "false"}&limit=${limit}`
+    ),
+  toggleVoiceReviewStar: (noteId: number, starred: boolean) =>
+    req<{ ok: boolean; item: VoiceReviewArchiveItem }>(`/api/voice-reviews/${noteId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ starred }),
+    }),
+  deleteVoiceReview: (noteId: number) =>
+    req<{ ok: boolean }>(`/api/voice-reviews/${noteId}`, { method: "DELETE" }),
+  getMaterialAudioLesson: (materialId: number) =>
+    req<MaterialAudioLessonsResponse>(`/api/materials/${materialId}/audio-lesson`),
+  generateMaterialAudioLesson: (
+    materialId: number,
+    options?: { provider?: VoiceReviewProvider | "auto"; voice?: string; force?: boolean }
+  ) =>
+    req<MaterialAudioLesson>(`/api/materials/${materialId}/audio-lesson`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: options?.provider ?? "auto",
+        voice: options?.voice,
+        force: options?.force ?? false,
+      }),
+    }),
+  getTimeMachine: () => req<TimeMachineResponse>("/api/progress/time-machine"),
   fullAudioReview: (sessionId: number) =>
     req<{ ok: boolean; model?: string; raw_text: string; parsed: FullAudioReviewParsed | null }>(
       `/api/sessions/${sessionId}/full-audio-review`,
@@ -328,7 +378,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ values }),
     }),
-  testConnection: (provider: "gemini" | "openai" | "azure" | "elevenlabs" | "groq" | "siyuan" | "search" | "tts_sentence") =>
+  testConnection: (provider: "gemini" | "openai" | "azure" | "gemini_tts" | "elevenlabs" | "groq" | "siyuan" | "search" | "tts_sentence") =>
     req<{
       ok: boolean;
       message: string;

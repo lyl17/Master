@@ -18,6 +18,7 @@ from backend.topics.schemas import (
     CreateTransferRequest,
     CreateTurnRequest,
     CustomEveningScriptRequest,
+    ChatAssistRequest,
     DayPackRequest,
     DiscoverRequest,
     DismissEventRequest,
@@ -307,9 +308,19 @@ def api_generate_turn_scaffold(unit_id: str, body: ScaffoldRequest) -> dict[str,
     return service.generate_unit_turn_scaffold(unit_id, body)
 
 
+@router.post("/api/topics/{unit_id}/turns/{turn_id}/deep-explain")
+def api_deep_explain_turn(unit_id: str, turn_id: str) -> dict[str, Any]:
+    return service.explain_chat_turn_deep(unit_id, turn_id)
+
+
 @router.post("/api/topics/{unit_id}/turns/{turn_id}/polish")
 def api_polish_turn(unit_id: str, turn_id: str) -> dict[str, Any]:
     return service.polish_unit_turn(unit_id, turn_id)
+
+
+@router.post("/api/topics/{unit_id}/chat-assist")
+def api_chat_assist(unit_id: str, body: ChatAssistRequest) -> dict[str, Any]:
+    return service.assist_chat_input(unit_id, body)
 
 
 @router.post("/api/topics/{unit_id}/practice/start")

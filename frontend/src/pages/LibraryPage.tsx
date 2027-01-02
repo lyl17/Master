@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { Trash2, Clock, FolderOpen, AlertCircle, Play, Scissors, RefreshCw, Loader2, Check, Pencil, Sparkles, Archive, VolumeX, Search } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Trash2, Clock, FolderOpen, AlertCircle, Play, Pause, Scissors, RefreshCw, Loader2, Check, Pencil, Sparkles, Archive, VolumeX, Search, Headphones, Star, ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "../api";
 import { topicsApi } from "../api/topics";
 import { MiniCropWaveform } from "../components/MiniCropWaveform";
@@ -7,10 +7,11 @@ import { ExpressionBankView } from "../components/topic/ExpressionBankView";
 import { SpokenBlocksMasteryView } from "../components/topic/SpokenBlocksMasteryView";
 import { VocabNotebookView } from "../components/topic/VocabNotebookView";
 import { WeeklyReportView } from "../components/topic/WeeklyReportView";
-import type { HabitStatsResponse, Material, MistakeStat, PracticeSession, SegmentInfo } from "../types";
+import { TimeMachineCard } from "../components/TimeMachineCard";
+import type { HabitStatsResponse, Material, MistakeStat, PracticeSession, SegmentInfo, VoiceReviewArchiveItem } from "../types";
 import type { TopicSkill, TopicStage, TopicSummaryItem } from "../types/topics";
 
-export type LibrarySection = "topics" | "vocab" | "blocks" | "expressions" | "weekly" | "materials" | "history" | "habits";
+export type LibrarySection = "topics" | "voice_reviews" | "vocab" | "blocks" | "expressions" | "weekly" | "materials" | "history" | "habits";
 
 interface LibraryPageProps {
   materials: Material[];
@@ -50,10 +51,87 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [editTranscript, setEditTranscript] = useState("");
   const [busyId, setBusyId] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [voiceNotes, setVoiceNotes] = useState<VoiceReviewArchiveItem[]>([]);
+  const [voiceNotesStarOnly, setVoiceNotesStarOnly] = useState(false);
+  const [voiceNotesLoading, setVoiceNotesLoading] = useState(false);
+  const [expandedNoteId, setExpandedNoteId] = useState<number | null>(null);
+  const [playingNoteId, setPlayingNoteId] = useState<number | null>(null);
+  const noteAudioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     if (initialSection) setSection(initialSection);
   }, [initialSection]);
+
+  const stopNoteAudio = () => {
+    if (noteAudioRef.current) {
+      noteAudioRef.current.pause();
+      noteAudioRef.current.onended = null;
+      noteAudioRef.current.onpause = null;
+      noteAudioRef.current = null;
+    }
+    setPlayingNoteId(null);
+  };
+
+  useEffect(() => {
+    return () => stopNoteAudio();
+  }, []);
+
+  const loadVoiceNotes = async (starredOnly = voiceNotesStarOnly) => {
+    setVoiceNotesLoading(true);
+    try {
+      const res = await api.listVoiceReviews(starredOnly, 100);
+      setVoiceNotes(res.items || []);
+    } catch {
+      // ignore
+    } finally {
+      setVoiceNotesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (section === "voice_reviews") {
+      void loadVoiceNotes(voiceNotesStarOnly);
+    } else {
+      stopNoteAudio();
+    }
+  }, [section, voiceNotesStarOnly]);
+
+  const handleTogglePlayNote = (item: VoiceReviewArchiveItem) => {
+    if (playingNoteId === item.id) {
+      stopNoteAudio();
+      return;
+    }
+    stopNoteAudio();
+    const audio = new Audio(item.audio_url);
+    noteAudioRef.current = audio;
+    setPlayingNoteId(item.id);
+    audio.onended = () => setPlayingNoteId(null);
+    audio.onpause = () => {
+      if (noteAudioRef.current === audio) setPlayingNoteId(null);
+    };
+    audio.play().catch(() => setPlayingNoteId(null));
+  };
+
+  const handleStarNote = async (item: VoiceReviewArchiveItem) => {
+    try {
+      const res = await api.toggleVoiceReviewStar(item.id, !item.starred);
+      setVoiceNotes((prev) => {
+        const updated = prev.map((n) => (n.id === item.id ? res.item : n));
+        return voiceNotesStarOnly ? updated.filter((n) => n.starred) : updated;
+      });
+      showNotice(res.item.starred ? "已收藏该条私教点评" : "已取消收藏");
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteNote = async (item: VoiceReviewArchiveItem) => {
+    if (!window.confirm(`确定删除这条「${item.material_title}」的私教语音点评存档吗？`)) return;
+    if (playingNoteId === item.id) stopNoteAudio();
+    await api.deleteVoiceReview(item.id);
+    setVoiceNotes((prev) => prev.filter((n) => n.id !== item.id));
+    showNotice("已删除该条语音点评存档");
+  };
 
   const loadTopics = async () => {
     try {
@@ -241,6 +319,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const SUB_PILLS: Record<"footprint" | "my_english" | "reports", [LibrarySection, string][]> = {
     footprint: [
       ["topics", "主题记录"],
+      ["voice_reviews", "私教点评"],
       ["history", "历史练习"],
       ["materials", "材料库"],
     ],
@@ -307,6 +386,199 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
       {/* Universal Spoken Blocks Proficiency & Favorites */}
       {section === "blocks" && <SpokenBlocksMasteryView />}
+
+      {/* Archived Private-Coach Voice Reviews */}
+      {section === "voice_reviews" && (
+        <div className="space-y-4">
+          <TimeMachineCard onOpenSessionById={onOpenSessionById} />
+        <div className="studio-card p-3 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Headphones className="h-4 w-4 text-[#174eb0]" />
+              <h2 className="text-base font-semibold text-slate-900">
+                私教语音点评资料库 ({voiceNotes.length})
+              </h2>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setVoiceNotesStarOnly(false)}
+                className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                  !voiceNotesStarOnly
+                    ? "bg-slate-900 text-white"
+                    : "bg-slate-100 text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                全部存档
+              </button>
+              <button
+                type="button"
+                onClick={() => setVoiceNotesStarOnly(true)}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                  voiceNotesStarOnly
+                    ? "bg-amber-500 text-white"
+                    : "bg-amber-50 text-amber-800 ring-1 ring-amber-200 hover:bg-amber-100"
+                }`}
+              >
+                <Star className="h-3 w-3 fill-current" />
+                仅看已收藏
+              </button>
+            </div>
+          </div>
+
+          {voiceNotesLoading ? (
+            <div className="flex items-center gap-2 py-8 text-xs text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
+              正在加载私教语音点评…
+            </div>
+          ) : voiceNotes.length === 0 ? (
+            <p className="py-8 text-center text-xs text-slate-500">
+              {voiceNotesStarOnly
+                ? "还没有收藏的私教点评。在美音工作台听完点评后点「收藏」即可置顶留档。"
+                : "还没有私教语音点评存档。在美音工作台完成一次模仿对比后，语音点评会自动保存在这里。"}
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {voiceNotes.map((item) => {
+                const isPlaying = playingNoteId === item.id;
+                const isExpanded = expandedNoteId === item.id;
+                const dur = Math.max(0, Math.round(item.duration_sec || 0));
+                const durStr = `${Math.floor(dur / 60)}:${dur % 60 < 10 ? "0" : ""}${dur % 60}`;
+                return (
+                  <div
+                    key={item.id}
+                    className={`rounded-xl border p-3.5 transition ${
+                      item.starred
+                        ? "border-amber-200/90 bg-amber-50/25"
+                        : "border-slate-200/80 bg-slate-50/40"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-900">
+                            {item.material_title || `练习 #${item.session_id}`}
+                          </span>
+                          <span className="rounded-md bg-white px-1.5 py-0.5 text-[10.5px] font-medium text-slate-600 ring-1 ring-slate-200">
+                            {item.provider === "openai" ? "GPT Audio 1.5" : "Gemini 3.8"}
+                            {item.tts_voice ? ` · ${item.tts_voice}` : ""}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            {durStr} · {item.created_at.replace("T", " ").slice(0, 16)}
+                          </span>
+                        </div>
+                        {item.headline_zh && (
+                          <div className="text-[13px] font-medium text-slate-800">{item.headline_zh}</div>
+                        )}
+                        {item.focus_points && item.focus_points.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {item.focus_points.map((fp, i) => (
+                              <span
+                                key={i}
+                                className="rounded-md bg-white px-2 py-0.5 text-[11px] text-slate-600 ring-1 ring-slate-200/80"
+                              >
+                                <strong className="text-[#174eb0]">{fp.tag_zh}</strong>：{fp.title_zh}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleTogglePlayNote(item)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                            isPlaying
+                              ? "bg-[#174eb0] text-white"
+                              : "bg-white text-[#174eb0] ring-1 ring-[#174eb0]/25 hover:bg-[#eef4ff]"
+                          }`}
+                        >
+                          {isPlaying ? <Pause className="h-3.5 w-3.5 fill-current" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+                          {isPlaying ? "暂停" : "播放语音"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleStarNote(item)}
+                          title={item.starred ? "取消收藏" : "收藏为重点学习资料"}
+                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                            item.starred
+                              ? "bg-amber-100 text-amber-800 ring-1 ring-amber-300"
+                              : "bg-white text-slate-500 ring-1 ring-slate-200 hover:text-amber-700"
+                          }`}
+                        >
+                          <Star className={`h-3.5 w-3.5 ${item.starred ? "fill-amber-500 text-amber-500" : ""}`} />
+                          {item.starred ? "已收藏" : "收藏"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedNoteId(isExpanded ? null : item.id)}
+                          className="inline-flex items-center gap-0.5 rounded-lg bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 ring-1 ring-slate-200 hover:text-slate-900"
+                        >
+                          {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                          详情
+                        </button>
+                        {onOpenSessionById && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              stopNoteAudio();
+                              onOpenSessionById(item.session_id);
+                            }}
+                            className="rounded-lg bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-700 ring-1 ring-sky-200 hover:bg-sky-100"
+                          >
+                            打开对比
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteNote(item)}
+                          className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+                          title="删除该条存档"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="mt-3 space-y-2.5 border-t border-slate-200/70 pt-3">
+                        {item.strength_zh && (
+                          <div className="text-xs text-emerald-700">✓ 亮点：{item.strength_zh}</div>
+                        )}
+                        {item.focus_points && item.focus_points.length > 0 && (
+                          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                            {item.focus_points.map((fp, i) => (
+                              <div key={i} className="rounded-lg bg-white p-2.5 text-xs ring-1 ring-slate-200/70">
+                                <div className="font-semibold text-slate-900">
+                                  {i + 1}. [{fp.tag_zh}] {fp.title_zh}
+                                </div>
+                                <div className="mt-1 leading-relaxed text-slate-600">{fp.how_zh}</div>
+                                {fp.demo_en && (
+                                  <div lang="en" className="mt-1 font-mono text-[11px] text-[#174eb0]">
+                                    示范：{fp.demo_en}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {item.spoken_script && (
+                          <div className="rounded-lg bg-white px-3 py-2 text-xs leading-relaxed text-slate-600 ring-1 ring-slate-200/70">
+                            <div className="mb-1 text-[11px] font-semibold text-slate-500">语音逐字稿</div>
+                            {item.spoken_script}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        </div>
+      )}
 
       {/* Master V2 Topic Units */}
       {section === "topics" && (
@@ -437,7 +709,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       )}
 
       {/* Fossilized Phoneme & Habit Archive */}
-      <div hidden={section !== "habits"} className="studio-card p-3 sm:p-5">
+      {section === "habits" && (
+        <div className="space-y-4">
+          <TimeMachineCard onOpenSessionById={onOpenSessionById} />
+      <div className="studio-card p-3 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 text-rose-500" />
@@ -548,6 +823,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           </div>
         )}
       </div>
+        </div>
+      )}
 
       {/* Materials */}
       <div hidden={section !== "materials"} className="studio-card p-3 sm:p-5">

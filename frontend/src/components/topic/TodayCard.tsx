@@ -680,13 +680,13 @@ export const TodayCard: React.FC<TodayCardProps> = ({
             />
 
             {/* P2-01: Collapsible Reading Time & CEFR Level chip (keeps first article visible above the fold) */}
-            <div className="mt-3 rounded-xl bg-slate-50/85 px-3.5 py-2.5 ring-1 ring-slate-200/70">
+            <div className="mt-3 rounded-xl bg-[#f8f9fb] px-3.5 py-2.5 border border-[#e5e8ee]">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded-md bg-slate-900 px-2 py-0.5 text-[11px] font-semibold text-white">
+                  <span className="rounded-md bg-[#142037] px-2 py-0.5 text-[12px] font-semibold text-white">
                     {level}
                   </span>
-                  <span className="font-mono text-xs font-semibold text-sky-700 tabular-nums">
+                  <span className="font-mono text-xs font-semibold text-[#174eb0] tabular-nums">
                     {rangeLabel} · 约 {estWordsLo}–{estWordsHi} 词
                   </span>
                 </div>
@@ -694,15 +694,15 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                   type="button"
                   disabled={anyBusy}
                   onClick={() => setFilterOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200 hover:text-sky-700"
+                  className="btn-tertiary"
                 >
-                  <SlidersHorizontal className="h-3 w-3" />
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
                   {filterOpen ? "收起筛选" : "调整难度与时长"}
                 </button>
               </div>
 
               {filterOpen && (
-                <div className="mt-3 space-y-3 border-t border-slate-200/70 pt-3">
+                <div className="mt-3 space-y-3 border-t border-[#e5e8ee] pt-3">
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <span className="font-medium text-slate-600">阅读时长</span>
                     {QUICK_DURATION_PRESETS.map((p) => {
@@ -713,10 +713,10 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                           type="button"
                           disabled={anyBusy}
                           onClick={() => handleSetRange(p.min, p.max)}
-                          className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                          className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                             active
-                              ? "bg-sky-600 text-white shadow-xs"
-                              : "bg-white text-slate-600 ring-1 ring-slate-200 hover:text-slate-900"
+                              ? "bg-[#eaf2ff] text-[#174eb0] ring-1 ring-[#bfd7fe]"
+                              : "bg-white text-slate-600 ring-1 ring-[#d8dfe9] hover:text-[#142037]"
                           }`}
                         >
                           {p.label}
@@ -810,9 +810,9 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                     if (!query.trim()) setQuery("价值投资与商业护城河");
                     void handleSmartDiscover("discover", prompt, "any");
                   }}
-                  className="studio-action min-h-[38px] text-xs"
+                  className="btn-secondary"
                 >
-                  <Search className="h-3.5 w-3.5 text-sky-600" />
+                  <Search className="h-3.5 w-3.5 text-[#1d5fd1]" />
                   找真实文章
                 </button>
                 <button
@@ -823,9 +823,9 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                     if (!query.trim()) setQuery(prompt);
                     void handleSmartDiscover("discover", prompt, "last_7d");
                   }}
-                  className="studio-action min-h-[38px] text-xs"
+                  className="btn-secondary"
                 >
-                  <Newspaper className="h-3.5 w-3.5 text-sky-600" />
+                  <Newspaper className="h-3.5 w-3.5 text-[#1d5fd1]" />
                   今日热点
                 </button>
                 <button
@@ -837,9 +837,9 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                     setQuery(prompt);
                     void handleSmartDiscover("create", prompt);
                   }}
-                  className="studio-action min-h-[38px] text-xs"
+                  className="btn-secondary"
                 >
-                  <Sparkles className="h-3.5 w-3.5 text-sky-600" />
+                  <Sparkles className="h-3.5 w-3.5 text-[#1d5fd1]" />
                   AI 定制写一篇
                 </button>
               </div>
@@ -851,12 +851,12 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                     disabled={anyBusy || query.trim().length < 8 || /^https?:\/\/\S+$/i.test(query.trim())}
                     onClick={() => void handleDirectChat(query)}
                     title="直接把你粘贴的中文/英文材料作为上下文，跳过阅读整理马上进入英文对话"
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/80 px-4 py-2 text-sm font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-45"
+                    className="btn-secondary"
                   >
                     {discoverBusy && loadingSourceId === "direct_chat" ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <Loader2 className="h-4 w-4 animate-spin text-[#1d5fd1]" />
                     ) : (
-                      <MessageSquare className="h-4 w-4" />
+                      <MessageSquare className="h-4 w-4 text-[#1d5fd1]" />
                     )}
                     {discoverBusy && loadingSourceId === "direct_chat" ? "开聊中…" : "直接开聊"}
                   </button>
@@ -865,7 +865,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                   type="button"
                   disabled={anyBusy || !query.trim()}
                   onClick={() => void handleSmartDiscover("auto")}
-                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-sky-600 px-5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
+                  className="btn-primary"
                 >
                   {discoverBusy && loadingSourceId === "top" ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                   {discoverBusy && loadingSourceId === "top" ? discoverLabel || "筛选中…" : "准备阅读"}
@@ -1098,17 +1098,17 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                       setSeenPickIds([]);
                       setPickCategory(c.id);
                     }}
-                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                       pickCategory === c.id
-                        ? "bg-sky-600 text-white shadow-xs"
-                        : "bg-white text-slate-600 ring-1 ring-slate-200 hover:text-slate-900"
+                        ? "bg-[#eaf2ff] text-[#174eb0] ring-1 ring-[#bfd7fe]"
+                        : "bg-white text-slate-600 ring-1 ring-[#e5e8ee] hover:text-[#142037]"
                     }`}
                   >
                     {c.label}
                   </button>
                 ))}
                 {dailyPicks && !dailyPicks.offline_fallback && dailyPicks.total_pool > 0 && (
-                  <span className="ml-auto text-[11px] text-slate-400">
+                  <span className="ml-auto text-[12px] text-slate-500">
                     今日已拉取 {dailyPicks.total_pool} 篇真实来源
                   </span>
                 )}
@@ -1194,32 +1194,76 @@ export const TodayCard: React.FC<TodayCardProps> = ({
           )}
         </div>
 
-        {/* ==================== RIGHT STICKY RAIL: CONTINUE + EVENING SCRIPT + RECENT ==================== */}
+        {/* ==================== RIGHT STICKY RAIL: TODAY'S RHYTHM + CONTINUE + RECENT ==================== */}
         <aside className="hidden space-y-4 lg:sticky lg:top-20 lg:block">
+          {/* Today's 15-min Calm Rhythm Progress Card */}
+          {(() => {
+            const todayUnits = recentUnits.filter(
+              (u) => (u.updated_at || u.created_at || "").slice(0, 10) === todayIso
+            );
+            const didReadOrChat = todayUnits.some(
+              (u) => (u.learner_turn_count || 0) > 0 || Boolean(u.daily_summary?.has_reading)
+            );
+            const didChat = todayUnits.some((u) => (u.learner_turn_count || 0) >= 2);
+            const didEvening = todayUnits.some(
+              (u) => Boolean(u.daily_summary?.has_evening_script) || (u.drills_count || 0) > 0
+            );
+            const stepsDone = [didReadOrChat, didChat, didEvening].filter(Boolean).length;
+            return (
+              <div className="studio-card p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[12.5px] font-bold text-[#142037]">今日 15 分钟轻节奏</span>
+                  <span className="font-mono text-[11px] font-semibold text-[#174eb0] tabular-nums">
+                    {stepsDone}/3
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 text-center text-[11px]">
+                  {[
+                    { label: "白天读/聊", done: didReadOrChat },
+                    { label: "开口造句", done: didChat },
+                    { label: "晚间精修", done: didEvening },
+                  ].map((st) => (
+                    <div
+                      key={st.label}
+                      className={`rounded-lg px-1.5 py-1.5 font-medium transition ${
+                        st.done
+                          ? "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200/80"
+                          : "bg-[#f8f9fb] text-slate-500 ring-1 ring-[#e5e8ee]"
+                      }`}
+                    >
+                      {st.done ? "✓ " : "○ "}
+                      {st.label}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Active / Ready Study Actions */}
           {(resumeBannerUnit || (eveningScriptUnit && onOpenEveningUnit)) && (
-            <div className="rounded-2xl border border-sky-200/80 bg-white p-4 shadow-xs space-y-3">
-              <div className="text-xs font-bold text-slate-800">继续当前进度</div>
+            <div className="studio-card p-4 space-y-3">
+              <div className="text-[13px] font-bold text-[#142037]">继续当前进度</div>
 
               {eveningScriptUnit && onOpenEveningUnit && (
-                <div className="rounded-xl border border-sky-200 bg-sky-50/60 p-3">
-                  <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-sky-700">
+                <div className="rounded-xl border border-[#dce9ff] bg-[#f8fbff] p-3">
+                  <div className="flex items-center justify-between gap-1 text-[12px] font-semibold text-[#174eb0]">
                     <span className="inline-flex items-center gap-1">
                       <Moon className="h-3.5 w-3.5" />
                       今晚开口
                     </span>
-                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] ring-1 ring-sky-200">
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[11px] ring-1 ring-[#dce9ff]">
                       先说后听
                     </span>
                   </div>
-                  <div className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900">
+                  <div className="mt-1 line-clamp-2 text-[13px] font-semibold text-[#142037]">
                     {eveningScriptUnit.title}
                   </div>
                   <button
                     type="button"
                     disabled={anyBusy}
                     onClick={() => onOpenEveningUnit(eveningScriptUnit.id)}
-                    className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-sky-700 disabled:opacity-50"
+                    className="btn-primary mt-2.5 w-full"
                   >
                     进入今晚开口
                     <ArrowRight className="h-3.5 w-3.5" />
@@ -1228,15 +1272,15 @@ export const TodayCard: React.FC<TodayCardProps> = ({
               )}
 
               {resumeBannerUnit && (
-                <div className="rounded-xl bg-slate-50/90 p-3 ring-1 ring-slate-200/70">
-                  <div className="text-[11px] font-semibold text-slate-600">
+                <div className="rounded-xl bg-[#f8f9fb] p-3 border border-[#e5e8ee]">
+                  <div className="text-[12px] font-semibold text-slate-600">
                     {pendingDraftUnit
                       ? "有未发出的录音"
                       : resumeBannerUnit.stage === "review"
                       ? "待继续巩固"
                       : "未完成的对话"}
                   </div>
-                  <div className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900">
+                  <div className="mt-1 line-clamp-2 text-[13px] font-semibold text-[#142037]">
                     {resumeBannerUnit.title}
                   </div>
                   <button
@@ -1248,7 +1292,7 @@ export const TodayCard: React.FC<TodayCardProps> = ({
                         resumeBannerUnit.stage === "review" && !pendingDraftUnit ? "review" : "chat"
                       )
                     }
-                    className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded-xl bg-white px-3 py-1.5 text-xs font-semibold text-sky-700 ring-1 ring-sky-200 hover:bg-sky-50"
+                    className="btn-secondary mt-2 w-full"
                   >
                     接着练
                     <ArrowRight className="h-3.5 w-3.5" />
